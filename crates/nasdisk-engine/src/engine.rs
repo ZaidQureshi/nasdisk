@@ -109,6 +109,14 @@ macro_rules! counters {
                 Stats { $($name: self.$name.load(Relaxed),)* index }
             }
         }
+
+        impl Stats {
+            /// The counters' growth since `earlier`; the index figures are
+            /// this snapshot's.
+            pub fn since(&self, earlier: &Stats) -> Stats {
+                Stats { $($name: self.$name.wrapping_sub(earlier.$name),)* index: self.index }
+            }
+        }
     };
 }
 

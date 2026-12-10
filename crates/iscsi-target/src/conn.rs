@@ -405,7 +405,7 @@ pub fn login<R: Read, W: Write>(rd: &mut R, wr: &mut W, target: &Target) -> io::
                     resp.push(("AuthMethod".into(), "None".into()));
                     auth = Auth::Done;
                 } else {
-                    warn!("login from {:?} offers no usable authentication method ({})", initiator, m);
+                    warn!("login from {} offers no usable authentication method ({})", who(&initiator), m);
                     fail!(0x02, 0x01); // authentication failure
                 }
             }
@@ -426,7 +426,7 @@ pub fn login<R: Read, W: Write>(rd: &mut R, wr: &mut W, target: &Target) -> io::
                     fail!(0x02, 0x01);
                 };
                 if chap_keys.contains_key("CHAP_I") || chap_keys.contains_key("CHAP_C") {
-                    warn!("login from {:?} asks for mutual CHAP, which is not supported", initiator);
+                    warn!("login from {} asks for mutual CHAP, which is not supported", who(&initiator));
                     fail!(0x02, 0x01);
                 }
                 let name = chap_keys.get("CHAP_N").map(String::as_str).unwrap_or("");
@@ -436,7 +436,7 @@ pub fn login<R: Read, W: Write>(rd: &mut R, wr: &mut W, target: &Target) -> io::
                     .and_then(|r| crate::chap::decode_binary(r))
                     .is_some_and(|r| crate::chap::same(&r, &expected));
                 if !answer_ok || !crate::chap::same(name.as_bytes(), creds.user.as_bytes()) {
-                    warn!("CHAP authentication failed for {:?} from {:?}", name, initiator);
+                    warn!("CHAP authentication failed for user {:?} from {}", name, who(&initiator));
                     fail!(0x02, 0x01);
                 }
                 debug!("CHAP authentication succeeded for {:?}", name);
@@ -447,7 +447,7 @@ pub fn login<R: Read, W: Write>(rd: &mut R, wr: &mut W, target: &Target) -> io::
             }
         } else if auth != Auth::Done {
             if chap_required {
-                warn!("login from {:?} skipped authentication", initiator);
+                warn!("login from {} skipped authentication", who(&initiator));
                 fail!(0x02, 0x01);
             }
             auth = Auth::Done;
@@ -1333,4 +1333,9 @@ impl Writer {
         h.set_data_len(body.len());
         pdu::write_pdu(&mut self.w, &h, &body)
     }
+}
+
+/// The initiator's name for log messages.
+fn who(initiator: &Option<String>) -> &str {
+    initiator.as_deref().unwrap_or("an initiator that sent no name")
 }

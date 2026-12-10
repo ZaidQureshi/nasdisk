@@ -331,6 +331,37 @@ fn enable_privilege(name: &str) -> io::Result<()> {
     Ok(())
 }
 
+/// Creates a new file that only SYSTEM and Administrators can open.
+fn create_restricted(path: &Path, flags: u32) -> io::Result<File> {
+    let sddl = wide(OsStr::new("D:P(A;;FA;;;SY)(A;;FA;;;BA)"));
+    let mut sd = null_mut();
+    // SAFETY: valid NUL-terminated string and out pointer.
+    if unsafe {
+        ConvertStringSecurityDescriptorToSecurityDescriptorW(sddl.as_ptr(), SDDL_REVISION_1, &mut sd, null_mut())
+    } == 0
+    {
+        return Err(io::Error::last_os_error());
+    }
+    let sa = SecurityAttributes { length: size_of::<SecurityAttributes>() as u32, descriptor: sd, inherit: 0 };
+    let name = wide(path.as_os_str());
+    // SAFETY: valid arguments; the descriptor is freed right after.
+    let h = unsafe { CreateFileW(name.as_ptr(), GENERIC_READ | GENERIC_WRITE, 0, &sa, CREATE_NEW, flags, null_mut()) };
+    let err = io::Error::last_os_error();
+    // SAFETY: sd came from ConvertStringSecurityDescriptorToSecurityDescriptorW.
+    unsafe { LocalFree(sd) };
+    if h.is_null() || h as isize == -1 {
+        return Err(err);
+    }
+    // SAFETY: h is a fresh handle that nothing else owns.
+    Ok(unsafe { File::from_raw_handle(h) })
+}
+
+/// Creates a new file for secrets: only SYSTEM and Administrators can open
+/// it.
+pub fn create_private_file(path: &Path) -> io::Result<File> {
+    create_restricted(path, FILE_ATTRIBUTE_NOT_CONTENT_INDEXED)
+}
+
 /// How [`create_cache_file`] allocated the file.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Allocation {
@@ -348,37 +379,8 @@ pub fn create_cache_file(path: &Path, size: u64, progress: &mut dyn FnMut(u64)) 
     if size % 4096 != 0 {
         return Err(io::Error::new(io::ErrorKind::InvalidInput, "the cache file size must be a multiple of 4 KiB"));
     }
-    let sddl = wide(OsStr::new("D:P(A;;FA;;;SY)(A;;FA;;;BA)"));
-    let mut sd = null_mut();
-    // SAFETY: valid NUL-terminated string and out pointer.
-    if unsafe {
-        ConvertStringSecurityDescriptorToSecurityDescriptorW(sddl.as_ptr(), SDDL_REVISION_1, &mut sd, null_mut())
-    } == 0
-    {
-        return Err(io::Error::last_os_error());
-    }
-    let sa = SecurityAttributes { length: size_of::<SecurityAttributes>() as u32, descriptor: sd, inherit: 0 };
-    let name = wide(path.as_os_str());
-    // SAFETY: valid arguments; the descriptor is freed right after.
-    let h = unsafe {
-        CreateFileW(
-            name.as_ptr(),
-            GENERIC_READ | GENERIC_WRITE,
-            0,
-            &sa,
-            CREATE_NEW,
-            FILE_ATTRIBUTE_NOT_CONTENT_INDEXED | FILE_FLAG_NO_BUFFERING,
-            null_mut(),
-        )
-    };
-    let err = io::Error::last_os_error();
-    // SAFETY: sd came from ConvertStringSecurityDescriptorToSecurityDescriptorW.
-    unsafe { LocalFree(sd) };
-    if h.is_null() || h as isize == -1 {
-        return Err(err);
-    }
-    // SAFETY: h is a fresh handle that nothing else owns.
-    let file = unsafe { File::from_raw_handle(h) };
+    let file = create_restricted(path, FILE_ATTRIBUTE_NOT_CONTENT_INDEXED | FILE_FLAG_NO_BUFFERING)?;
+    let h = file.as_raw_handle();
     let result = (|| {
         file.set_len(size)?;
         // SAFETY: h is open for writing.

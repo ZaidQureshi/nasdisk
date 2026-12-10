@@ -1,11 +1,18 @@
 //! nasdisk: an SSD-cached network disk for Windows, backed by a TrueNAS zvol.
 //!
-//! Phase 0 has two commands: `spike-target`, a RAM-backed iSCSI target used
-//! to measure the loopback path through the Windows inbox iSCSI initiator,
-//! and `probe-flush`, which measures whether cache flushes reach a disk.
+//! `serve` attaches the NAS volume (an iSCSI disk from TrueNAS) and a cache
+//! file or partition on a local SSD, and serves the cached disk to the
+//! Windows inbox iSCSI initiator over the loopback address. The setup
+//! commands create the cache, format the volume and make the CHAP secret.
+//! `spike-target` and `probe-flush` are the Phase 0 measurement tools.
 
+mod admin;
+mod config;
+mod device;
 mod probe;
 mod ramdisk;
+mod serve;
+mod shutdown;
 
 use iscsi_target::params::Prefs;
 use iscsi_target::{info, logging, Target, TargetConfig};
@@ -18,10 +25,49 @@ const USAGE: &str = "\
 Usage: nasdisk <command> [options]
 
 Commands:
+  serve          Serve the cached disk over iSCSI until stopped (Ctrl+C)
+  cache-create   Create the cache file and initialize it
+  cache-info     Show the cache's state
+  image-format   Format the NAS volume for nasdisk (DESTROYS ITS DATA)
+  image-info     Show the NAS volume's header
+  chap-create    Write a new random CHAP secret for the loopback login
+  list-disks     List the disks Windows sees, with their serial numbers
   spike-target   Serve a RAM disk over iSCSI (Phase 0 loopback benchmark)
   probe-flush    Show a raw disk's cache settings, then time writes with and
                  without flushes (Windows only; DESTROYS DATA in the range
                  it writes)
+
+All commands but list-disks, spike-target and probe-flush need
+--config FILE (or -c FILE), the configuration file. Example:
+
+  nas_serial = 9d8a0f4ba15f000     # the NAS volume's SCSI serial number
+  cache_path = C:\\ProgramData\\nasdisk\\cache.bin
+  cache_size = 48G
+  name = steam
+  chap_secret_file = C:\\ProgramData\\nasdisk\\loopback-chap.txt
+
+Other settings: nas_path and nas_sector (a file instead of a disk, for
+tests), listen (default 127.0.0.1:3260), iqn, chap_user (default nasdisk),
+allowed_pids (default 4 on Windows, the initiator; any to allow all),
+workers (8), handles (16), fetch_unit (64K), stats_interval (60 seconds),
+warm_start (yes).
+
+serve options:
+  -v, --verbose         More logging (repeat for protocol traces)
+  -q, --quiet           Warnings and errors only
+
+cache-create options:
+  --size SIZE           Cache size (default: cache_size)
+  --replace             Replace an existing cache file (its data is lost)
+
+image-format options:
+  --yes-destroy-data    Required: confirms that the volume may be wiped
+  --size SIZE           Virtual disk size (default: as large as the volume)
+  --label TEXT          A label stored in the header
+  --no-discard          Do not trim the whole volume first
+
+image-format and image-info also take --any-bus, which allows a disk that
+is not an iSCSI disk.
 
 spike-target options:
   --listen ADDR         Address to listen on (default 127.0.0.1:3260)
@@ -56,6 +102,13 @@ probe-flush options (all but --count and --offset are required):
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let result = match args.first().map(String::as_str) {
+        Some("serve") => serve::serve(&args[1..]),
+        Some("cache-create") => admin::cache_create(&args[1..]),
+        Some("cache-info") => admin::cache_info(&args[1..]),
+        Some("image-format") => admin::image_format(&args[1..]),
+        Some("image-info") => admin::image_info(&args[1..]),
+        Some("chap-create") => admin::chap_create(&args[1..]),
+        Some("list-disks") => admin::list_disks(&args[1..]),
         Some("spike-target") => spike_target(&args[1..]),
         Some("probe-flush") => probe::probe_flush(&args[1..]),
         Some("-V") | Some("--version") => {

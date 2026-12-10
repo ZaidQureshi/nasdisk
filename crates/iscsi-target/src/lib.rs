@@ -21,9 +21,10 @@ pub mod random;
 pub mod scsi;
 pub mod text;
 
-use std::net::TcpListener;
-use std::sync::atomic::{AtomicU16, Ordering};
-use std::sync::Arc;
+use std::collections::HashMap;
+use std::net::{Shutdown, TcpListener, TcpStream};
+use std::sync::atomic::{AtomicBool, AtomicU16, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 
 pub use device::BlockDevice;
 
@@ -80,6 +81,9 @@ pub struct Target {
     pub lun: scsi::LogicalUnit,
     pub(crate) workers: Option<exec::Pool>,
     next_tsih: AtomicU16,
+    /// Open connections, so they can be closed at shutdown.
+    conns: Mutex<HashMap<u64, TcpStream>>,
+    next_conn: AtomicU64,
 }
 
 impl Target {
@@ -91,7 +95,27 @@ impl Target {
             serial: config.serial.clone(),
         };
         let workers = (config.workers > 0).then(|| exec::Pool::new(config.workers, "iscsi-exec"));
-        Arc::new(Target { lun: scsi::LogicalUnit::new(device, &id), config, workers, next_tsih: AtomicU16::new(1) })
+        Arc::new(Target {
+            lun: scsi::LogicalUnit::new(device, &id),
+            config,
+            workers,
+            next_tsih: AtomicU16::new(1),
+            conns: Mutex::new(HashMap::new()),
+            next_conn: AtomicU64::new(1),
+        })
+    }
+
+    /// Closes every connection. Their threads finish the commands in flight
+    /// and exit; [`Target::connections`] drops to zero when they have.
+    pub fn disconnect_all(&self) {
+        for s in self.conns.lock().unwrap_or_else(|e| e.into_inner()).values() {
+            let _ = s.shutdown(Shutdown::Both);
+        }
+    }
+
+    /// Connections whose threads are still running.
+    pub fn connections(&self) -> usize {
+        self.conns.lock().unwrap_or_else(|e| e.into_inner()).len()
     }
 
     /// A new nonzero target session identifying handle.
@@ -113,7 +137,16 @@ impl Target {
 
 /// Accepts connections until the listener fails, one thread per connection.
 pub fn serve(listener: TcpListener, target: Arc<Target>) -> std::io::Result<()> {
+    serve_until(listener, target, Arc::new(AtomicBool::new(false)))
+}
+
+/// Like [`serve`], but returns once `stop` is set. The flag is checked
+/// after each accepted connection, so connect to the listener to wake it.
+pub fn serve_until(listener: TcpListener, target: Arc<Target>, stop: Arc<AtomicBool>) -> std::io::Result<()> {
     for stream in listener.incoming() {
+        if stop.load(Ordering::SeqCst) {
+            break;
+        }
         let stream = match stream {
             Ok(s) => s,
             Err(e) => {
@@ -136,12 +169,30 @@ pub fn serve(listener: TcpListener, target: Arc<Target>) -> std::io::Result<()> 
                 }
             }
         }
-        let target = target.clone();
+        let id = target.next_conn.fetch_add(1, Ordering::Relaxed);
+        if let Ok(c) = stream.try_clone() {
+            target.conns.lock().unwrap_or_else(|e| e.into_inner()).insert(id, c);
+        }
+        let registered = Registered { target: target.clone(), id };
         std::thread::Builder::new().name("iscsi-conn".into()).spawn(move || {
-            if let Err(e) = conn::run(stream, target) {
+            if let Err(e) = conn::run(stream, registered.target.clone()) {
                 info!("{}: connection ended: {}", peer, e);
             }
+            drop(registered);
         })?;
     }
     Ok(())
+}
+
+/// Removes a connection from [`Target::connections`] when its thread ends,
+/// even by a panic.
+struct Registered {
+    target: Arc<Target>,
+    id: u64,
+}
+
+impl Drop for Registered {
+    fn drop(&mut self) {
+        self.target.conns.lock().unwrap_or_else(|e| e.into_inner()).remove(&self.id);
+    }
 }

@@ -9,3 +9,4 @@ rust-version.workspace = true
 
 [dependencies]
 iscsi-target = { path = "../iscsi-target" }
+nasdisk-engine = { path = "../nasdisk-engine" }

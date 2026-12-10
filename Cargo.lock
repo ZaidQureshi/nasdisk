@@ -11,6 +11,7 @@ name = "nasdisk"
 version = "0.1.0"
 dependencies = [
  "iscsi-target",
+ "nasdisk-engine",
 ]
 
 [[package]]
