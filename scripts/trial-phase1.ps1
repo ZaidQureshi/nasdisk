@@ -22,13 +22,25 @@
     5. Runs DiskSpd on a test file on the volume, unbuffered: first reads
        (from the NAS), repeated reads (from the SSD), random 4 KiB reads,
        and writes (which go through to the NAS).
-    6. Logs out and stops serve (unless -KeepRunning). The volume's data
-       stays on the NAS.
+    6. With serve stopped, times random reads of the cache file itself
+       (DiskSpd and nasdisk bench-read; reads only), to tell the SSD's
+       speed apart from the rest of the stack.
+    7. Restarts serve with io = overlapped (step 3 to 5 use io = handles):
+       checks every file again, copies the test folder a second time and
+       checks the copy after logging out and in, and repeats the DiskSpd
+       reads.
+    8. Deletes the second copy and the DiskSpd file, retrims the volume,
+       and checks that the zvol on the NAS shrank (over SSH, if beast's key
+       works), then logs out and stops serve (unless -KeepRunning). The
+       volume's data stays on the NAS.
 
-    The connection-owner check (only PID 4, the kernel initiator, may
-    connect) is on by default. If the initiator's connections turn out to
-    belong to another process, the script notes it, turns the check off in
-    the configuration and goes on.
+    serve logs statistics every second; the summary shows a steady-state
+    line for each DiskSpd test, with where the time went.
+
+    The connection-owner check (PID 4 or the MSiSCSI service's process may
+    connect) is on by default. If the initiator's connections are refused
+    anyway, the script notes it, turns the check off in the configuration
+    and goes on.
 
     Results: log.txt, summary.txt, the serve logs and DiskSpd outputs in
     -OutDir.
@@ -58,6 +70,11 @@ param(
     # What to copy; by default the largest Steam game of 1 GiB to this size.
     [string]$SourceDir,
     [long]$MaxSourceBytes = 12GB,
+
+    # For the TRIM check: the zvol behind the test LUN, and an SSH login on
+    # the NAS that may run zfs get.
+    [string]$Zvol = 'data/nasdisk/spike',
+    [string]$NasSsh = 'zqureshi@10.0.0.6',
 
     [int]$Seconds = 15,
     [switch]$Reuse,
@@ -284,6 +301,7 @@ function Disconnect-Loop {
 
 # -------------------------------------------------------------- serve --
 
+$script:Io = 'handles'
 function Write-Config {
     $lines = @(
         "# nasdisk Phase 1 trial, written by trial-phase1.ps1 on $(Get-Date -Format s)",
@@ -293,12 +311,13 @@ function Write-Config {
         "name = $Name",
         "chap_user = $LoopUser",
         "chap_secret_file = $LoopChapFile",
-        'stats_interval = 10'
+        "io = $($script:Io)",
+        'stats_interval = 1'
     )
     if ($script:AllowAnyPid) { $lines += 'allowed_pids = any' }
     New-Item -ItemType Directory -Force -Path $ConfigDir | Out-Null
     Set-Content -LiteralPath $ConfPath -Value $lines -Encoding ASCII
-    Copy-Item -LiteralPath $ConfPath -Destination (Join-Path $OutDir "$Name.conf") -Force
+    Copy-Item -LiteralPath $ConfPath -Destination (Join-Path $OutDir "$Name-$($script:Io).conf") -Force
 }
 
 function Start-Serve([string]$Tag) {
@@ -307,6 +326,7 @@ function Start-Serve([string]$Tag) {
     }
     $log = Join-Path $OutDir "serve-$Tag.log"
     Write-Log "Starting nasdisk serve ($Tag), log $log"
+    $script:StatsSeen = 0
     $p = Start-Process -FilePath $Nasdisk -ArgumentList @('serve', '-c', $ConfPath) -WindowStyle Hidden -PassThru `
         -RedirectStandardError $log -RedirectStandardOutput "$log.out"
     $null = $p.Handle # keeps ExitCode readable after the process ends
@@ -333,7 +353,7 @@ function Start-Serve([string]$Tag) {
         throw
     }
     $script:Serve.Serial = $serial
-    foreach ($l in @(Select-String -LiteralPath $log -Pattern 'NAS volume|cache:|volume |warm start|cold start|serving')) {
+    foreach ($l in @(Select-String -LiteralPath $log -Pattern 'NAS volume|cache:|I/O to|volume |warm start|cold start|serving')) {
         Add-Note ('serve {0}: {1}' -f $Tag, ($l.Line -replace '^\s*[\d.]+\s+\w+\s+', ''))
     }
 }
@@ -485,15 +505,41 @@ function Get-NewStats([string]$Label) {
     $script:StatsSeen = $lines.Count
 }
 
+# serve's per-second statistics lines logged between two times (callers
+# wrap this in @()).
+function Get-StatsDuring([datetime]$From, [datetime]$To) {
+    if (-not $script:Serve) { return @() }
+    $base = $script:Serve.Process.StartTime
+    $lo = ($From - $base).TotalSeconds
+    $hi = ($To - $base).TotalSeconds
+    $found = New-Object System.Collections.Generic.List[string]
+    foreach ($l in @(Select-String -LiteralPath $script:Serve.Log -Pattern 'last \d+ s:')) {
+        $m = [regex]::Match($l.Line, '^\s*([\d.]+)\s')
+        if (-not $m.Success) { continue }
+        $t = [double]::Parse($m.Groups[1].Value, [Globalization.CultureInfo]::InvariantCulture)
+        if ($t -gt $lo -and $t -le $hi) { $found.Add(($l.Line -replace '^\s*[\d.]+\s+\w+\s+', '')) }
+    }
+    return $found.ToArray()
+}
+
 function Invoke-DiskSpdFile([string]$Name, [string]$File, [string[]]$SpdArgs, [int]$Duration, [int]$Warmup = 0) {
-    $out = Join-Path $OutDir "diskspd-$Name.txt"
+    $safe = $Name -replace '[^\w.-]+', '_'
+    $out = Join-Path $OutDir "diskspd-$safe.txt"
     $allArgs = @("-d$Duration", "-W$Warmup", '-L', '-Sh') + $SpdArgs + @($File)
     Write-Log ('{0}: diskspd {1}' -f $Name, ($allArgs -join ' '))
+    $started = Get-Date
     $p = Start-Process -FilePath $DiskSpd -ArgumentList $allArgs -NoNewWindow -PassThru `
         -RedirectStandardOutput $out -RedirectStandardError "$out.err"
     $null = $p.Handle
     if (-not $p.WaitForExit(($Duration + $Warmup + 600) * 1000)) { $p.Kill(); throw "$Name timed out" }
     $p.WaitForExit()
+    $ended = Get-Date
+    # The serve lines of the measured part: after the warm-up, and whole
+    # seconds only (a line covers the second before it).
+    $steady = @(Get-StatsDuring $started.AddSeconds($Warmup + 1.2) $ended.AddSeconds(-0.2))
+    if ($steady.Count -gt 0) {
+        Add-Note ('serve during {0} ({1} lines; the middle one): {2}' -f $Name, $steady.Count, $steady[[int][math]::Floor($steady.Count / 2)])
+    }
     $text = Read-SharedText $out
     $m = [regex]::Match($text, 'Total IO[\s\S]*?total:\s*([\d]+)\s*\|\s*([\d]+)\s*\|\s*([\d.]+)\s*\|\s*([\d.]+)\s*\|\s*([\d.]+)')
     $p99 = [regex]::Match($text, '99th \|[^\r\n]*\|\s*([\d.]+)\s*[\r\n]')
@@ -505,13 +551,64 @@ function Invoke-DiskSpdFile([string]$Name, [string]$File, [string[]]$SpdArgs, [i
     Get-NewStats $Name
 }
 
+# The zvol's referenced bytes on the NAS, over SSH; $null if that fails.
+function Get-ZvolBytes {
+    try {
+        $r = Invoke-Native 'ssh.exe' @('-o', 'BatchMode=yes', '-o', 'ConnectTimeout=10', $NasSsh,
+            "/usr/sbin/zfs get -Hp -o value referenced $Zvol")
+        $last = @($r.Output | Where-Object { $_ -match '^\s*\d+\s*$' } | Select-Object -Last 1)
+        if ($r.ExitCode -eq 0 -and $last.Count -eq 1) { return [long]$last[0].Trim() }
+        Write-Log "zfs get over SSH failed (exit $($r.ExitCode)): $($r.Output -join ' ')"
+    } catch {
+        Write-Log "zfs get over SSH failed: $($_.Exception.Message)"
+    }
+    return $null
+}
+
+function Format-Zvol($b) { if ($null -eq $b) { return 'unknown' } else { return Format-GiB $b } }
+
+# Read-only facts about this PC that bear on the SSD's speed.
+function Write-Environment {
+    try {
+        $bl = Get-BitLockerVolume -MountPoint 'C:' -ErrorAction Stop
+        Add-Note ('C: BitLocker: {0}, protection {1}, method {2}' -f $bl.VolumeStatus, $bl.ProtectionStatus, $bl.EncryptionMethod)
+    } catch { Add-Note "C: BitLocker: unknown ($($_.Exception.Message))" }
+    try {
+        foreach ($pd in @(Get-PhysicalDisk | Sort-Object DeviceId)) {
+            Write-Log ('Physical disk {0}: {1}, {2}, {3}' -f $pd.DeviceId, $pd.FriendlyName, $pd.BusType, $pd.MediaType)
+        }
+    } catch { Write-Log "Get-PhysicalDisk: $($_.Exception.Message)" }
+    $r = Invoke-Native 'powercfg.exe' @('/getactivescheme')
+    Write-Log ('Power plan: ' + ($r.Output -join ' '))
+    $r = Invoke-Native 'fltmc.exe' @('instances', '-v', 'C:')
+    Write-Log 'File system filters on C: (fltmc instances -v C:):'
+    foreach ($l in $r.Output) { if ($l -match '\S') { Write-Log "  $l" } }
+}
+
+# With serve stopped: random reads of the cache file itself, the way serve
+# reads it. Reads only.
+function Invoke-CacheReadBench {
+    foreach ($spec in @(@('-t8', '-o1'), @('-t4', '-o8'), @('-t1', '-o1'))) {
+        Invoke-DiskSpdFile ('cache file 4K random reads ' + ($spec -join ' ')) $CachePath (@('-f2G', '-r', '-b4K', '-w0') + $spec) 10 2
+    }
+    foreach ($benchArgs in @(@('--threads', '8'), @('--threads', '1', '--seconds', '5'), @('--threads', '32', '--mode', 'overlapped'))) {
+        $r = Invoke-Nasdisk (@('bench-read', $CachePath) + $benchArgs) -AllowFailure
+        foreach ($l in @($r.Output | Where-Object { $_ -match 'IOPS|FAILED' })) {
+            Add-Note ('bench-read {0}: {1}' -f ($benchArgs -join ' '), $l.Trim())
+        }
+    }
+}
+
 # ----------------------------------------------------------------- main --
 
 try {
     Write-Log "nasdisk Phase 1 trial, results in $OutDir"
     Disable-QuickEdit
     Write-Log ('nasdisk: ' + ((Invoke-Native $Nasdisk @('--version')).Output -join ' '))
+    $repo = Split-Path -Parent (Split-Path -Parent (Split-Path -Parent $Nasdisk))
+    try { Add-Note ('nasdisk commit: ' + ((Invoke-Native 'git.exe' @('-C', $repo, 'log', '-1', '--format=%h %s')).Output -join ' ')) } catch { }
     Write-Log ('PowerShell {0}, Windows {1}' -f $PSVersionTable.PSVersion, [Environment]::OSVersion.Version)
+    Write-Environment
 
     # 1. The NAS LUN.
     $nasLun = Connect-Nas
@@ -528,7 +625,11 @@ try {
         Write-Config
         $null = Invoke-Nasdisk @('chap-create', '-c', $ConfPath)
         Add-Note "Formatting the NAS test LUN (disk $($nasLun.Number), serial $NasSerial) for nasdisk"
-        $null = Invoke-Nasdisk @('image-format', '-c', $ConfPath, '--yes-destroy-data', '--label', $Name)
+        $zBefore = Get-ZvolBytes
+        $fmt = Invoke-Nasdisk @('image-format', '-c', $ConfPath, '--yes-destroy-data', '--label', $Name)
+        foreach ($l in @($fmt.Output | Where-Object { $_ -match 'trim' })) { Add-Note "image-format: $l" }
+        $zAfter = Get-ZvolBytes
+        Add-Note ('zvol {0} after image-format: {1} referenced (was {2})' -f $Zvol, (Format-Zvol $zAfter), (Format-Zvol $zBefore))
         $null = Invoke-Nasdisk @('cache-create', '-c', $ConfPath, '--replace')
     } elseif (-not (Test-Path -LiteralPath $ConfPath)) {
         throw "-Reuse needs an existing configuration at $ConfPath"
@@ -560,10 +661,12 @@ try {
     Add-Result 'copy (write-through)' $copyMiBs $null $null $null ''
     Get-NewStats 'copy'
 
-    # Log out and in again so that Windows' own file cache is empty.
+    # Log out and in again so that Windows' own file cache is empty. The
+    # drive letter is looked up again after every login.
     Disconnect-Loop
     $disk = Connect-Loop
     $D = Mount-TrialVolume $disk
+    $dest = "${D}:\data\" + (Split-Path -Leaf $SourceDir)
     Compare-Hashes $src (Get-TreeHashes $dest) 'read 1 (cold SSD cache)'
     Get-NewStats 'read 1'
 
@@ -571,6 +674,7 @@ try {
     Stop-Disk
     $disk = Start-Disk 'second'
     $D = Mount-TrialVolume $disk
+    $dest = "${D}:\data\" + (Split-Path -Leaf $SourceDir)
     Compare-Hashes $src (Get-TreeHashes $dest) 'read 2 (warm SSD cache, after a restart)'
     Get-NewStats 'read 2'
 
@@ -589,6 +693,64 @@ try {
     Invoke-DiskSpdFile 'seq-write-1M-QD8 (to NAS)' $testFile @('-f2G', '-b1M', '-o8', '-t1', '-w100', '-Zr') $Seconds 2
     Invoke-DiskSpdFile 'rand-write-4K-QD32 (to NAS)' $testFile @('-f2G', '-r', '-b4K', '-o8', '-t4', '-w100', '-Zr') 10 2
     Invoke-DiskSpdFile 'rand-read-4K-QD32 after writes' $testFile @('-f2G', '-r', '-b4K', '-o8', '-t4', '-w0') 10 2
+
+    # 6. The cache file alone, with serve stopped.
+    Stop-Disk
+    Invoke-CacheReadBench
+
+    # 7. Overlapped I/O to the NAS disk and the cache file.
+    $script:Io = 'overlapped'
+    Write-Config
+    $disk = Start-Disk 'third'
+    $D = Mount-TrialVolume $disk
+    $dest = "${D}:\data\" + (Split-Path -Leaf $SourceDir)
+    $testFile = "${D}:\diskspd\test.dat"
+    Compare-Hashes $src (Get-TreeHashes $dest) 'read 3 (warm SSD cache, io = overlapped)'
+    Get-NewStats 'read 3'
+    # The first pass refetches what the write tests replaced; the rest are
+    # served from the SSD.
+    Invoke-DiskSpdFile 'ovl seq-read-1M-QD8 (refill)' $testFile @('-f2G', '-b1M', '-o8', '-t1', '-w0') $Seconds 2
+    Invoke-DiskSpdFile 'ovl rand-read-4K-QD32 (SSD)' $testFile @('-f2G', '-r', '-b4K', '-o8', '-t4', '-w0') $Seconds 2
+    Invoke-DiskSpdFile 'ovl rand-read-4K-QD1 (SSD)' $testFile @('-f2G', '-r', '-b4K', '-o1', '-t1', '-w0') $Seconds 2
+    Invoke-DiskSpdFile 'ovl seq-read-1M-QD8 again (SSD)' $testFile @('-f2G', '-b1M', '-o8', '-t1', '-w0') $Seconds 2
+    $dest2 = "${D}:\data2\" + (Split-Path -Leaf $SourceDir)
+    $sw = [Diagnostics.Stopwatch]::StartNew()
+    $rc = Invoke-Native 'robocopy.exe' @($SourceDir, $dest2, '/MIR', '/COPY:DAT', '/DCOPY:T', '/R:1', '/W:1', '/MT:8', '/NP', '/NFL', '/NDL', '/NJH')
+    Write-VolumeCache -DriveLetter $D
+    $sw.Stop()
+    if ($rc.ExitCode -ge 8) { throw "robocopy (second copy) failed with exit code $($rc.ExitCode)" }
+    $copyMiBs = [math]::Round($src.Bytes / 1MB / $sw.Elapsed.TotalSeconds, 0)
+    Add-Note ('Second copy to {0}: {1} in {2:N1} s ({3} MiB/s), io = overlapped' -f $dest2, (Format-GiB $src.Bytes),
+        $sw.Elapsed.TotalSeconds, $copyMiBs)
+    Add-Result 'copy 2 (write-through, io = overlapped)' $copyMiBs $null $null $null ''
+    Disconnect-Loop
+    $disk = Connect-Loop
+    $D = Mount-TrialVolume $disk
+    $dest2 = "${D}:\data2\" + (Split-Path -Leaf $SourceDir)
+    $testFile = "${D}:\diskspd\test.dat"
+    Compare-Hashes $src (Get-TreeHashes $dest2) 'read 4 (second copy, io = overlapped)'
+    Get-NewStats 'read 4'
+
+    # 8. TRIM: free 15 GiB on the volume and see the zvol shrink.
+    $zBefore = Get-ZvolBytes
+    $trimsBefore = @(Select-String -LiteralPath $script:Serve.Log -Pattern 'NAS trim of').Count
+    Remove-Item -LiteralPath $testFile -Force
+    Remove-Item -LiteralPath "${D}:\data2" -Recurse -Force
+    Write-VolumeCache -DriveLetter $D
+    try { Optimize-Volume -DriveLetter $D -ReTrim -ErrorAction Stop } catch { Add-Note "Optimize-Volume -ReTrim: $($_.Exception.Message)" }
+    # ZFS frees the blocks over the next transaction groups.
+    $zAfter = $null
+    for ($i = 0; $i -lt 8; $i++) {
+        Start-Sleep -Seconds 5
+        $z = Get-ZvolBytes
+        if ($null -eq $z -or ($null -ne $zAfter -and $z -eq $zAfter)) { $zAfter = $z; break }
+        $zAfter = $z
+    }
+    $trimErrors = @(Select-String -LiteralPath $script:Serve.Log -Pattern 'NAS trim of').Count - $trimsBefore
+    Add-Note ('TRIM: deleted the second copy and the DiskSpd file and retrimmed; zvol {0} referenced {1} -> {2}; new NAS trim warnings: {3}' -f
+        $Zvol, (Format-Zvol $zBefore), (Format-Zvol $zAfter), $trimErrors)
+    if ($trimErrors -gt 0) { $failures.Add("NAS trims failed ($trimErrors warnings in the serve log)") }
+    Get-NewStats 'trim'
 
     if ($KeepRunning) {
         Add-Note "Left running: drive ${D}: is the nasdisk volume. Stop with: Disconnect-IscsiTarget -NodeAddress $LoopIqn, then nasdisk stop -c $ConfPath"
