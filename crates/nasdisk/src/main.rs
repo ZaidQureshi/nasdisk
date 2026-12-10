@@ -4,9 +4,11 @@
 //! file or partition on a local SSD, and serves the cached disk to the
 //! Windows inbox iSCSI initiator over the loopback address. The setup
 //! commands create the cache, format the volume and make the CHAP secret.
-//! `spike-target` and `probe-flush` are the Phase 0 measurement tools.
+//! `spike-target` and `probe-flush` are the Phase 0 measurement tools, and
+//! `bench-read` measures reads from the cache file alone.
 
 mod admin;
+mod bench;
 mod config;
 mod device;
 mod lock;
@@ -40,8 +42,10 @@ Commands:
   probe-flush    Show a raw disk's cache settings, then time writes with and
                  without flushes (Windows only; DESTROYS DATA in the range
                  it writes)
+  bench-read     Time random reads from a file the way serve reads its
+                 cache file (only reads)
 
-All commands but list-disks, spike-target and probe-flush need
+All commands but list-disks, spike-target, probe-flush and bench-read need
 --config FILE (or -c FILE), the configuration file. Example:
 
   nas_serial = 9d8a0f4ba15f000     # the NAS volume's SCSI serial number
@@ -52,9 +56,12 @@ All commands but list-disks, spike-target and probe-flush need
 
 Other settings: nas_path and nas_sector (a file instead of a disk, for
 tests), listen (default 127.0.0.1:3260), iqn, chap_user (default nasdisk),
-allowed_pids (default 4 on Windows, the initiator; any to allow all),
-workers (8), handles (16), fetch_unit (64K), stats_interval (60 seconds),
-warm_start (yes).
+allowed_pids (default 4 on Windows; any turns the connection check off),
+allowed_services (default MSiSCSI on Windows: the initiator's service,
+whose process opens its connections), workers (8), io (handles, or
+overlapped: how the NAS disk and the cache file are read and written on
+Windows), handles (16, with io = handles), fetch_unit (64K),
+stats_interval (60 seconds), warm_start (yes).
 
 serve options:
   -v, --verbose         More logging (repeat for protocol traces)
@@ -88,6 +95,17 @@ spike-target options:
   -v, --verbose         More logging (repeat for protocol traces)
   -q, --quiet           Warnings and errors only
 
+bench-read FILE options:
+  --threads N           Threads reading at once (default 8, as serve's
+                        workers)
+  --mode MODE           handles, overlapped or both (default both; see io)
+  --handles N           Handles for --mode handles (default 16)
+  --block SIZE          Read size (default 4K)
+  --span SIZE           Read within the first SIZE bytes (default 2G)
+  --seconds N           Seconds per mode, after 1 s of warm-up (default 10)
+  --aligned             Read into 4 KiB-aligned buffers (by default the
+                        buffers are unaligned and copied, as in serve)
+
 probe-flush options (all but --count and --offset are required):
   --disk N              Physical disk number (\\\\.\\PhysicalDriveN)
   --expect-size BYTES   Refuse to run unless the disk has exactly this size
@@ -116,6 +134,7 @@ fn main() -> ExitCode {
         Some("list-disks") => admin::list_disks(&args[1..]),
         Some("spike-target") => spike_target(&args[1..]),
         Some("probe-flush") => probe::probe_flush(&args[1..]),
+        Some("bench-read") => bench::bench_read(&args[1..]),
         Some("-V") | Some("--version") => {
             println!("nasdisk {}", env!("CARGO_PKG_VERSION"));
             Ok(())

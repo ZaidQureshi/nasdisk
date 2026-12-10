@@ -7,7 +7,7 @@ use crate::device::EngineDevice;
 use crate::lock;
 use crate::shutdown;
 use iscsi_target::chap::ChapCredentials;
-use iscsi_target::{error, info, logging, warn, Target, TargetConfig};
+use iscsi_target::{error, info, logging, warn, Target, TargetConfig, TargetStats};
 use nasdisk_engine::{Engine, Options, Stats};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, TcpListener, TcpStream};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -44,6 +44,8 @@ pub fn serve(args: &[String]) -> Result<(), String> {
     info!("NAS volume: {}", desc);
     let ssd = open_cache(&cfg)?;
     info!("cache: {} ({})", cfg.cache_path.display(), fmt_size(ssd.size()));
+    #[cfg(windows)]
+    info!("I/O to the NAS disk and the cache file: {}", cfg.io);
     let opts = Options { fetch_unit: cfg.fetch_unit, warm_start: cfg.warm_start, ..Options::default() };
     let (engine, report) = Engine::open(nas, ssd, opts).map_err(|e| format!("cannot attach the volume: {e}"))?;
     let engine = Arc::new(engine);
@@ -64,10 +66,13 @@ pub fn serve(args: &[String]) -> Result<(), String> {
         info!("cold start: {}", report.cold_reason);
     }
 
+    let started = Instant::now();
     let result = run(&cfg, &engine, chap);
     let closed = engine.close();
     let total = engine.stats();
-    info!("totals: {}", activity(&total, total.index.evictions));
+    let target_total = result.as_ref().map_or(TargetStats::default(), |t| *t);
+    let result = result.map(|_| ());
+    info!("totals: {}", activity(&total, total.index.evictions, &target_total, started.elapsed().as_secs_f64()));
     shutdown::finished();
     match (result, closed) {
         (Err(e), _) => Err(e),
@@ -79,8 +84,13 @@ pub fn serve(args: &[String]) -> Result<(), String> {
     }
 }
 
-/// Serves the disk until a stop is requested or the listener fails.
-fn run(cfg: &crate::config::Config, engine: &Arc<Engine>, chap: Option<ChapCredentials>) -> Result<(), String> {
+/// Serves the disk until a stop is requested or the listener fails; returns
+/// the target's final counters.
+fn run(
+    cfg: &crate::config::Config,
+    engine: &Arc<Engine>,
+    chap: Option<ChapCredentials>,
+) -> Result<TargetStats, String> {
     let uuid: String = engine.image().image_uuid.to_string().chars().filter(|c| *c != '-').collect();
     let serial = format!("NASDISK{}", uuid[..16].to_ascii_uppercase());
     let mut tc = TargetConfig::new(cfg.iqn.clone(), serial.clone());
@@ -88,6 +98,7 @@ fn run(cfg: &crate::config::Config, engine: &Arc<Engine>, chap: Option<ChapCrede
     tc.workers = cfg.workers;
     tc.chap = chap;
     tc.allowed_peer_pids = cfg.allowed_pids.clone();
+    tc.allowed_peer_services = cfg.allowed_services.clone();
     let target = Target::new(tc, Arc::new(EngineDevice(engine.clone())));
 
     let listener = TcpListener::bind(cfg.listen).map_err(|e| format!("cannot listen on {}: {e}", cfg.listen))?;
@@ -108,22 +119,36 @@ fn run(cfg: &crate::config::Config, engine: &Arc<Engine>, chap: Option<ChapCrede
     };
 
     let interval = Duration::from_secs(cfg.stats_interval);
-    let mut last = engine.stats();
-    let mut next = Instant::now() + interval;
+    let (mut last, mut last_target, mut last_at) = (engine.stats(), target.stats(), Instant::now());
+    let mut next = last_at + interval;
     while !shutdown::requested() && !server.is_finished() {
-        shutdown::sleep(Duration::from_millis(500));
-        if !interval.is_zero() && Instant::now() >= next {
-            let now = engine.stats();
+        let wait = if interval.is_zero() {
+            Duration::from_millis(500)
+        } else {
+            next.saturating_duration_since(Instant::now())
+        };
+        shutdown::sleep(wait.min(Duration::from_millis(500)));
+        let at = Instant::now();
+        if !interval.is_zero() && at >= next {
+            let (now, now_target) = (engine.stats(), target.stats());
             let d = now.since(&last);
             if d.read_ops + d.write_ops + d.flush_ops + d.unmap_ops > 0 {
                 info!(
                     "last {} s: {}",
                     interval.as_secs(),
-                    activity(&d, now.index.evictions.saturating_sub(last.index.evictions))
+                    activity(
+                        &d,
+                        now.index.evictions.saturating_sub(last.index.evictions),
+                        &now_target.since(&last_target),
+                        (at - last_at).as_secs_f64()
+                    )
                 );
             }
-            last = now;
-            next += interval;
+            (last, last_target, last_at) = (now, now_target, at);
+            // Skip intervals missed while the machine slept.
+            while next <= at {
+                next += interval;
+            }
         }
     }
 
@@ -157,7 +182,7 @@ fn run(cfg: &crate::config::Config, engine: &Arc<Engine>, chap: Option<ChapCrede
             error!("{} connection(s) did not end; closing the cache anyway", target.connections());
         }
     }
-    failed.map_or(Ok(()), Err)
+    failed.map_or(Ok(target.stats()), Err)
 }
 
 /// Where to connect to reach a listener bound to `listen`.
@@ -173,8 +198,54 @@ fn mib(b: u64) -> String {
     format!("{:.1} MiB", b as f64 / (1u64 << 20) as f64)
 }
 
-/// One line about the counters in `d`.
-fn activity(d: &Stats, evictions: u64) -> String {
+/// Milliseconds per request, or "-" when there were none.
+fn ms_each(ns: u64, count: u64) -> String {
+    if count == 0 {
+        return "-".into();
+    }
+    format!("{:.3} ms", ns as f64 / count as f64 / 1e6)
+}
+
+/// Where the time went: average latencies, and how many requests were in
+/// flight on average over `secs` seconds (total time / elapsed time).
+fn timing(d: &Stats, t: &TargetStats, secs: f64) -> String {
+    let secs = secs.max(1e-3);
+    let flight = |ns: u64| ns as f64 / 1e9 / secs;
+    let mut s = String::new();
+    if d.read_ops > 0 {
+        s += &format!(
+            "reads avg {} ({:.1} in flight; SSD {} per request x{}, NAS {} per request x{})",
+            ms_each(d.read_ns, d.read_ops),
+            flight(d.read_ns),
+            ms_each(d.ssd_read_ns, d.ssd_reads),
+            d.ssd_reads,
+            ms_each(d.nas_read_ns, d.nas_reads),
+            d.nas_reads
+        );
+    }
+    if d.write_ops > 0 {
+        if !s.is_empty() {
+            s += ", ";
+        }
+        s += &format!("writes avg {} ({:.1} in flight)", ms_each(d.write_ns, d.write_ops), flight(d.write_ns));
+    }
+    if t.commands > 0 {
+        if !s.is_empty() {
+            s += "; ";
+        }
+        s += &format!(
+            "target: {} commands, avg {} ({} waiting for a worker), {:.1} in flight",
+            t.commands,
+            ms_each(t.command_ns, t.commands),
+            ms_each(t.queued_ns, t.commands),
+            flight(t.command_ns)
+        );
+    }
+    s
+}
+
+/// One line about the counters in `d`, gathered over `secs` seconds.
+fn activity(d: &Stats, evictions: u64, t: &TargetStats, secs: f64) -> String {
     let mut s = format!("reads {} ({}", d.read_ops, mib(d.read_bytes));
     if d.read_bytes > 0 {
         s += &format!(", {:.1}% from the SSD", d.hit_bytes as f64 * 100.0 / d.read_bytes as f64);
@@ -207,6 +278,11 @@ fn activity(d: &Stats, evictions: u64) -> String {
             "; ERRORS: SSD reads {}, SSD writes {}, NAS trims {}",
             d.ssd_read_errors, d.ssd_write_errors, d.trim_errors
         );
+    }
+    let tm = timing(d, t, secs);
+    if !tm.is_empty() {
+        s += "; timing: ";
+        s += &tm;
     }
     s
 }
@@ -257,8 +333,32 @@ mod tests {
     #[test]
     fn activity_line() {
         let d = Stats { read_ops: 2, read_bytes: 4 << 20, hit_bytes: 1 << 20, ..Stats::default() };
-        let s = activity(&d, 0);
+        let s = activity(&d, 0, &TargetStats::default(), 1.0);
         assert!(s.starts_with("reads 2 (4.0 MiB, 25.0% from the SSD)"), "{s}");
         assert!(!s.contains("ERRORS"));
+    }
+
+    #[test]
+    fn timing_part() {
+        let d = Stats {
+            read_ops: 1000,
+            read_ns: 2_000_000_000,
+            ssd_reads: 1000,
+            ssd_read_ns: 1_500_000_000,
+            ..Stats::default()
+        };
+        let t = TargetStats { commands: 1000, command_ns: 8_000_000_000, queued_ns: 6_000_000_000 };
+        let s = activity(&d, 0, &t, 0.25);
+        assert!(
+            s.contains(
+                "timing: reads avg 2.000 ms (8.0 in flight; SSD 1.500 ms per request x1000, NAS - per request x0)"
+            ),
+            "{s}"
+        );
+        assert!(
+            s.contains("target: 1000 commands, avg 8.000 ms (6.000 ms waiting for a worker), 32.0 in flight"),
+            "{s}"
+        );
+        assert!(!activity(&Stats::default(), 0, &TargetStats::default(), 1.0).contains("timing"));
     }
 }

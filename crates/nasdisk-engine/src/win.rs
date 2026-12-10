@@ -7,7 +7,8 @@
 //! Windows mounts nothing on it and Disk Management never offers to
 //! initialize it, which would overwrite the volume header.
 
-use crate::storage::{FileStorage, TrimMode};
+use crate::storage::{FileStorage, IoMode, TrimMode};
+use std::cell::RefCell;
 use std::ffi::{c_void, OsStr};
 use std::fs::{File, OpenOptions};
 use std::io;
@@ -28,6 +29,9 @@ const FILE_ATTRIBUTE_COMPRESSED: u32 = 0x800;
 const FILE_ATTRIBUTE_NOT_CONTENT_INDEXED: u32 = 0x2000;
 const FILE_ATTRIBUTE_ENCRYPTED: u32 = 0x4000;
 const FILE_FLAG_NO_BUFFERING: u32 = 0x2000_0000;
+const FILE_FLAG_OVERLAPPED: u32 = 0x4000_0000;
+const FILE_SKIP_SET_EVENT_ON_HANDLE: u8 = 0x2;
+const ERROR_IO_PENDING: i32 = 997;
 const TOKEN_ADJUST_PRIVILEGES: u32 = 0x20;
 const TOKEN_QUERY: u32 = 0x8;
 const SE_PRIVILEGE_ENABLED: u32 = 0x2;
@@ -44,6 +48,11 @@ const PROPERTY_STANDARD_QUERY: u32 = 0;
 const DISK_ATTRIBUTE_OFFLINE: u64 = 0x1;
 const DISK_ATTRIBUTE_READ_ONLY: u64 = 0x2;
 const DEVICE_DSM_ACTION_TRIM: u32 = 1;
+/// The trimmed ranges hold no file data. Without it the disk class driver
+/// refuses trims (STATUS_TRIM_READ_ZERO_NOT_SUPPORTED, Win32 error 326,
+/// "Device does not support file-level TRIM") on disks that do not promise
+/// to read zeros afterwards, as the TrueNAS LUN does not.
+const DEVICE_DSM_FLAG_TRIM_NOT_FS_ALLOCATED: u32 = 0x8000_0000;
 
 /// STORAGE_BUS_TYPE of an iSCSI disk.
 pub const BUS_TYPE_ISCSI: u32 = 9;
@@ -69,8 +78,29 @@ struct TokenPrivileges {
     attributes: u32,
 }
 
+#[repr(C)]
+struct Overlapped {
+    internal: usize,
+    internal_high: usize,
+    offset: u32,
+    offset_high: u32,
+    event: *mut c_void,
+}
+
 #[link(name = "kernel32")]
 extern "system" {
+    fn ReadFile(file: *mut c_void, buf: *mut c_void, len: u32, read: *mut u32, overlapped: *mut Overlapped) -> i32;
+    fn WriteFile(
+        file: *mut c_void,
+        buf: *const c_void,
+        len: u32,
+        written: *mut u32,
+        overlapped: *mut Overlapped,
+    ) -> i32;
+    fn GetOverlappedResult(file: *mut c_void, overlapped: *const Overlapped, done: *mut u32, wait: i32) -> i32;
+    fn CreateEventW(security: *const c_void, manual_reset: i32, initial: i32, name: *const u16) -> *mut c_void;
+    fn FlushFileBuffers(file: *mut c_void) -> i32;
+    fn SetFileCompletionNotificationModes(file: *mut c_void, flags: u8) -> i32;
     fn DeviceIoControl(
         device: *mut c_void,
         code: u32,
@@ -79,7 +109,7 @@ extern "system" {
         out_buf: *mut c_void,
         out_len: u32,
         returned: *mut u32,
-        overlapped: *mut c_void,
+        overlapped: *mut Overlapped,
     ) -> i32;
     fn CreateFileW(
         name: *const u16,
@@ -120,8 +150,8 @@ fn wide(s: &OsStr) -> Vec<u16> {
     s.encode_wide().chain(Some(0)).collect()
 }
 
-/// DeviceIoControl with buffered input and output; returns the bytes
-/// written to `out`.
+/// DeviceIoControl with buffered input and output on a synchronous handle;
+/// returns the bytes written to `out`.
 fn ioctl(f: &File, code: u32, input: &[u8], out: &mut [u8]) -> io::Result<usize> {
     let mut n = 0u32;
     // SAFETY: the buffers are valid for the lengths passed, and the call is
@@ -142,6 +172,147 @@ fn ioctl(f: &File, code: u32, input: &[u8], out: &mut [u8]) -> io::Result<usize>
         return Err(io::Error::last_os_error());
     }
     Ok(n as usize)
+}
+
+/// A handle that device controls can be sent through.
+pub(crate) enum Ioctl<'a> {
+    Sync(&'a File),
+    Overlapped(&'a OverlappedFile),
+}
+
+impl Ioctl<'_> {
+    fn call(&self, code: u32, input: &[u8], out: &mut [u8]) -> io::Result<usize> {
+        match self {
+            Ioctl::Sync(f) => ioctl(f, code, input, out),
+            Ioctl::Overlapped(f) => f.ioctl(code, input, out),
+        }
+    }
+}
+
+/// An event for this thread's overlapped requests, closed when the thread
+/// ends.
+struct Event(*mut c_void);
+
+impl Drop for Event {
+    fn drop(&mut self) {
+        // SAFETY: the handle came from CreateEventW and is closed only here.
+        unsafe { CloseHandle(self.0) };
+    }
+}
+
+thread_local! {
+    static EVENT: RefCell<Option<Event>> = const { RefCell::new(None) };
+}
+
+fn thread_event() -> io::Result<*mut c_void> {
+    EVENT.with(|e| {
+        let mut e = e.borrow_mut();
+        if let Some(ev) = &*e {
+            return Ok(ev.0);
+        }
+        // Manual reset, as GetOverlappedResult expects; every request
+        // resets it when it starts.
+        // SAFETY: no name and no security attributes.
+        let h = unsafe { CreateEventW(null(), 1, 0, null()) };
+        if h.is_null() {
+            return Err(io::Error::last_os_error());
+        }
+        *e = Some(Event(h));
+        Ok(h)
+    })
+}
+
+/// A file or disk opened for overlapped I/O. Every request names its offset
+/// and waits for its own completion on a per-thread event, so requests from
+/// different threads run at the same time. The std I/O methods of the
+/// underlying `File` must never be used on it: they expect a synchronous
+/// handle.
+pub(crate) struct OverlappedFile {
+    file: File,
+}
+
+impl OverlappedFile {
+    fn new(file: File) -> Self {
+        // Completions need not signal the file handle itself: requests wait
+        // on their own events. Best effort.
+        // SAFETY: a valid handle.
+        unsafe { SetFileCompletionNotificationModes(file.as_raw_handle(), FILE_SKIP_SET_EVENT_ON_HANDLE) };
+        OverlappedFile { file }
+    }
+
+    /// Starts a request with `start`, which gets the OVERLAPPED to use, and
+    /// waits for it. Returns the bytes transferred.
+    fn request(&self, off: u64, start: impl FnOnce(*mut Overlapped) -> i32) -> io::Result<u32> {
+        let event = thread_event()?;
+        let mut ov =
+            Overlapped { internal: 0, internal_high: 0, offset: off as u32, offset_high: (off >> 32) as u32, event };
+        if start(&mut ov as *mut Overlapped) == 0 {
+            let e = io::Error::last_os_error();
+            if e.raw_os_error() != Some(ERROR_IO_PENDING) {
+                // The request did not start.
+                return Err(e);
+            }
+        }
+        let mut n = 0u32;
+        // Waits until the request is complete, so `ov` and the buffer it
+        // uses outlive it.
+        // SAFETY: ov is the OVERLAPPED of a request started on this handle.
+        if unsafe { GetOverlappedResult(self.file.as_raw_handle(), &ov, &mut n, 1) } == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(n)
+    }
+
+    pub(crate) fn read_at(&self, mut off: u64, mut buf: &mut [u8]) -> io::Result<()> {
+        let h = self.file.as_raw_handle();
+        while !buf.is_empty() {
+            let len = buf.len().min(1 << 30) as u32;
+            let p = buf.as_mut_ptr();
+            // SAFETY: p is valid for len bytes until the request completes,
+            // which `request` waits for.
+            let n = self.request(off, |ov| unsafe { ReadFile(h, p.cast(), len, null_mut(), ov) })?;
+            if n == 0 {
+                return Err(io::ErrorKind::UnexpectedEof.into());
+            }
+            buf = &mut buf[n as usize..];
+            off += n as u64;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn write_at(&self, mut off: u64, mut buf: &[u8]) -> io::Result<()> {
+        let h = self.file.as_raw_handle();
+        while !buf.is_empty() {
+            let len = buf.len().min(1 << 30) as u32;
+            let p = buf.as_ptr();
+            // SAFETY: as for read_at.
+            let n = self.request(off, |ov| unsafe { WriteFile(h, p.cast(), len, null_mut(), ov) })?;
+            if n == 0 {
+                return Err(io::ErrorKind::WriteZero.into());
+            }
+            buf = &buf[n as usize..];
+            off += n as u64;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn flush(&self) -> io::Result<()> {
+        // SAFETY: a valid handle; FlushFileBuffers is synchronous on any
+        // handle.
+        if unsafe { FlushFileBuffers(self.file.as_raw_handle()) } == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(())
+    }
+
+    fn ioctl(&self, code: u32, input: &[u8], out: &mut [u8]) -> io::Result<usize> {
+        let h = self.file.as_raw_handle();
+        let (ip, il) = (if input.is_empty() { null() } else { input.as_ptr().cast() }, input.len() as u32);
+        let (op, ol) = (if out.is_empty() { null_mut() } else { out.as_mut_ptr().cast() }, out.len() as u32);
+        // SAFETY: the buffers stay valid until the request completes.
+        let n = self.request(0, |ov| unsafe { DeviceIoControl(h, code, ip, il, op, ol, null_mut(), ov) })?;
+        Ok(n as usize)
+    }
 }
 
 fn le32(b: &[u8], at: usize) -> u32 {
@@ -261,47 +432,59 @@ pub fn set_disk_offline(number: u32, offline: bool) -> io::Result<()> {
     Ok(())
 }
 
-/// Opens a physical disk for raw unbuffered I/O through `handles` handles,
-/// so that many requests can run at once. Needs administrator rights.
-pub fn open_disk(number: u32, handles: usize) -> io::Result<FileStorage> {
+/// Opens a physical disk for raw unbuffered I/O that many requests can use
+/// at once. Needs administrator rights.
+pub fn open_disk(number: u32, mode: IoMode) -> io::Result<FileStorage> {
     let info = query_disk(number)?;
     if !info.sector.is_power_of_two() || !(512..=4096).contains(&info.sector) {
         return Err(io::Error::other(format!("disk {number} has unsupported {}-byte sectors", info.sector)));
     }
-    let files = (0..handles.max(1))
-        .map(|_| {
-            OpenOptions::new()
-                .read(true)
-                .write(true)
-                .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE)
-                .custom_flags(FILE_FLAG_NO_BUFFERING)
-                .open(info.path())
-        })
-        .collect::<io::Result<Vec<File>>>()?;
-    Ok(FileStorage::from_files(files, info.size, info.sector, true, TrimMode::Disk))
+    let open = |flags: u32| {
+        OpenOptions::new()
+            .read(true)
+            .write(true)
+            .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE)
+            .custom_flags(flags)
+            .open(info.path())
+    };
+    Ok(match mode {
+        IoMode::Handles(n) => {
+            let files = (0..n.max(1)).map(|_| open(FILE_FLAG_NO_BUFFERING)).collect::<io::Result<Vec<File>>>()?;
+            FileStorage::from_files(files, info.size, info.sector, true, TrimMode::Disk)
+        }
+        IoMode::Overlapped => {
+            let f = OverlappedFile::new(open(FILE_FLAG_NO_BUFFERING | FILE_FLAG_OVERLAPPED)?);
+            FileStorage::from_overlapped(f, info.size, info.sector, true, TrimMode::Disk)
+        }
+    })
 }
 
 /// Trims a byte range of a raw disk (SCSI UNMAP on an iSCSI disk), in
 /// pieces of at most 1 GiB.
-pub(crate) fn trim_disk(f: &File, off: u64, len: u64) -> io::Result<()> {
+pub(crate) fn trim_disk(h: &Ioctl<'_>, off: u64, len: u64) -> io::Result<()> {
     const MAX: u64 = 1 << 30;
     let end = off + len;
     let mut at = off;
     while at < end {
         let n = (end - at).min(MAX);
-        // DEVICE_MANAGE_DATA_SET_ATTRIBUTES (28 bytes) then one
-        // DEVICE_DATA_SET_RANGE at the next 8-byte boundary.
-        let mut b = [0u8; 48];
-        b[0..4].copy_from_slice(&28u32.to_le_bytes());
-        b[4..8].copy_from_slice(&DEVICE_DSM_ACTION_TRIM.to_le_bytes());
-        b[20..24].copy_from_slice(&32u32.to_le_bytes());
-        b[24..28].copy_from_slice(&16u32.to_le_bytes());
-        b[32..40].copy_from_slice(&at.to_le_bytes());
-        b[40..48].copy_from_slice(&n.to_le_bytes());
-        ioctl(f, IOCTL_STORAGE_MANAGE_DATA_SET_ATTRIBUTES, &b, &mut [])?;
+        h.call(IOCTL_STORAGE_MANAGE_DATA_SET_ATTRIBUTES, &trim_request(at, n), &mut [])?;
         at += n;
     }
     Ok(())
+}
+
+/// DEVICE_MANAGE_DATA_SET_ATTRIBUTES (28 bytes) for a trim of one range,
+/// then the DEVICE_DATA_SET_RANGE at the next 8-byte boundary.
+fn trim_request(off: u64, len: u64) -> [u8; 48] {
+    let mut b = [0u8; 48];
+    b[0..4].copy_from_slice(&28u32.to_le_bytes());
+    b[4..8].copy_from_slice(&DEVICE_DSM_ACTION_TRIM.to_le_bytes());
+    b[8..12].copy_from_slice(&DEVICE_DSM_FLAG_TRIM_NOT_FS_ALLOCATED.to_le_bytes());
+    b[20..24].copy_from_slice(&32u32.to_le_bytes());
+    b[24..28].copy_from_slice(&16u32.to_le_bytes());
+    b[32..40].copy_from_slice(&off.to_le_bytes());
+    b[40..48].copy_from_slice(&len.to_le_bytes());
+    b
 }
 
 /// Enables a privilege the process token holds but has disabled.
@@ -406,36 +589,125 @@ pub fn create_cache_file(path: &Path, size: u64, progress: &mut dyn FnMut(u64)) 
     result
 }
 
-/// Opens the cache file for unbuffered I/O through `handles` handles. It
-/// cannot be deleted or renamed while open.
-pub fn open_cache_file(path: &Path, handles: usize) -> io::Result<FileStorage> {
-    let open = || {
+/// Opens the cache file for unbuffered I/O that many requests can use at
+/// once. It cannot be deleted or renamed while open.
+pub fn open_cache_file(path: &Path, mode: IoMode) -> io::Result<FileStorage> {
+    let open = |flags: u32| {
         OpenOptions::new()
             .read(true)
             .write(true)
             .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE)
-            .custom_flags(FILE_FLAG_NO_BUFFERING)
+            .custom_flags(flags)
             .open(path)
     };
-    let first = open()?;
-    let meta = first.metadata()?;
-    let bad =
-        meta.file_attributes() & (FILE_ATTRIBUTE_COMPRESSED | FILE_ATTRIBUTE_ENCRYPTED | FILE_ATTRIBUTE_SPARSE_FILE);
-    if bad != 0 {
-        return Err(io::Error::other(format!(
-            "{} is compressed, encrypted or sparse (attributes {bad:#x}); create it again in a plain folder",
-            path.display()
-        )));
-    }
-    let mut files = vec![first];
-    for _ in 1..handles.max(1) {
-        files.push(open()?);
-    }
-    Ok(FileStorage::from_files(files, meta.len() / 4096 * 4096, 4096, true, TrimMode::Ignore))
+    let check = |f: &File| -> io::Result<u64> {
+        let meta = f.metadata()?;
+        let bad = meta.file_attributes()
+            & (FILE_ATTRIBUTE_COMPRESSED | FILE_ATTRIBUTE_ENCRYPTED | FILE_ATTRIBUTE_SPARSE_FILE);
+        if bad != 0 {
+            return Err(io::Error::other(format!(
+                "{} is compressed, encrypted or sparse (attributes {bad:#x}); create it again in a plain folder",
+                path.display()
+            )));
+        }
+        Ok(meta.len() / 4096 * 4096)
+    };
+    Ok(match mode {
+        IoMode::Handles(n) => {
+            let first = open(FILE_FLAG_NO_BUFFERING)?;
+            let size = check(&first)?;
+            let mut files = vec![first];
+            for _ in 1..n.max(1) {
+                files.push(open(FILE_FLAG_NO_BUFFERING)?);
+            }
+            FileStorage::from_files(files, size, 4096, true, TrimMode::Ignore)
+        }
+        IoMode::Overlapped => {
+            let f = open(FILE_FLAG_NO_BUFFERING | FILE_FLAG_OVERLAPPED)?;
+            let size = check(&f)?;
+            FileStorage::from_overlapped(OverlappedFile::new(f), size, 4096, true, TrimMode::Ignore)
+        }
+    })
 }
 
 #[cfg(target_pointer_width = "64")]
 const _: () = {
     assert!(size_of::<TokenPrivileges>() == 16);
     assert!(size_of::<SecurityAttributes>() == 24);
+    assert!(size_of::<Overlapped>() == 32);
 };
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::align::AlignedBuf;
+    use crate::storage::Storage;
+    use std::sync::Arc;
+
+    fn temp_file(tag: &str, size: usize) -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!("nasdisk-win-{tag}-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let p = dir.join("f.bin");
+        std::fs::write(&p, vec![0u8; size]).unwrap();
+        p
+    }
+
+    #[test]
+    fn trim_request_layout() {
+        let b = trim_request(1 << 20, 4096);
+        assert_eq!(le32(&b, 0), 28);
+        assert_eq!(le32(&b, 4), DEVICE_DSM_ACTION_TRIM);
+        assert_eq!(le32(&b, 8), DEVICE_DSM_FLAG_TRIM_NOT_FS_ALLOCATED);
+        assert_eq!(le32(&b, 12), 0);
+        assert_eq!(le32(&b, 20), 32);
+        assert_eq!(le32(&b, 24), 16);
+        assert_eq!(le64(&b, 32), 1 << 20);
+        assert_eq!(le64(&b, 40), 4096);
+    }
+
+    #[test]
+    fn both_io_modes_read_back_what_they_wrote() {
+        for (tag, mode) in [("overlapped", IoMode::Overlapped), ("handles", IoMode::Handles(4))] {
+            let p = temp_file(tag, 8 << 20);
+            let s = Arc::new(open_cache_file(&p, mode).unwrap());
+            assert_eq!(s.size(), 8 << 20);
+            // An unaligned source buffer, then an aligned read back.
+            let mut src = vec![0u8; (64 << 10) + 16];
+            for (i, b) in src.iter_mut().enumerate() {
+                *b = (i * 7 + 3) as u8;
+            }
+            s.write_at(4096, &src[16..]).unwrap();
+            let mut a = AlignedBuf::zeroed(64 << 10);
+            s.read_at(4096, &mut a).unwrap();
+            assert_eq!(&a[..], &src[16..], "{mode}");
+            // An unaligned destination.
+            let mut u = vec![0u8; 8192 + 8];
+            s.read_at(4096, &mut u[8..]).unwrap();
+            assert_eq!(&u[8..], &src[16..16 + 8192], "{mode}");
+            // Many threads at once, each on its own blocks.
+            let threads: Vec<_> = (0..8u8)
+                .map(|t| {
+                    let s = s.clone();
+                    std::thread::spawn(move || {
+                        for k in 0..32u64 {
+                            let off = (1 << 20) + (k * 8 + t as u64) * 4096;
+                            let mut b = AlignedBuf::zeroed(4096);
+                            b.fill(t ^ k as u8);
+                            s.write_at(off, &b).unwrap();
+                            let mut r = AlignedBuf::zeroed(4096);
+                            s.read_at(off, &mut r).unwrap();
+                            assert!(r.iter().all(|&x| x == t ^ k as u8));
+                        }
+                    })
+                })
+                .collect();
+            for t in threads {
+                t.join().unwrap();
+            }
+            s.flush().unwrap();
+            assert!(s.read_at((8 << 20) - 4096, &mut AlignedBuf::zeroed(8192)).is_err());
+            drop(s);
+            std::fs::remove_dir_all(p.parent().unwrap()).unwrap();
+        }
+    }
+}

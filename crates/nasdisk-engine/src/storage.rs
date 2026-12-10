@@ -312,10 +312,11 @@ impl Storage for MemStorage {
 /// A file or device opened with the platform's positional I/O.
 ///
 /// On Windows, I/O on one synchronous handle is serialized by the I/O
-/// manager, so the file is opened several times and each request borrows a
-/// handle.
+/// manager, so the file is either opened several times, each request
+/// borrowing a handle ([`IoMode::Handles`]), or opened once for overlapped
+/// I/O, where requests never wait for each other ([`IoMode::Overlapped`]).
 pub struct FileStorage {
-    handles: Handles,
+    io: Io,
     size: u64,
     sector: u32,
     /// Unbuffered I/O: buffers that are not 4 KiB-aligned are copied
@@ -323,6 +324,47 @@ pub struct FileStorage {
     aligned: bool,
     bounce: BufPool,
     trim: TrimMode,
+}
+
+/// How a [`FileStorage`] on Windows issues its I/O. Elsewhere both modes use
+/// the positional I/O of one file descriptor, which never serializes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum IoMode {
+    /// This many synchronous handles; each request borrows one.
+    Handles(usize),
+    /// One handle opened for overlapped I/O; each request waits for its own
+    /// completion.
+    Overlapped,
+}
+
+impl IoMode {
+    /// Parses `handles`, `handles:N` or `overlapped`; plain `handles` uses
+    /// `default_handles` handles.
+    pub fn parse(s: &str, default_handles: usize) -> Option<IoMode> {
+        match s.trim() {
+            "overlapped" => Some(IoMode::Overlapped),
+            "handles" => Some(IoMode::Handles(default_handles)),
+            other => {
+                let n: usize = other.strip_prefix("handles:")?.parse().ok()?;
+                (1..=64).contains(&n).then_some(IoMode::Handles(n))
+            }
+        }
+    }
+}
+
+impl std::fmt::Display for IoMode {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            IoMode::Handles(n) => write!(f, "{n} synchronous handles"),
+            IoMode::Overlapped => write!(f, "overlapped I/O"),
+        }
+    }
+}
+
+enum Io {
+    Handles(Handles),
+    #[cfg(windows)]
+    Overlapped(crate::win::OverlappedFile),
 }
 
 /// How [`FileStorage`] passes trims on.
@@ -392,7 +434,39 @@ impl FileStorage {
     /// Wraps handles that are all open on the same file or device.
     pub(crate) fn from_files(files: Vec<File>, size: u64, sector: u32, aligned: bool, trim: TrimMode) -> Self {
         assert!(!files.is_empty());
-        FileStorage { handles: Handles::new(files), size, sector, aligned, bounce: BufPool::new(32, 16 << 20), trim }
+        Self::with_io(Io::Handles(Handles::new(files)), size, sector, aligned, trim)
+    }
+
+    /// Wraps one handle opened for overlapped I/O.
+    #[cfg(windows)]
+    pub(crate) fn from_overlapped(
+        file: crate::win::OverlappedFile,
+        size: u64,
+        sector: u32,
+        aligned: bool,
+        trim: TrimMode,
+    ) -> Self {
+        Self::with_io(Io::Overlapped(file), size, sector, aligned, trim)
+    }
+
+    fn with_io(io: Io, size: u64, sector: u32, aligned: bool, trim: TrimMode) -> Self {
+        FileStorage { io, size, sector, aligned, bounce: BufPool::new(32, 16 << 20), trim }
+    }
+
+    fn pread(&self, off: u64, buf: &mut [u8]) -> io::Result<()> {
+        match &self.io {
+            Io::Handles(h) => h.with(|f| pread(f, off, buf)),
+            #[cfg(windows)]
+            Io::Overlapped(f) => f.read_at(off, buf),
+        }
+    }
+
+    fn pwrite(&self, off: u64, buf: &[u8]) -> io::Result<()> {
+        match &self.io {
+            Io::Handles(h) => h.with(|f| pwrite(f, off, buf)),
+            #[cfg(windows)]
+            Io::Overlapped(f) => f.write_at(off, buf),
+        }
     }
 
     fn misaligned(&self, p: *const u8) -> bool {
@@ -466,11 +540,11 @@ impl Storage for FileStorage {
         check_range(off, buf.len() as u64, self.sector, self.size)?;
         if self.misaligned(buf.as_ptr()) {
             let mut t = self.bounce.get(buf.len());
-            self.handles.with(|f| pread(f, off, &mut t))?;
+            self.pread(off, &mut t)?;
             buf.copy_from_slice(&t);
             return Ok(());
         }
-        self.handles.with(|f| pread(f, off, buf))
+        self.pread(off, buf)
     }
 
     fn write_at(&self, off: u64, buf: &[u8]) -> io::Result<()> {
@@ -478,13 +552,17 @@ impl Storage for FileStorage {
         if self.misaligned(buf.as_ptr()) {
             let mut t = self.bounce.get(buf.len());
             t.copy_from_slice(buf);
-            return self.handles.with(|f| pwrite(f, off, &t));
+            return self.pwrite(off, &t);
         }
-        self.handles.with(|f| pwrite(f, off, buf))
+        self.pwrite(off, buf)
     }
 
     fn flush(&self) -> io::Result<()> {
-        self.handles.files[0].sync_data()
+        match &self.io {
+            Io::Handles(h) => h.files[0].sync_data(),
+            #[cfg(windows)]
+            Io::Overlapped(f) => f.flush(),
+        }
     }
 
     fn trim(&self, off: u64, len: u64) -> io::Result<()> {
@@ -492,7 +570,10 @@ impl Storage for FileStorage {
         match self.trim {
             TrimMode::Ignore => Ok(()),
             #[cfg(windows)]
-            TrimMode::Disk => self.handles.with(|f| crate::win::trim_disk(f, off, len)),
+            TrimMode::Disk => match &self.io {
+                Io::Handles(h) => h.with(|f| crate::win::trim_disk(&crate::win::Ioctl::Sync(f), off, len)),
+                Io::Overlapped(f) => crate::win::trim_disk(&crate::win::Ioctl::Overlapped(f), off, len),
+            },
         }
     }
 }

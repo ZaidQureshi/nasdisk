@@ -21,4 +21,4 @@ pub mod win;
 pub use engine::{create_cache, format_image, set_warning_sink, Engine, ImageParams, OpenReport, Options, Stats};
 pub use format::Uuid;
 pub use index::IndexStats;
-pub use storage::{FileStorage, MemStorage, Storage};
+pub use storage::{FileStorage, IoMode, MemStorage, Storage};

@@ -93,7 +93,7 @@ pub(crate) fn open_nas(cfg: &Config, any_bus: bool) -> Result<(Arc<dyn Storage>,
                 win::set_disk_offline(d.number, true)
                     .map_err(|e| format!("cannot take disk {} offline (run as administrator): {e}", d.number))?;
             }
-            let f = win::open_disk(d.number, cfg.handles)
+            let f = win::open_disk(d.number, cfg.io)
                 .map_err(|e| format!("cannot open disk {} (run as administrator): {e}", d.number))?;
             let desc = format!(
                 "disk {} ({} {}, serial {}, {}, {}-byte sectors)",
@@ -117,7 +117,7 @@ pub(crate) fn open_nas(cfg: &Config, any_bus: bool) -> Result<(Arc<dyn Storage>,
 pub(crate) fn open_cache(cfg: &Config) -> Result<Arc<dyn Storage>, String> {
     let p = &cfg.cache_path;
     #[cfg(windows)]
-    let f = nasdisk_engine::win::open_cache_file(p, cfg.handles);
+    let f = nasdisk_engine::win::open_cache_file(p, cfg.io);
     #[cfg(not(windows))]
     let f = FileStorage::open(p, 4096);
     Ok(Arc::new(f.map_err(|e| format!("cannot open the cache file {}: {e}", p.display()))?))

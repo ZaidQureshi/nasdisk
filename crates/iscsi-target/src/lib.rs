@@ -52,9 +52,13 @@ pub struct TargetConfig {
     /// Discovery sessions may still log in without it.
     pub chap: Option<chap::ChapCredentials>,
     /// When set, only connections whose initiator end belongs to one of
-    /// these processes are accepted (Windows only; the Microsoft iSCSI
-    /// initiator runs in the kernel, PID 4).
+    /// these processes, or to the process of one of
+    /// `allowed_peer_services`, are accepted (Windows only).
     pub allowed_peer_pids: Option<Vec<u32>>,
+    /// Windows services whose process may connect when
+    /// `allowed_peer_pids` is set. The Microsoft iSCSI initiator's
+    /// connections belong to the process of its service, MSiSCSI.
+    pub allowed_peer_services: Vec<String>,
 }
 
 impl TargetConfig {
@@ -71,8 +75,39 @@ impl TargetConfig {
             workers: 8,
             chap: None,
             allowed_peer_pids: None,
+            allowed_peer_services: Vec::new(),
         }
     }
+}
+
+/// Counters of the commands run on the worker pool.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct TargetStats {
+    /// Commands run.
+    pub commands: u64,
+    /// Time from handing each command to the pool to queueing its
+    /// response, summed, in nanoseconds.
+    pub command_ns: u64,
+    /// The part of `command_ns` spent waiting for a free worker.
+    pub queued_ns: u64,
+}
+
+impl TargetStats {
+    /// The growth since `earlier`.
+    pub fn since(&self, earlier: &TargetStats) -> TargetStats {
+        TargetStats {
+            commands: self.commands.wrapping_sub(earlier.commands),
+            command_ns: self.command_ns.wrapping_sub(earlier.command_ns),
+            queued_ns: self.queued_ns.wrapping_sub(earlier.queued_ns),
+        }
+    }
+}
+
+#[derive(Default)]
+pub(crate) struct Counters {
+    pub commands: AtomicU64,
+    pub command_ns: AtomicU64,
+    pub queued_ns: AtomicU64,
 }
 
 /// A target with one logical unit.
@@ -80,6 +115,7 @@ pub struct Target {
     pub config: TargetConfig,
     pub lun: scsi::LogicalUnit,
     pub(crate) workers: Option<exec::Pool>,
+    pub(crate) counters: Counters,
     next_tsih: AtomicU16,
     /// Open connections, so they can be closed at shutdown.
     conns: Mutex<HashMap<u64, TcpStream>>,
@@ -99,6 +135,7 @@ impl Target {
             lun: scsi::LogicalUnit::new(device, &id),
             config,
             workers,
+            counters: Counters::default(),
             next_tsih: AtomicU16::new(1),
             conns: Mutex::new(HashMap::new()),
             next_conn: AtomicU64::new(1),
@@ -110,6 +147,15 @@ impl Target {
     pub fn disconnect_all(&self) {
         for s in self.conns.lock().unwrap_or_else(|e| e.into_inner()).values() {
             let _ = s.shutdown(Shutdown::Both);
+        }
+    }
+
+    /// The counters of the commands run on the worker pool.
+    pub fn stats(&self) -> TargetStats {
+        TargetStats {
+            commands: self.counters.commands.load(Ordering::Relaxed),
+            command_ns: self.counters.command_ns.load(Ordering::Relaxed),
+            queued_ns: self.counters.queued_ns.load(Ordering::Relaxed),
         }
     }
 
@@ -161,15 +207,15 @@ pub fn serve_until(listener: TcpListener, target: Arc<Target>, stop: Arc<AtomicB
             Ok(pid) => info!("connection from {} (process {})", peer, pid),
             Err(_) => debug!("connection from {}", peer),
         }
-        if let Some(allowed) = &target.config.allowed_peer_pids {
-            match owner {
-                Ok(pid) if allowed.contains(&pid) => {}
-                Ok(pid) => {
-                    warn!("refusing the connection from {}: it belongs to process {}", peer, pid);
-                    continue;
-                }
-                Err(e) => {
-                    warn!("refusing the connection from {}: cannot tell which process owns it: {}", peer, e);
+        if let Some(pids) = &target.config.allowed_peer_pids {
+            let verdict = match owner {
+                Ok(pid) => peer::check_owner(pid, pids, &target.config.allowed_peer_services),
+                Err(e) => Err(format!("cannot tell which process owns it: {}", e)),
+            };
+            match verdict {
+                Ok(why) => debug!("accepting the connection from {}: {}", peer, why),
+                Err(why) => {
+                    warn!("refusing the connection from {}: {}", peer, why);
                     continue;
                 }
             }

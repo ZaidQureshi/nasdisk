@@ -11,6 +11,7 @@
 //! ```
 
 use crate::parse_size;
+use nasdisk_engine::IoMode;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 
@@ -39,11 +40,14 @@ pub struct Config {
     /// Processes allowed to own the initiator end of a connection; `None`
     /// allows any.
     pub allowed_pids: Option<Vec<u32>>,
+    /// Windows services whose process may also own it (when
+    /// `allowed_pids` is set).
+    pub allowed_services: Vec<String>,
     pub workers: usize,
-    /// Handles opened on the NAS disk and the cache file (Windows; one
-    /// file descriptor serves any number of threads elsewhere).
+    /// How the NAS disk and the cache file are read and written (Windows;
+    /// one file descriptor serves any number of threads elsewhere).
     #[cfg_attr(not(windows), allow(dead_code))]
-    pub handles: usize,
+    pub io: IoMode,
     pub fetch_unit: u32,
     /// Seconds between statistics lines; 0 turns them off.
     pub stats_interval: u64,
@@ -80,8 +84,10 @@ impl Config {
         let mut chap_user = "nasdisk".to_string();
         let mut chap_secret_file = None;
         let mut allowed_pids = if cfg!(windows) { Some(vec![4]) } else { None };
+        let mut allowed_services = if cfg!(windows) { vec!["MSiSCSI".to_string()] } else { Vec::new() };
         let mut workers = 8usize;
         let mut handles = 16usize;
+        let mut overlapped = false;
         let mut fetch_unit = 64u32 << 10;
         let mut stats_interval = 60u64;
         let mut warm_start = true;
@@ -124,8 +130,23 @@ impl Config {
                         Some(v.split(',').map(|p| number(k, p.trim())).collect::<Result<_, _>>().map_err(at)?)
                     }
                 }
+                "allowed_services" => {
+                    allowed_services = v
+                        .split(',')
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("none"))
+                        .map(str::to_string)
+                        .collect()
+                }
                 "workers" => workers = number(k, v).map_err(at)?,
                 "handles" => handles = number(k, v).map_err(at)?,
+                "io" => {
+                    overlapped = match v.to_ascii_lowercase().as_str() {
+                        "overlapped" => true,
+                        "handles" => false,
+                        _ => return Err(at("io must be overlapped or handles".into())),
+                    }
+                }
                 "fetch_unit" => {
                     let u = parse_size(v).map_err(at)?;
                     if u == 0 || u % 4096 != 0 || (256 << 10) % u != 0 {
@@ -169,8 +190,9 @@ impl Config {
             chap_user,
             chap_secret_file,
             allowed_pids,
+            allowed_services,
             workers,
-            handles,
+            io: if overlapped { IoMode::Overlapped } else { IoMode::Handles(handles) },
             fetch_unit,
             stats_interval,
             warm_start,
@@ -208,6 +230,8 @@ mod tests {
         assert_eq!(c.cache_size, Some(48 << 30));
         assert_eq!(c.iqn, "iqn.2026-12.local.nasdisk:steam");
         assert_eq!(c.allowed_pids, Some(vec![4, 8]));
+        assert_eq!(c.allowed_services, if cfg!(windows) { vec!["MSiSCSI".to_string()] } else { vec![] });
+        assert_eq!(c.io, IoMode::Handles(16));
         assert_eq!(c.fetch_unit, 128 << 10);
         assert!(!c.warm_start);
         assert_eq!(c.listen.to_string(), "127.0.0.1:3260");
@@ -224,5 +248,12 @@ mod tests {
         let c = parse("nas_path = /tmp/n\nnas_sector = 512\ncache_path = x\nallowed_pids = any").unwrap();
         assert_eq!(c.nas, NasSource::Path { path: "/tmp/n".into(), sector: 512 });
         assert_eq!(c.allowed_pids, None);
+        let c = parse("nas_serial = a\ncache_path = x\nallowed_services = MSiSCSI, Other\nio = overlapped").unwrap();
+        assert_eq!(c.allowed_services, vec!["MSiSCSI".to_string(), "Other".to_string()]);
+        assert_eq!(c.io, IoMode::Overlapped);
+        let c = parse("nas_serial = a\ncache_path = x\nallowed_services = none\nhandles = 4").unwrap();
+        assert!(c.allowed_services.is_empty());
+        assert_eq!(c.io, IoMode::Handles(4));
+        assert!(parse("nas_serial = a\ncache_path = x\nio = async").unwrap_err().contains("io must be"));
     }
 }

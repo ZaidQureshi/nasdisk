@@ -34,7 +34,7 @@ use crate::storage::Storage;
 use std::io;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock, RwLock, RwLockReadGuard, RwLockWriteGuard};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 const LINE_SHIFT: u32 = 18;
 const LINE: u64 = 1 << LINE_SHIFT;
@@ -125,6 +125,9 @@ counters! {
     read_ops,
     /// Bytes requested by reads.
     read_bytes,
+    /// Time spent in reads, summed over all reads (in flight at once count
+    /// once each), in nanoseconds.
+    read_ns,
     /// Requested bytes served from the SSD.
     hit_bytes,
     /// Requested bytes that came from the NAS.
@@ -133,6 +136,12 @@ counters! {
     nas_read_bytes,
     /// Bytes read from the SSD.
     ssd_read_bytes,
+    /// SSD read requests, and the time they took in nanoseconds.
+    ssd_reads,
+    ssd_read_ns,
+    /// NAS read requests, and the time they took in nanoseconds.
+    nas_reads,
+    nas_read_ns,
     /// Bytes written to the SSD by fills.
     fill_bytes,
     /// Fills thrown away because a write to their line raced them.
@@ -141,6 +150,8 @@ counters! {
     waits,
     write_ops,
     write_bytes,
+    /// Time spent in writes, summed, in nanoseconds.
+    write_ns,
     /// Writes not aligned to the NAS sector size (read-modify-write).
     rmw_ops,
     unmap_ops,
@@ -198,6 +209,10 @@ fn runs(mut mask: u64) -> impl Iterator<Item = (u64, u64)> {
         mask &= !bits(s, e);
         Some((s, e))
     })
+}
+
+fn nanos(since: Instant) -> u64 {
+    since.elapsed().as_nanos().min(u64::MAX as u128) as u64
 }
 
 fn unix_now() -> u64 {
@@ -445,6 +460,7 @@ impl Engine {
         if buf.is_empty() {
             return Ok(());
         }
+        let t0 = Instant::now();
         self.st.read_ops.fetch_add(1, Relaxed);
         self.st.read_bytes.fetch_add(buf.len() as u64, Relaxed);
         let plan = self.plan_read(off, off + buf.len() as u64);
@@ -452,6 +468,26 @@ impl Engine {
         let r =
             self.read_hits(off, buf, &plan, &mut moved).and_then(|()| self.read_misses(off, buf, &plan, &mut moved));
         self.finish_read(&plan, &moved);
+        self.st.read_ns.fetch_add(nanos(t0), Relaxed);
+        r
+    }
+
+    /// Reads the SSD, counting the request and its time.
+    fn ssd_read(&self, at: u64, buf: &mut [u8]) -> io::Result<()> {
+        let t0 = Instant::now();
+        let r = self.ssd.read_at(at, buf);
+        self.st.ssd_reads.fetch_add(1, Relaxed);
+        self.st.ssd_read_ns.fetch_add(nanos(t0), Relaxed);
+        r
+    }
+
+    /// Reads the NAS at an offset of the virtual disk (sector-aligned),
+    /// counting the request and its time.
+    fn nas_read_aligned(&self, off: u64, buf: &mut [u8]) -> io::Result<()> {
+        let t0 = Instant::now();
+        let r = self.nas.read_at(self.nas_base + off, buf);
+        self.st.nas_reads.fetch_add(1, Relaxed);
+        self.st.nas_read_ns.fetch_add(nanos(t0), Relaxed);
         r
     }
 
@@ -516,12 +552,10 @@ impl Engine {
                 let dst = &mut buf[(cs - start) as usize..(ce - start) as usize];
                 let at = self.slot_offset(slot, b0);
                 let r = if (cs, ce) == (vs, ve) {
-                    self.ssd.read_at(at, dst)
+                    self.ssd_read(at, dst)
                 } else {
                     let mut t = self.bufs.get((ve - vs) as usize);
-                    self.ssd
-                        .read_at(at, &mut t)
-                        .map(|()| dst.copy_from_slice(&t[(cs - vs) as usize..(ce - vs) as usize]))
+                    self.ssd_read(at, &mut t).map(|()| dst.copy_from_slice(&t[(cs - vs) as usize..(ce - vs) as usize]))
                 };
                 match r {
                     Ok(()) => {
@@ -561,7 +595,7 @@ impl Engine {
         }
         for (rs, re) in fetches {
             let mut t = self.bufs.get((re - rs) as usize);
-            self.nas.read_at(self.nas_base + rs, &mut t)?;
+            self.nas_read_aligned(rs, &mut t)?;
             self.st.nas_read_bytes.fetch_add(re - rs, Relaxed);
             for (i, pl) in plan.iter().enumerate() {
                 let in_run = block_mask(pl.line, rs, re);
@@ -633,10 +667,10 @@ impl Engine {
         let end = off + buf.len() as u64;
         let (a0, a1) = (off / s * s, end.div_ceil(s) * s);
         if (a0, a1) == (off, end) {
-            return self.nas.read_at(self.nas_base + off, buf);
+            return self.nas_read_aligned(off, buf);
         }
         let mut t = self.bufs.get((a1 - a0) as usize);
-        self.nas.read_at(self.nas_base + a0, &mut t)?;
+        self.nas_read_aligned(a0, &mut t)?;
         buf.copy_from_slice(&t[(off - a0) as usize..(end - a0) as usize]);
         Ok(())
     }
@@ -689,6 +723,7 @@ impl Engine {
     pub fn write(&self, off: u64, data: &[u8], fua: bool) -> io::Result<()> {
         self.check_io(off, data.len() as u64)?;
         let _gate = self.enter()?;
+        let t0 = Instant::now();
         if !data.is_empty() {
             self.st.write_ops.fetch_add(1, Relaxed);
             self.st.write_bytes.fetch_add(data.len() as u64, Relaxed);
@@ -707,6 +742,7 @@ impl Engine {
         if fua {
             self.nas.flush()?;
         }
+        self.st.write_ns.fetch_add(nanos(t0), Relaxed);
         Ok(())
     }
 

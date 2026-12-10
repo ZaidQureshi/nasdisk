@@ -16,6 +16,7 @@ use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Condvar, Mutex};
+use std::time::{Duration, Instant};
 
 /// Login PDUs may carry at most 8192 bytes (RFC 7143, 6.1); allow more.
 const LOGIN_MAX_DATA: usize = 64 * 1024;
@@ -587,6 +588,10 @@ struct Ffp {
     text_accum: Vec<u8>,
 }
 
+fn nanos(d: Duration) -> u64 {
+    d.as_nanos().min(u64::MAX as u128) as u64
+}
+
 fn protocol_error(msg: impl Into<String>) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, msg.into())
 }
@@ -903,7 +908,9 @@ impl Ffp {
         let (target, pool, running, seq, tx, cdb) =
             (self.target.clone(), self.pool.clone(), self.running.clone(), self.seq.clone(), self.tx.clone(), *cdb);
         let workers = self.target.workers.as_ref().expect("checked above");
+        let handed = Instant::now();
         workers.spawn(move || {
+            let started = Instant::now();
             let out =
                 catch_unwind(AssertUnwindSafe(|| execute(&target, &pool, itt, lun, &cdb, &dout, is_read, edtl, None)))
                     .unwrap_or_else(|_| {
@@ -919,6 +926,10 @@ impl Ffp {
                         )
                     });
             pool.put(dout);
+            let c = &target.counters;
+            c.commands.fetch_add(1, Ordering::Relaxed);
+            c.queued_ns.fetch_add(nanos(started - handed), Ordering::Relaxed);
+            c.command_ns.fetch_add(nanos(handed.elapsed()), Ordering::Relaxed);
             // Forget the task before its response goes out, so the initiator
             // may reuse the ITT as soon as it sees the response.
             let aborted = {
