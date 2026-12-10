@@ -1,7 +1,9 @@
 //! End-to-end protocol tests: a tiny initiator talks to the target over a
 //! real TCP connection on 127.0.0.1.
 
-use iscsi_target::{BlockDevice, Target, TargetConfig};
+use iscsi_target::chap::{self, ChapCredentials};
+use iscsi_target::{text, BlockDevice, Target, TargetConfig};
+use std::collections::HashMap;
 use std::io::{self, Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::sync::{Arc, Mutex};
@@ -45,13 +47,26 @@ impl BlockDevice for MemDisk {
 /// Starts a target whose media commands run on `workers` threads (0: on
 /// the connection's own thread).
 fn start_target(workers: usize) -> SocketAddr {
+    start_target_with(|cfg| cfg.workers = workers)
+}
+
+fn start_target_with(setup: impl FnOnce(&mut TargetConfig)) -> SocketAddr {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let addr = listener.local_addr().unwrap();
     let mut cfg = TargetConfig::new(IQN, "TESTSERIAL0001");
-    cfg.workers = workers;
+    setup(&mut cfg);
     let target = Target::new(cfg, Arc::new(MemDisk(Mutex::new(vec![0; 8 << 20]))));
     std::thread::spawn(move || iscsi_target::serve(listener, target));
     addr
+}
+
+const CHAP_USER: &str = "iqn.2026-12.test.nasdisk:initiator";
+const CHAP_SECRET: &[u8] = b"0123456789abcdef";
+
+fn start_chap_target() -> SocketAddr {
+    start_target_with(|cfg| {
+        cfg.chap = Some(ChapCredentials { user: CHAP_USER.into(), secret: CHAP_SECRET.to_vec() });
+    })
 }
 
 struct Pdu {
@@ -82,7 +97,82 @@ struct Initiator {
     next_itt: u32,
 }
 
+/// A login request PDU's header: `flags` holds T, C, CSG and NSG.
+fn login_bhs(flags: u8, cmd_sn: u32, exp_stat_sn: u32) -> [u8; 48] {
+    let mut b = [0u8; 48];
+    b[0] = 0x43; // login request, immediate
+    b[1] = flags;
+    b[8..14].copy_from_slice(&[0x80, 0, 0, 0, 0, 2]); // ISID
+    put32(&mut b, 16, 0xdef);
+    put32(&mut b, 24, cmd_sn);
+    put32(&mut b, 28, exp_stat_sn);
+    b
+}
+
+fn keys(pairs: &[(&str, &str)]) -> Vec<u8> {
+    text::encode(pairs)
+}
+
 impl Initiator {
+    fn connect(addr: SocketAddr) -> Initiator {
+        let s = TcpStream::connect(addr).unwrap();
+        s.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        Initiator { s, cmd_sn: 7, exp_stat_sn: 0, next_itt: 1 }
+    }
+
+    /// Sends one login request and returns the response with its keys.
+    fn login_step(&mut self, flags: u8, pairs: &[(&str, &str)]) -> (Pdu, HashMap<String, String>) {
+        let b = login_bhs(flags, self.cmd_sn, self.exp_stat_sn);
+        self.send(&b, &keys(pairs));
+        let r = self.recv().unwrap();
+        assert_eq!(r.opcode(), 0x23, "login response");
+        self.exp_stat_sn = r.u32_at(24).wrapping_add(1);
+        let kv = text::parse(&r.data).into_iter().collect();
+        (r, kv)
+    }
+
+    /// Logs in with one-way CHAP: security stage, then operational stage.
+    /// Returns the login status (class, detail) of the step that ended it.
+    fn chap_login(addr: SocketAddr, user: &str, secret: &[u8], extra_step3: &[(&str, &str)]) -> (Initiator, (u8, u8)) {
+        let mut ini = Initiator::connect(addr);
+        let base = [
+            ("InitiatorName", "iqn.2026-12.test.nasdisk:initiator"),
+            ("SessionType", "Normal"),
+            ("TargetName", IQN),
+            ("AuthMethod", "CHAP,None"),
+        ];
+        // Ask to move on at once; the target must hold us in the security
+        // stage until CHAP is done.
+        let (r, kv) = ini.login_step(0x80 | 1, &base);
+        if r.bhs[36] != 0 {
+            return (ini, (r.bhs[36], r.bhs[37]));
+        }
+        assert_eq!(kv.get("AuthMethod").map(String::as_str), Some("CHAP"));
+        assert_eq!(r.bhs[1] & 0x80, 0, "no transit before authentication");
+        let (r, kv) = ini.login_step(0, &[("CHAP_A", "5")]);
+        assert_eq!(r.bhs[36], 0);
+        assert_eq!(kv.get("CHAP_A").map(String::as_str), Some("5"));
+        let id: u8 = kv["CHAP_I"].parse().unwrap();
+        let challenge = chap::decode_binary(&kv["CHAP_C"]).unwrap();
+        assert_eq!(challenge.len(), 16);
+        let answer = chap::encode_hex(&chap::response(id, secret, &challenge));
+        let mut step3 = vec![("CHAP_N", user), ("CHAP_R", answer.as_str())];
+        step3.extend_from_slice(extra_step3);
+        let (r, _) = ini.login_step(0x80 | 1, &step3);
+        if r.bhs[36] != 0 {
+            return (ini, (r.bhs[36], r.bhs[37]));
+        }
+        assert_eq!(r.bhs[1] & 0x83, 0x81, "transit to the operational stage");
+        let (r, _) = ini.login_step(
+            0x80 | (1 << 2) | 3,
+            &[("HeaderDigest", "None"), ("DataDigest", "None"), ("MaxRecvDataSegmentLength", "65536")],
+        );
+        if r.bhs[36] == 0 {
+            assert_eq!(r.bhs[1] & 0x83, 0x83, "transit to the full feature phase");
+        }
+        (ini, (r.bhs[36], r.bhs[37]))
+    }
+
     /// Logs in straight to the full feature phase with the given extra keys.
     fn login(addr: SocketAddr, keys: &[(&str, &str)]) -> Initiator {
         let s = TcpStream::connect(addr).unwrap();
@@ -344,4 +434,80 @@ fn abort_task_for_finished_and_waiting_commands() {
         assert_eq!(ini.test_unit_ready(), 0);
         assert_eq!(ini.read10(30, 8), vec![0u8; 8 * BS]);
     }
+}
+
+#[test]
+fn chap_login_with_the_right_secret() {
+    let addr = start_chap_target();
+    let (mut ini, status) = Initiator::chap_login(addr, CHAP_USER, CHAP_SECRET, &[]);
+    assert_eq!(status, (0, 0));
+    assert_eq!(ini.test_unit_ready(), 0);
+    assert_eq!(ini.read10(0, 1), vec![0u8; BS]);
+}
+
+#[test]
+fn chap_login_with_a_wrong_secret_or_name_fails() {
+    let addr = start_chap_target();
+    let (_, status) = Initiator::chap_login(addr, CHAP_USER, b"0123456789abcdeX", &[]);
+    assert_eq!(status, (0x02, 0x01), "authentication failure");
+    let (_, status) = Initiator::chap_login(addr, "someone-else", CHAP_SECRET, &[]);
+    assert_eq!(status, (0x02, 0x01));
+}
+
+#[test]
+fn chap_cannot_be_skipped_or_made_mutual() {
+    let addr = start_chap_target();
+    // Straight to the operational stage.
+    let mut ini = Initiator::connect(addr);
+    let (r, _) = ini.login_step(
+        0x80 | (1 << 2) | 3,
+        &[("InitiatorName", "iqn.2026-12.test.nasdisk:initiator"), ("SessionType", "Normal"), ("TargetName", IQN)],
+    );
+    assert_eq!((r.bhs[36], r.bhs[37]), (0x02, 0x01));
+    // Offering only None.
+    let mut ini = Initiator::connect(addr);
+    let (r, _) = ini.login_step(
+        0x80 | 1,
+        &[
+            ("InitiatorName", "iqn.2026-12.test.nasdisk:initiator"),
+            ("SessionType", "Normal"),
+            ("TargetName", IQN),
+            ("AuthMethod", "None"),
+        ],
+    );
+    assert_eq!((r.bhs[36], r.bhs[37]), (0x02, 0x01));
+    // Asking the target to authenticate itself too.
+    let (_, status) =
+        Initiator::chap_login(addr, CHAP_USER, CHAP_SECRET, &[("CHAP_I", "7"), ("CHAP_C", "0x0102030405060708")]);
+    assert_eq!(status, (0x02, 0x01));
+}
+
+#[test]
+fn discovery_needs_no_chap() {
+    let addr = start_chap_target();
+    let mut ini = Initiator::connect(addr);
+    let (r, _) = ini.login_step(
+        0x80 | (1 << 2) | 3,
+        &[("InitiatorName", "iqn.2026-12.test.nasdisk:initiator"), ("SessionType", "Discovery")],
+    );
+    assert_eq!(r.bhs[36], 0);
+    assert_eq!(r.bhs[1] & 0x83, 0x83);
+}
+
+#[test]
+fn no_chap_configured_still_allows_auth_none() {
+    let addr = start_target(0);
+    let mut ini = Initiator::connect(addr);
+    let (r, kv) = ini.login_step(
+        0x80 | 1,
+        &[
+            ("InitiatorName", "iqn.2026-12.test.nasdisk:initiator"),
+            ("SessionType", "Normal"),
+            ("TargetName", IQN),
+            ("AuthMethod", "CHAP,None"),
+        ],
+    );
+    assert_eq!(r.bhs[36], 0);
+    assert_eq!(kv.get("AuthMethod").map(String::as_str), Some("None"));
+    assert_eq!(r.bhs[1] & 0x83, 0x81);
 }

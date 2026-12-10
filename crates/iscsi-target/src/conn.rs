@@ -263,6 +263,19 @@ fn send_login_response<W: Write>(w: &mut W, r: LoginResponse<'_>, data: &[u8]) -
     w.flush()
 }
 
+/// Where authentication stands during a login.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Auth {
+    /// Nothing negotiated yet.
+    Pending,
+    /// We chose CHAP and wait for the initiator's algorithm list.
+    Chosen,
+    /// We sent a challenge and wait for the response.
+    Challenged { id: u8, challenge: [u8; 16] },
+    /// Authenticated, or no authentication needed.
+    Done,
+}
+
 /// Runs the login phase. Returns `None` when the login was refused (the
 /// refusal has already been sent).
 pub fn login<R: Read, W: Write>(rd: &mut R, wr: &mut W, target: &Target) -> io::Result<Option<LoginResult>> {
@@ -279,6 +292,7 @@ pub fn login<R: Read, W: Write>(rd: &mut R, wr: &mut W, target: &Target) -> io::
     let mut sent_mrdsl = false;
     let mut sent_alias = false;
     let mut text_accum: Vec<u8> = Vec::new();
+    let mut auth = Auth::Pending;
 
     loop {
         let bhs = pdu::read_bhs(rd)?;
@@ -342,7 +356,14 @@ pub fn login<R: Read, W: Write>(rd: &mut R, wr: &mut W, target: &Target) -> io::
         text_accum.clear();
 
         let mut resp: Vec<(String, String)> = Vec::new();
+        let mut auth_method: Option<String> = None;
+        let mut chap_keys: HashMap<String, String> = HashMap::new();
         for (k, v) in pairs {
+            if k.starts_with("CHAP_") {
+                trace!("login key {}", k);
+                chap_keys.insert(k, v);
+                continue;
+            }
             trace!("login key {}={}", k, v);
             match k.as_str() {
                 "InitiatorName" => initiator = Some(v),
@@ -355,13 +376,7 @@ pub fn login<R: Read, W: Write>(rd: &mut R, wr: &mut W, target: &Target) -> io::
                     })
                 }
                 "TargetName" => target_name = Some(v),
-                "AuthMethod" => {
-                    if v.split(',').any(|m| m.trim() == "None") {
-                        resp.push((k, "None".into()));
-                    } else {
-                        fail!(0x02, 0x01); // authentication failure
-                    }
-                }
+                "AuthMethod" => auth_method = Some(v),
                 "TargetAlias" | "TargetAddress" | "TargetPortalGroupTag" => {}
                 _ => {
                     if let Some(r) = params::negotiate(&mut params, prefs, &k, &v) {
@@ -375,6 +390,68 @@ pub fn login<R: Read, W: Write>(rd: &mut R, wr: &mut W, target: &Target) -> io::
             fail!(0x02, 0x07); // missing parameter
         }
         let stype = session_type.unwrap_or(SessionType::Normal);
+
+        // Authentication (RFC 7143, 12.1.3). With CHAP configured, normal
+        // sessions must pass it before leaving the security stage.
+        let chap = target.config.chap.as_ref();
+        let chap_required = chap.is_some() && stype == SessionType::Normal;
+        if csg == 0 {
+            if let Some(m) = auth_method {
+                let offered: Vec<&str> = m.split(',').map(str::trim).collect();
+                if chap.is_some() && auth == Auth::Pending && offered.contains(&"CHAP") {
+                    resp.push(("AuthMethod".into(), "CHAP".into()));
+                    auth = Auth::Chosen;
+                } else if !chap_required && offered.contains(&"None") {
+                    resp.push(("AuthMethod".into(), "None".into()));
+                    auth = Auth::Done;
+                } else {
+                    warn!("login from {:?} offers no usable authentication method ({})", initiator, m);
+                    fail!(0x02, 0x01); // authentication failure
+                }
+            }
+            if let Some(a) = chap_keys.get("CHAP_A") {
+                if auth != Auth::Chosen || !a.split(',').any(|x| x.trim() == "5") {
+                    fail!(0x02, 0x01);
+                }
+                let mut c = [0u8; 17];
+                crate::random::fill(&mut c)?;
+                let challenge: [u8; 16] = c[1..].try_into().unwrap();
+                resp.push(("CHAP_A".into(), "5".into()));
+                resp.push(("CHAP_I".into(), c[0].to_string()));
+                resp.push(("CHAP_C".into(), crate::chap::encode_hex(&challenge)));
+                auth = Auth::Challenged { id: c[0], challenge };
+            }
+            if chap_keys.contains_key("CHAP_N") || chap_keys.contains_key("CHAP_R") {
+                let (Auth::Challenged { id, challenge }, Some(creds)) = (auth, chap) else {
+                    fail!(0x02, 0x01);
+                };
+                if chap_keys.contains_key("CHAP_I") || chap_keys.contains_key("CHAP_C") {
+                    warn!("login from {:?} asks for mutual CHAP, which is not supported", initiator);
+                    fail!(0x02, 0x01);
+                }
+                let name = chap_keys.get("CHAP_N").map(String::as_str).unwrap_or("");
+                let expected = crate::chap::response(id, &creds.secret, &challenge);
+                let answer_ok = chap_keys
+                    .get("CHAP_R")
+                    .and_then(|r| crate::chap::decode_binary(r))
+                    .is_some_and(|r| crate::chap::same(&r, &expected));
+                if !answer_ok || !crate::chap::same(name.as_bytes(), creds.user.as_bytes()) {
+                    warn!("CHAP authentication failed for {:?} from {:?}", name, initiator);
+                    fail!(0x02, 0x01);
+                }
+                debug!("CHAP authentication succeeded for {:?}", name);
+                auth = Auth::Done;
+            }
+            if transit && auth == Auth::Pending && !chap_required {
+                auth = Auth::Done; // AuthMethod defaults to None
+            }
+        } else if auth != Auth::Done {
+            if chap_required {
+                warn!("login from {:?} skipped authentication", initiator);
+                fail!(0x02, 0x01);
+            }
+            auth = Auth::Done;
+        }
         if stype == SessionType::Normal {
             match &target_name {
                 None if first => fail!(0x02, 0x07),
@@ -402,6 +479,8 @@ pub fn login<R: Read, W: Write>(rd: &mut R, wr: &mut W, target: &Target) -> io::
 
         let (resp_flags, done) = if transit {
             match (csg, nsg) {
+                // Stay in the security stage until authentication is done.
+                (0, 1) | (0, 3) if auth != Auth::Done => (csg << 2, false),
                 (0, 1) | (0, 3) | (1, 3) => (0x80 | (csg << 2) | nsg, nsg == 3),
                 _ => fail!(0x02, 0x0b), // invalid during login
             }

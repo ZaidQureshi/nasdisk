@@ -1,6 +1,7 @@
 //! Byte-addressed storage: the NAS volume and the SSD cache file or
 //! partition.
 
+use crate::align::{BufPool, ALIGN};
 use std::collections::HashMap;
 use std::fs::File;
 use std::io;
@@ -317,6 +318,21 @@ pub struct FileStorage {
     handles: Handles,
     size: u64,
     sector: u32,
+    /// Unbuffered I/O: buffers that are not 4 KiB-aligned are copied
+    /// through aligned ones.
+    aligned: bool,
+    bounce: BufPool,
+    trim: TrimMode,
+}
+
+/// How [`FileStorage`] passes trims on.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum TrimMode {
+    /// Trims are dropped.
+    Ignore,
+    /// A raw Windows disk: IOCTL_STORAGE_MANAGE_DATA_SET_ATTRIBUTES.
+    #[cfg(windows)]
+    Disk,
 }
 
 struct Handles {
@@ -370,7 +386,17 @@ impl FileStorage {
                 files.push(open()?);
             }
         }
-        Ok(FileStorage { handles: Handles::new(files), size, sector })
+        Ok(Self::from_files(files, size, sector, false, TrimMode::Ignore))
+    }
+
+    /// Wraps handles that are all open on the same file or device.
+    pub(crate) fn from_files(files: Vec<File>, size: u64, sector: u32, aligned: bool, trim: TrimMode) -> Self {
+        assert!(!files.is_empty());
+        FileStorage { handles: Handles::new(files), size, sector, aligned, bounce: BufPool::new(32, 16 << 20), trim }
+    }
+
+    fn misaligned(&self, p: *const u8) -> bool {
+        self.aligned && p as usize % ALIGN != 0
     }
 
     /// Creates a new file of `size` bytes (sparse where the file system
@@ -438,16 +464,36 @@ impl Storage for FileStorage {
 
     fn read_at(&self, off: u64, buf: &mut [u8]) -> io::Result<()> {
         check_range(off, buf.len() as u64, self.sector, self.size)?;
+        if self.misaligned(buf.as_ptr()) {
+            let mut t = self.bounce.get(buf.len());
+            self.handles.with(|f| pread(f, off, &mut t))?;
+            buf.copy_from_slice(&t);
+            return Ok(());
+        }
         self.handles.with(|f| pread(f, off, buf))
     }
 
     fn write_at(&self, off: u64, buf: &[u8]) -> io::Result<()> {
         check_range(off, buf.len() as u64, self.sector, self.size)?;
+        if self.misaligned(buf.as_ptr()) {
+            let mut t = self.bounce.get(buf.len());
+            t.copy_from_slice(buf);
+            return self.handles.with(|f| pwrite(f, off, &t));
+        }
         self.handles.with(|f| pwrite(f, off, buf))
     }
 
     fn flush(&self) -> io::Result<()> {
         self.handles.files[0].sync_data()
+    }
+
+    fn trim(&self, off: u64, len: u64) -> io::Result<()> {
+        check_range(off, len, self.sector, self.size)?;
+        match self.trim {
+            TrimMode::Ignore => Ok(()),
+            #[cfg(windows)]
+            TrimMode::Disk => self.handles.with(|f| crate::win::trim_disk(f, off, len)),
+        }
     }
 }
 

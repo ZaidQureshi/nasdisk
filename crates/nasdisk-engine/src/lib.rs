@@ -15,6 +15,8 @@ pub mod engine;
 pub mod format;
 mod index;
 pub mod storage;
+#[cfg(windows)]
+pub mod win;
 
 pub use engine::{create_cache, format_image, set_warning_sink, Engine, ImageParams, OpenReport, Options, Stats};
 pub use format::Uuid;

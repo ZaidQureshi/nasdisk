@@ -9,11 +9,15 @@
 
 pub mod logging;
 
+pub mod chap;
 pub mod conn;
 pub mod device;
 pub mod exec;
+pub mod md5;
 pub mod params;
 pub mod pdu;
+pub mod peer;
+pub mod random;
 pub mod scsi;
 pub mod text;
 
@@ -43,6 +47,13 @@ pub struct TargetConfig {
     /// Threads that execute READ, WRITE and the other media commands. With
     /// 0 they run on the thread that reads the connection.
     pub workers: usize,
+    /// When set, normal sessions must authenticate with one-way CHAP.
+    /// Discovery sessions may still log in without it.
+    pub chap: Option<chap::ChapCredentials>,
+    /// When set, only connections whose initiator end belongs to one of
+    /// these processes are accepted (Windows only; the Microsoft iSCSI
+    /// initiator runs in the kernel, PID 4).
+    pub allowed_peer_pids: Option<Vec<u32>>,
 }
 
 impl TargetConfig {
@@ -57,6 +68,8 @@ impl TargetConfig {
             prefs: params::Prefs::default(),
             cmd_window: 128,
             workers: 8,
+            chap: None,
+            allowed_peer_pids: None,
         }
     }
 }
@@ -110,6 +123,19 @@ pub fn serve(listener: TcpListener, target: Arc<Target>) -> std::io::Result<()> 
         };
         let peer = stream.peer_addr().map(|a| a.to_string()).unwrap_or_default();
         debug!("connection from {}", peer);
+        if let Some(allowed) = &target.config.allowed_peer_pids {
+            match peer::remote_owner_pid(&stream) {
+                Ok(pid) if allowed.contains(&pid) => {}
+                Ok(pid) => {
+                    warn!("refusing the connection from {}: it belongs to process {}", peer, pid);
+                    continue;
+                }
+                Err(e) => {
+                    warn!("refusing the connection from {}: cannot tell which process owns it: {}", peer, e);
+                    continue;
+                }
+            }
+        }
         let target = target.clone();
         std::thread::Builder::new().name("iscsi-conn".into()).spawn(move || {
             if let Err(e) = conn::run(stream, target) {
