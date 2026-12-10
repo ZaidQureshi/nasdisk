@@ -4,6 +4,7 @@ description = "A small user-mode iSCSI target (RFC 7143) that serves one block d
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+repository.workspace = true
 rust-version.workspace = true
 
 [dependencies]

@@ -42,10 +42,14 @@ impl BlockDevice for MemDisk {
     }
 }
 
-fn start_target() -> SocketAddr {
+/// Starts a target whose media commands run on `workers` threads (0: on
+/// the connection's own thread).
+fn start_target(workers: usize) -> SocketAddr {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let addr = listener.local_addr().unwrap();
-    let target = Target::new(TargetConfig::new(IQN, "TESTSERIAL0001"), Arc::new(MemDisk(Mutex::new(vec![0; 8 << 20]))));
+    let mut cfg = TargetConfig::new(IQN, "TESTSERIAL0001");
+    cfg.workers = workers;
+    let target = Target::new(cfg, Arc::new(MemDisk(Mutex::new(vec![0; 8 << 20]))));
     std::thread::spawn(move || iscsi_target::serve(listener, target));
     addr
 }
@@ -243,91 +247,101 @@ fn pattern(len: usize, seed: u8) -> Vec<u8> {
 
 #[test]
 fn write_with_immediate_data_then_read_back() {
-    let addr = start_target();
-    let mut ini = Initiator::login(addr, &[("InitialR2T", "No"), ("ImmediateData", "Yes")]);
-    let data = pattern(8 * BS, 3);
-    let itt = ini.command(&write10_cdb(10, 8), 0x80 | 0x20, data.len() as u32, &data);
-    assert_eq!(ini.response(itt).0, 0);
-    assert_eq!(ini.read10(10, 8), data);
+    for workers in [0usize, 8] {
+        let addr = start_target(workers);
+        let mut ini = Initiator::login(addr, &[("InitialR2T", "No"), ("ImmediateData", "Yes")]);
+        let data = pattern(8 * BS, 3);
+        let itt = ini.command(&write10_cdb(10, 8), 0x80 | 0x20, data.len() as u32, &data);
+        assert_eq!(ini.response(itt).0, 0);
+        assert_eq!(ini.read10(10, 8), data);
+    }
 }
 
 #[test]
 fn write_through_r2ts_in_several_data_out_pdus() {
-    let addr = start_target();
-    let mut ini = Initiator::login(
-        addr,
-        &[("InitialR2T", "Yes"), ("ImmediateData", "No"), ("MaxBurstLength", "16384"), ("MaxOutstandingR2T", "2")],
-    );
-    let data = pattern(64 * BS, 9);
-    let itt = ini.command(&write10_cdb(100, 64), 0x80 | 0x20, data.len() as u32, &[]);
-    let mut r2ts = Vec::new();
-    for _ in 0..2 {
-        let p = ini.recv().unwrap();
-        assert_eq!(p.opcode(), 0x31, "R2T");
-        assert_eq!(p.itt(), itt);
-        r2ts.push((p.u32_at(20), p.u32_at(40), p.u32_at(44)));
+    for workers in [0usize, 8] {
+        let addr = start_target(workers);
+        let mut ini = Initiator::login(
+            addr,
+            &[("InitialR2T", "Yes"), ("ImmediateData", "No"), ("MaxBurstLength", "16384"), ("MaxOutstandingR2T", "2")],
+        );
+        let data = pattern(64 * BS, 9);
+        let itt = ini.command(&write10_cdb(100, 64), 0x80 | 0x20, data.len() as u32, &[]);
+        let mut r2ts = Vec::new();
+        for _ in 0..2 {
+            let p = ini.recv().unwrap();
+            assert_eq!(p.opcode(), 0x31, "R2T");
+            assert_eq!(p.itt(), itt);
+            r2ts.push((p.u32_at(20), p.u32_at(40), p.u32_at(44)));
+        }
+        assert_eq!(r2ts.iter().map(|r| (r.1, r.2)).collect::<Vec<_>>(), vec![(0, 16384), (16384, 16384)]);
+        for (ttt, off, len) in r2ts {
+            let (off, len) = (off as usize, len as usize);
+            let half = len / 2;
+            ini.data_out(itt, ttt, 0, off as u32, &data[off..off + half], false);
+            ini.data_out(itt, ttt, 1, (off + half) as u32, &data[off + half..off + len], true);
+        }
+        assert_eq!(ini.response(itt).0, 0);
+        assert_eq!(ini.read10(100, 64), data);
     }
-    assert_eq!(r2ts.iter().map(|r| (r.1, r.2)).collect::<Vec<_>>(), vec![(0, 16384), (16384, 16384)]);
-    for (ttt, off, len) in r2ts {
-        let (off, len) = (off as usize, len as usize);
-        let half = len / 2;
-        ini.data_out(itt, ttt, 0, off as u32, &data[off..off + half], false);
-        ini.data_out(itt, ttt, 1, (off + half) as u32, &data[off + half..off + len], true);
-    }
-    assert_eq!(ini.response(itt).0, 0);
-    assert_eq!(ini.read10(100, 64), data);
 }
 
 #[test]
 fn data_out_out_of_sequence_fails_only_that_task() {
-    let addr = start_target();
-    let mut ini = Initiator::login(addr, &[("InitialR2T", "Yes"), ("ImmediateData", "No")]);
-    let data = pattern(8 * BS, 5);
-    let itt = ini.command(&write10_cdb(20, 8), 0x80 | 0x20, data.len() as u32, &[]);
-    let r2t = ini.recv().unwrap();
-    assert_eq!(r2t.opcode(), 0x31);
-    // DataSN must start at 0 for the sequence; send 1.
-    ini.data_out(itt, r2t.u32_at(20), 1, 0, &data, true);
-    let (status, sense) = ini.response(itt);
-    assert_eq!(status, 0x02, "CHECK CONDITION");
-    assert_eq!((sense[2] & 0x0f, sense[12], sense[13]), (0x0b, 0x47, 0x05), "PROTOCOL SERVICE CRC ERROR");
-    // The session is still usable and nothing was written.
-    assert_eq!(ini.test_unit_ready(), 0);
-    assert_eq!(ini.read10(20, 8), vec![0u8; 8 * BS]);
+    for workers in [0usize, 8] {
+        let addr = start_target(workers);
+        let mut ini = Initiator::login(addr, &[("InitialR2T", "Yes"), ("ImmediateData", "No")]);
+        let data = pattern(8 * BS, 5);
+        let itt = ini.command(&write10_cdb(20, 8), 0x80 | 0x20, data.len() as u32, &[]);
+        let r2t = ini.recv().unwrap();
+        assert_eq!(r2t.opcode(), 0x31);
+        // DataSN must start at 0 for the sequence; send 1.
+        ini.data_out(itt, r2t.u32_at(20), 1, 0, &data, true);
+        let (status, sense) = ini.response(itt);
+        assert_eq!(status, 0x02, "CHECK CONDITION");
+        assert_eq!((sense[2] & 0x0f, sense[12], sense[13]), (0x0b, 0x47, 0x05), "PROTOCOL SERVICE CRC ERROR");
+        // The session is still usable and nothing was written.
+        assert_eq!(ini.test_unit_ready(), 0);
+        assert_eq!(ini.read10(20, 8), vec![0u8; 8 * BS]);
+    }
 }
 
 #[test]
 fn command_outside_the_cmdsn_window_is_ignored() {
-    let addr = start_target();
-    let mut ini = Initiator::login(addr, &[]);
-    let good_sn = ini.cmd_sn;
-    ini.cmd_sn = good_sn.wrapping_add(1000); // far beyond MaxCmdSN
-    ini.command(&[0x00, 0, 0, 0, 0, 0], 0x80, 0, &[]);
-    ini.s.set_read_timeout(Some(Duration::from_millis(300))).unwrap();
-    let e = ini.recv().err().expect("no response to a command outside the window");
-    assert!(matches!(e.kind(), io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut), "{:?}", e);
-    ini.s.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
-    ini.cmd_sn = good_sn;
-    assert_eq!(ini.test_unit_ready(), 0);
+    for workers in [0usize, 8] {
+        let addr = start_target(workers);
+        let mut ini = Initiator::login(addr, &[]);
+        let good_sn = ini.cmd_sn;
+        ini.cmd_sn = good_sn.wrapping_add(1000); // far beyond MaxCmdSN
+        ini.command(&[0x00, 0, 0, 0, 0, 0], 0x80, 0, &[]);
+        ini.s.set_read_timeout(Some(Duration::from_millis(300))).unwrap();
+        let e = ini.recv().err().expect("no response to a command outside the window");
+        assert!(matches!(e.kind(), io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut), "{:?}", e);
+        ini.s.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        ini.cmd_sn = good_sn;
+        assert_eq!(ini.test_unit_ready(), 0);
+    }
 }
 
 #[test]
 fn abort_task_for_finished_and_waiting_commands() {
-    let addr = start_target();
-    let mut ini = Initiator::login(addr, &[("InitialR2T", "Yes"), ("ImmediateData", "No")]);
-    // A finished command: "task does not exist".
-    let tur_sn = ini.cmd_sn;
-    let tur = ini.command(&[0x00, 0, 0, 0, 0, 0], 0x80, 0, &[]);
-    assert_eq!(ini.response(tur).0, 0);
-    assert_eq!(ini.abort_task(tur, tur_sn), 1);
-    // A write waiting for its data: "function complete", and no response.
-    let write_sn = ini.cmd_sn;
-    let write = ini.command(&write10_cdb(30, 8), 0x80 | 0x20, (8 * BS) as u32, &[]);
-    let r2t = ini.recv().unwrap();
-    assert_eq!(r2t.opcode(), 0x31);
-    assert_eq!(ini.abort_task(write, write_sn), 0);
-    // Late data for the aborted task is dropped quietly.
-    ini.data_out(write, r2t.u32_at(20), 0, 0, &pattern(8 * BS, 1), true);
-    assert_eq!(ini.test_unit_ready(), 0);
-    assert_eq!(ini.read10(30, 8), vec![0u8; 8 * BS]);
+    for workers in [0usize, 8] {
+        let addr = start_target(workers);
+        let mut ini = Initiator::login(addr, &[("InitialR2T", "Yes"), ("ImmediateData", "No")]);
+        // A finished command: "task does not exist".
+        let tur_sn = ini.cmd_sn;
+        let tur = ini.command(&[0x00, 0, 0, 0, 0, 0], 0x80, 0, &[]);
+        assert_eq!(ini.response(tur).0, 0);
+        assert_eq!(ini.abort_task(tur, tur_sn), 1);
+        // A write waiting for its data: "function complete", and no response.
+        let write_sn = ini.cmd_sn;
+        let write = ini.command(&write10_cdb(30, 8), 0x80 | 0x20, (8 * BS) as u32, &[]);
+        let r2t = ini.recv().unwrap();
+        assert_eq!(r2t.opcode(), 0x31);
+        assert_eq!(ini.abort_task(write, write_sn), 0);
+        // Late data for the aborted task is dropped quietly.
+        ini.data_out(write, r2t.u32_at(20), 0, 0, &pattern(8 * BS, 1), true);
+        assert_eq!(ini.test_unit_ready(), 0);
+        assert_eq!(ini.read10(30, 8), vec![0u8; 8 * BS]);
+    }
 }

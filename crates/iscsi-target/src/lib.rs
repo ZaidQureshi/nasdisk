@@ -11,6 +11,7 @@ pub mod logging;
 
 pub mod conn;
 pub mod device;
+pub mod exec;
 pub mod params;
 pub mod pdu;
 pub mod scsi;
@@ -39,6 +40,9 @@ pub struct TargetConfig {
     pub prefs: params::Prefs,
     /// How many commands the initiator may have outstanding (CmdSN window).
     pub cmd_window: u32,
+    /// Threads that execute READ, WRITE and the other media commands. With
+    /// 0 they run on the thread that reads the connection.
+    pub workers: usize,
 }
 
 impl TargetConfig {
@@ -52,6 +56,7 @@ impl TargetConfig {
             serial: serial.into(),
             prefs: params::Prefs::default(),
             cmd_window: 128,
+            workers: 8,
         }
     }
 }
@@ -60,6 +65,7 @@ impl TargetConfig {
 pub struct Target {
     pub config: TargetConfig,
     pub lun: scsi::LogicalUnit,
+    pub(crate) workers: Option<exec::Pool>,
     next_tsih: AtomicU16,
 }
 
@@ -71,7 +77,8 @@ impl Target {
             revision: config.revision.clone(),
             serial: config.serial.clone(),
         };
-        Arc::new(Target { lun: scsi::LogicalUnit::new(device, &id), config, next_tsih: AtomicU16::new(1) })
+        let workers = (config.workers > 0).then(|| exec::Pool::new(config.workers, "iscsi-exec"));
+        Arc::new(Target { lun: scsi::LogicalUnit::new(device, &id), config, workers, next_tsih: AtomicU16::new(1) })
     }
 
     /// A new nonzero target session identifying handle.

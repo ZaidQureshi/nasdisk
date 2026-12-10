@@ -6,15 +6,16 @@
 
 use crate::params::{self, Params};
 use crate::pdu::{self, op, reject, Bhs, RESERVED_TAG};
-use crate::scsi::{status, Sense};
+use crate::scsi::{status, Outcome, Sense};
 use crate::text;
 use crate::{debug, info, trace, warn, Target};
 use std::collections::HashMap;
-use std::io::{self, BufReader, BufWriter, Read, Write};
+use std::io::{self, BufWriter, Read, Write};
 use std::net::{Shutdown, SocketAddr, TcpStream};
+use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex};
 
 /// Login PDUs may carry at most 8192 bytes (RFC 7143, 6.1); allow more.
 const LOGIN_MAX_DATA: usize = 64 * 1024;
@@ -77,6 +78,9 @@ impl BufPool {
 struct Seq {
     exp_cmd_sn: AtomicU32,
     window: u32,
+    /// Commands handed to the worker pool and not finished yet. They use up
+    /// the command window, which keeps the work queued per session bounded.
+    running: AtomicU32,
 }
 
 impl Seq {
@@ -84,9 +88,21 @@ impl Seq {
         self.exp_cmd_sn.load(Ordering::Acquire)
     }
 
+    /// MaxCmdSN to advertise. ExpCmdSN - 1 closes the window. Initiators
+    /// ignore a MaxCmdSN lower than one they have seen, so a smaller value
+    /// only stops the window from growing.
     fn max(&self) -> u32 {
-        self.exp().wrapping_add(self.window.saturating_sub(1))
+        let free = self.window.saturating_sub(self.running.load(Ordering::Acquire));
+        self.exp().wrapping_add(free).wrapping_sub(1)
     }
+}
+
+/// Commands running on the worker pool, by ITT. The flag is set when a task
+/// management function aborts the command: its response is then dropped.
+#[derive(Default)]
+struct Running {
+    tasks: Mutex<HashMap<u32, bool>>,
+    finished: Condvar,
 }
 
 /// Something for the writer to send.
@@ -145,7 +161,7 @@ pub fn run(stream: TcpStream, target: Arc<Target>) -> io::Result<()> {
     stream.set_nodelay(true)?;
     let local = stream.local_addr()?;
     let peer = stream.peer_addr()?;
-    let mut rd = BufReader::with_capacity(256 * 1024, stream.try_clone()?);
+    let mut rd = pdu::PduReader::new(stream.try_clone()?, 256 * 1024);
     let mut wr = stream.try_clone()?;
 
     let login = match login(&mut rd, &mut wr, &target)? {
@@ -169,7 +185,11 @@ pub fn run(stream: TcpStream, target: Arc<Target>) -> io::Result<()> {
         login.params.immediate_data,
     );
 
-    let seq = Arc::new(Seq { exp_cmd_sn: AtomicU32::new(login.cmd_sn), window: target.config.cmd_window });
+    let seq = Arc::new(Seq {
+        exp_cmd_sn: AtomicU32::new(login.cmd_sn),
+        window: target.config.cmd_window,
+        running: AtomicU32::new(0),
+    });
     let pool = Arc::new(BufPool::new(64, 32 * 1024 * 1024));
     let (tx, rx) = mpsc::channel::<Out>();
     let writer = Writer {
@@ -183,7 +203,8 @@ pub fn run(stream: TcpStream, target: Arc<Target>) -> io::Result<()> {
     let wh = std::thread::Builder::new().name("iscsi-writer".into()).spawn(move || writer.run(rx))?;
 
     let mut ffp = Ffp {
-        target: &target,
+        target: target.clone(),
+        running: Arc::new(Running::default()),
         params: login.params,
         session_type: login.session_type,
         seq,
@@ -207,6 +228,9 @@ pub fn run(stream: TcpStream, target: Arc<Target>) -> io::Result<()> {
     }
     let _ = stream.shutdown(Shutdown::Both);
     info!("{}: connection closed", peer);
+    if login.session_type == SessionType::Normal {
+        info!("{}: commands since the target started: {}", peer, target.lun.stats.summary());
+    }
     res
 }
 
@@ -470,8 +494,9 @@ struct Pending {
 }
 
 /// Full feature phase, reading side.
-struct Ffp<'a> {
-    target: &'a Target,
+struct Ffp {
+    target: Arc<Target>,
+    running: Arc<Running>,
     params: Params,
     session_type: SessionType,
     seq: Arc<Seq>,
@@ -487,7 +512,7 @@ fn protocol_error(msg: impl Into<String>) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, msg.into())
 }
 
-impl Ffp<'_> {
+impl Ffp {
     fn run<R: Read>(&mut self, rd: &mut R) -> io::Result<()> {
         loop {
             let bhs = match pdu::read_bhs(rd) {
@@ -590,14 +615,14 @@ impl Ffp<'_> {
 
         if is_read && is_write {
             pdu::skip_data(rd, imm)?;
-            self.complete(itt, lun, &cdb, &[], false, 0, Some(Sense::INVALID_FIELD_IN_CDB));
+            self.complete(itt, lun, &cdb, Vec::new(), false, 0, Some(Sense::INVALID_FIELD_IN_CDB));
             return Ok(());
         }
         if !is_write {
             if imm > 0 {
                 pdu::skip_data(rd, imm)?;
             }
-            self.complete(itt, lun, &cdb, &[], is_read, edtl as u32, None);
+            self.complete(itt, lun, &cdb, Vec::new(), is_read, edtl as u32, None);
             return Ok(());
         }
         if imm > edtl {
@@ -611,7 +636,7 @@ impl Ffp<'_> {
             self.reject(reject::PROTOCOL_ERROR, bhs);
             return Ok(());
         }
-        if self.pending.contains_key(&itt) {
+        if self.pending.contains_key(&itt) || self.running.tasks.lock().unwrap().contains_key(&itt) {
             // ITTs must be unique among the tasks in flight.
             pdu::skip_data(rd, imm)?;
             return Err(protocol_error(format!("ITT {:#x} is already in use", itt)));
@@ -756,8 +781,8 @@ impl Ffp<'_> {
         }
         if let Some(sense) = p.failed {
             if !p.unsol_open && p.r2ts.is_empty() {
-                self.complete(itt, p.lun, &p.cdb, &[], false, p.edtl as u32, Some(sense));
                 self.pool.put(p.buf);
+                self.complete(itt, p.lun, &p.cdb, Vec::new(), false, p.edtl as u32, Some(sense));
             } else {
                 self.pending.insert(itt, p);
             }
@@ -771,53 +796,66 @@ impl Ffp<'_> {
     }
 
     fn finish_write(&mut self, itt: u32, p: Pending) {
-        self.complete(itt, p.lun, &p.cdb, &p.buf, false, p.edtl as u32, None);
-        self.pool.put(p.buf);
+        self.complete(itt, p.lun, &p.cdb, p.buf, false, p.edtl as u32, None);
     }
 
-    /// Executes a command whose Data-Out (if any) is complete and queues the
-    /// response.
+    /// Runs a command whose Data-Out (if any) is complete and queues its
+    /// response. Media commands go to the worker pool; the rest, which only
+    /// touch memory, run here.
     #[allow(clippy::too_many_arguments)]
     fn complete(
         &mut self,
         itt: u32,
         lun: u64,
         cdb: &[u8; 16],
-        dout: &[u8],
+        dout: Vec<u8>,
         is_read: bool,
         edtl: u32,
         fail: Option<Sense>,
     ) {
-        let lu = &self.target.lun;
-        let mut din = if is_read { self.pool.get(edtl as usize) } else { Vec::new() };
-        let outcome = match fail {
-            Some(s) => crate::scsi::Outcome::check(s),
-            None => lu.execute(pdu::decode_lun(lun), cdb, dout, &mut din),
-        };
-        if outcome.status != status::GOOD {
-            debug!("command {:02x?} -> status {:#04x} sense {:?}", &cdb[..10], outcome.status, outcome.sense);
+        if fail.is_some() || !runs_on_pool(cdb[0]) || self.target.workers.is_none() {
+            let out = execute(&self.target, &self.pool, itt, lun, cdb, &dout, is_read, edtl, fail);
+            self.pool.put(dout);
+            self.send(out);
+            return;
         }
-        // Residuals for commands that carry Data-Out.
-        let mut residual = (0u8, 0u32);
-        if !is_read {
-            if let Some(expected) = lu.expected_data_out(cdb) {
-                let edtl = edtl as usize;
-                if edtl > expected {
-                    residual = (0x02, (edtl - expected) as u32);
-                } else if edtl < expected {
-                    residual = (0x04, (expected - edtl) as u32);
+        self.running.tasks.lock().unwrap().insert(itt, false);
+        self.seq.running.fetch_add(1, Ordering::AcqRel);
+        let (target, pool, running, seq, tx, cdb) =
+            (self.target.clone(), self.pool.clone(), self.running.clone(), self.seq.clone(), self.tx.clone(), *cdb);
+        let workers = self.target.workers.as_ref().expect("checked above");
+        workers.spawn(move || {
+            let out =
+                catch_unwind(AssertUnwindSafe(|| execute(&target, &pool, itt, lun, &cdb, &dout, is_read, edtl, None)))
+                    .unwrap_or_else(|_| {
+                        crate::error!("command {:02x?} panicked", &cdb[..10]);
+                        scsi_out(
+                            itt,
+                            lun,
+                            Outcome::check(Sense::INTERNAL_TARGET_FAILURE),
+                            Vec::new(),
+                            is_read,
+                            edtl,
+                            (0, 0),
+                        )
+                    });
+            pool.put(dout);
+            // Forget the task before its response goes out, so the initiator
+            // may reuse the ITT as soon as it sees the response.
+            let aborted = {
+                let mut tasks = running.tasks.lock().unwrap();
+                let aborted = tasks.remove(&itt).unwrap_or(false);
+                seq.running.fetch_sub(1, Ordering::AcqRel);
+                running.finished.notify_all();
+                aborted
+            };
+            if aborted {
+                if let Out::Scsi { data, .. } = out {
+                    pool.put(data);
                 }
+            } else {
+                let _ = tx.send(out);
             }
-        }
-        self.send(Out::Scsi {
-            itt,
-            lun,
-            status: outcome.status,
-            sense: outcome.sense,
-            data: din,
-            is_read,
-            edtl,
-            residual,
         });
     }
 
@@ -911,6 +949,18 @@ impl Ffp<'_> {
             self.pool.put(p.buf);
             return 0;
         }
+        {
+            // Running on the pool: it cannot be stopped, but its response
+            // can be dropped. Answer once it has finished.
+            let mut tasks = self.running.tasks.lock().unwrap();
+            if let Some(aborted) = tasks.get_mut(&rtt) {
+                *aborted = true;
+                while tasks.contains_key(&rtt) {
+                    tasks = self.running.finished.wait(tasks).unwrap();
+                }
+                return 0;
+            }
+        }
         // No such task. If its CmdSN is in the window and below this
         // request's, the command never arrived: count it as received and
         // report success. Otherwise it already finished.
@@ -932,6 +982,11 @@ impl Ffp<'_> {
         for (_, p) in self.pending.drain() {
             self.pool.put(p.buf);
         }
+        let mut tasks = self.running.tasks.lock().unwrap();
+        tasks.values_mut().for_each(|aborted| *aborted = true);
+        while !tasks.is_empty() {
+            tasks = self.running.finished.wait(tasks).unwrap();
+        }
     }
 
     /// Returns true when the logout was accepted and the connection closes.
@@ -946,6 +1001,60 @@ impl Ffp<'_> {
         self.send(Out::Logout { itt: bhs.itt(), response });
         Ok(true)
     }
+}
+
+/// Commands that may block on the device run on the worker pool.
+fn runs_on_pool(opcode: u8) -> bool {
+    matches!(
+        opcode,
+        0x08 | 0x28 | 0xa8 | 0x88 // READ
+            | 0x0a | 0x2a | 0xaa | 0x8a // WRITE
+            | 0x2e | 0xae | 0x8e // WRITE AND VERIFY
+            | 0x2f | 0xaf | 0x8f // VERIFY
+            | 0x35 | 0x91 // SYNCHRONIZE CACHE
+            | 0x42 // UNMAP
+    )
+}
+
+/// Executes a command and builds its response.
+#[allow(clippy::too_many_arguments)]
+fn execute(
+    target: &Target,
+    pool: &BufPool,
+    itt: u32,
+    lun: u64,
+    cdb: &[u8; 16],
+    dout: &[u8],
+    is_read: bool,
+    edtl: u32,
+    fail: Option<Sense>,
+) -> Out {
+    let lu = &target.lun;
+    let mut din = if is_read { pool.get(edtl as usize) } else { Vec::new() };
+    let outcome = match fail {
+        Some(s) => Outcome::check(s),
+        None => lu.execute(pdu::decode_lun(lun), cdb, dout, &mut din),
+    };
+    if outcome.status != status::GOOD {
+        debug!("command {:02x?} -> status {:#04x} sense {:?}", &cdb[..10], outcome.status, outcome.sense);
+    }
+    // Residuals for commands that carry Data-Out.
+    let mut residual = (0u8, 0u32);
+    if !is_read {
+        if let Some(expected) = lu.expected_data_out(cdb) {
+            let edtl = edtl as usize;
+            if edtl > expected {
+                residual = (0x02, (edtl - expected) as u32);
+            } else if edtl < expected {
+                residual = (0x04, (expected - edtl) as u32);
+            }
+        }
+    }
+    scsi_out(itt, lun, outcome, din, is_read, edtl, residual)
+}
+
+fn scsi_out(itt: u32, lun: u64, outcome: Outcome, data: Vec<u8>, is_read: bool, edtl: u32, residual: (u8, u32)) -> Out {
+    Out::Scsi { itt, lun, status: outcome.status, sense: outcome.sense, data, is_read, edtl, residual }
 }
 
 /// Full feature phase, writing side.

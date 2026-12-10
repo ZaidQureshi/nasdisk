@@ -2,6 +2,7 @@
 //! SBC-3 subset that Windows, Linux and libiscsi use.
 
 use crate::device::BlockDevice;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 
 /// SCSI status codes.
@@ -87,6 +88,88 @@ pub struct LogicalUnit {
     pub optimal_transfer_blocks: u32,
     pub max_unmap_blocks: u32,
     pub max_unmap_descriptors: u32,
+    /// What the initiator has sent, for diagnostics.
+    pub stats: CommandStats,
+}
+
+/// Counts of the commands a logical unit has been sent, by operation code.
+/// They show, for example, whether an initiator sends cache flushes or FUA
+/// writes at all.
+pub struct CommandStats {
+    ops: [AtomicU64; 256],
+    fua_writes: AtomicU64,
+}
+
+impl Default for CommandStats {
+    fn default() -> Self {
+        CommandStats { ops: std::array::from_fn(|_| AtomicU64::new(0)), fua_writes: AtomicU64::new(0) }
+    }
+}
+
+impl CommandStats {
+    fn record(&self, cdb: &[u8; 16]) {
+        self.ops[cdb[0] as usize].fetch_add(1, Ordering::Relaxed);
+        // WRITE(10), WRITE(12) and WRITE(16) carry FUA in bit 3 of byte 1.
+        if matches!(cdb[0], 0x2a | 0xaa | 0x8a) && cdb[1] & 0x08 != 0 {
+            self.fua_writes.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    /// The nonzero counters, such as `WRITE(10) 300, SYNCHRONIZE CACHE(10)
+    /// 200, FUA writes 100`, or an empty string.
+    pub fn summary(&self) -> String {
+        let mut parts = Vec::new();
+        for (op, n) in self.ops.iter().enumerate() {
+            let n = n.load(Ordering::Relaxed);
+            if n > 0 {
+                match op_name(op as u8) {
+                    Some(name) => parts.push(format!("{name} {n}")),
+                    None => parts.push(format!("opcode {op:#04x} {n}")),
+                }
+            }
+        }
+        let fua = self.fua_writes.load(Ordering::Relaxed);
+        if fua > 0 {
+            parts.push(format!("FUA writes {fua}"));
+        }
+        parts.join(", ")
+    }
+}
+
+fn op_name(op: u8) -> Option<&'static str> {
+    Some(match op {
+        0x00 => "TEST UNIT READY",
+        0x03 => "REQUEST SENSE",
+        0x08 => "READ(6)",
+        0x0a => "WRITE(6)",
+        0x12 => "INQUIRY",
+        0x15 => "MODE SELECT(6)",
+        0x1a => "MODE SENSE(6)",
+        0x1b => "START STOP UNIT",
+        0x1e => "PREVENT ALLOW MEDIUM REMOVAL",
+        0x25 => "READ CAPACITY(10)",
+        0x28 => "READ(10)",
+        0x2a => "WRITE(10)",
+        0x2e => "WRITE AND VERIFY(10)",
+        0x2f => "VERIFY(10)",
+        0x35 => "SYNCHRONIZE CACHE(10)",
+        0x42 => "UNMAP",
+        0x55 => "MODE SELECT(10)",
+        0x5a => "MODE SENSE(10)",
+        0x88 => "READ(16)",
+        0x8a => "WRITE(16)",
+        0x8e => "WRITE AND VERIFY(16)",
+        0x8f => "VERIFY(16)",
+        0x91 => "SYNCHRONIZE CACHE(16)",
+        0x9e => "SERVICE ACTION IN(16)",
+        0xa0 => "REPORT LUNS",
+        0xa3 => "MAINTENANCE IN",
+        0xa8 => "READ(12)",
+        0xaa => "WRITE(12)",
+        0xae => "WRITE AND VERIFY(12)",
+        0xaf => "VERIFY(12)",
+        _ => return None,
+    })
 }
 
 fn padded<const N: usize>(s: &str) -> [u8; N] {
@@ -175,6 +258,7 @@ impl LogicalUnit {
             // ranges themselves.
             max_unmap_blocks: 1024 * 1024,
             max_unmap_descriptors: 256,
+            stats: CommandStats::default(),
         }
     }
 
@@ -210,6 +294,7 @@ impl LogicalUnit {
     pub fn execute(&self, lun: Option<u16>, cdb: &[u8; 16], dout: &[u8], din: &mut Vec<u8>) -> Outcome {
         din.clear();
         let op = cdb[0];
+        self.stats.record(cdb);
         if lun != Some(0) {
             return match op {
                 0x12 => {
@@ -808,6 +893,20 @@ mod tests {
         let o = lu.execute(Some(0), &cdb(&[0x1a, 0, 0x3f, 0, 255, 0]), &[], &mut din);
         assert_eq!(o, Outcome::GOOD);
         assert_eq!(din[0] as usize, din.len() - 1);
+    }
+
+    #[test]
+    fn command_stats_count_flushes_and_fua_writes() {
+        let lu = lu(64);
+        let mut din = Vec::new();
+        assert_eq!(lu.stats.summary(), "");
+        let data = vec![0u8; 512];
+        // WRITE(10) with FUA, a plain WRITE(10), and SYNCHRONIZE CACHE(10).
+        lu.execute(Some(0), &cdb(&[0x2a, 0x08, 0, 0, 0, 1, 0, 0, 1, 0]), &data, &mut din);
+        lu.execute(Some(0), &cdb(&[0x2a, 0, 0, 0, 0, 2, 0, 0, 1, 0]), &data, &mut din);
+        lu.execute(Some(0), &cdb(&[0x35, 0, 0, 0, 0, 0, 0, 0, 0, 0]), &[], &mut din);
+        lu.execute(Some(0), &cdb(&[0xc1]), &[], &mut din);
+        assert_eq!(lu.stats.summary(), "WRITE(10) 2, SYNCHRONIZE CACHE(10) 1, opcode 0xc1 1, FUA writes 1");
     }
 
     #[test]

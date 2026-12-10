@@ -39,6 +39,18 @@ impl RamDisk {
         }
     }
 
+    /// Allocates every chunk now and touches each page, so that writes
+    /// during a benchmark don't pay for first-touch page faults.
+    pub fn prefault(&self) {
+        for c in &self.chunks {
+            let mut g = c.write().unwrap();
+            let chunk = g.get_or_insert_with(|| vec![0u8; CHUNK].into_boxed_slice());
+            for page in chunk.chunks_mut(4096) {
+                page[0] = std::hint::black_box(0);
+            }
+        }
+    }
+
     fn check(&self, lba: u64, bytes: usize) -> io::Result<()> {
         let blocks = (bytes / self.block_size as usize) as u64;
         if bytes % self.block_size as usize != 0 || lba.checked_add(blocks).map_or(true, |e| e > self.num_blocks) {

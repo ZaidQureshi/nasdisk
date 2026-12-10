@@ -1,8 +1,10 @@
 //! nasdisk: an SSD-cached network disk for Windows, backed by a TrueNAS zvol.
 //!
-//! Phase 0 has one command, `spike-target`: a RAM-backed iSCSI target used to
-//! measure the loopback path through the Windows inbox iSCSI initiator.
+//! Phase 0 has two commands: `spike-target`, a RAM-backed iSCSI target used
+//! to measure the loopback path through the Windows inbox iSCSI initiator,
+//! and `probe-flush`, which measures whether cache flushes reach a disk.
 
+mod probe;
 mod ramdisk;
 
 use iscsi_target::params::Prefs;
@@ -17,6 +19,9 @@ Usage: nasdisk <command> [options]
 
 Commands:
   spike-target   Serve a RAM disk over iSCSI (Phase 0 loopback benchmark)
+  probe-flush    Show a raw disk's cache settings, then time writes with and
+                 without flushes (Windows only; DESTROYS DATA in the range
+                 it writes)
 
 spike-target options:
   --listen ADDR         Address to listen on (default 127.0.0.1:3260)
@@ -27,8 +32,22 @@ spike-target options:
   --first-burst SIZE    Largest unsolicited write burst (default 256K)
   --max-burst SIZE      Largest solicited burst (default 16M - 1K)
   --queue-depth N       Commands the initiator may have queued (default 128)
+  --workers N           Threads that execute disk commands (default 8; 0
+                        runs them on the connection's reading thread)
+  --prefault            Allocate all RAM disk memory at start (for benchmarks)
   -v, --verbose         More logging (repeat for protocol traces)
   -q, --quiet           Warnings and errors only
+
+probe-flush options (all but --count and --offset are required):
+  --disk N              Physical disk number (\\\\.\\PhysicalDriveN)
+  --expect-size BYTES   Refuse to run unless the disk has exactly this size
+  --mode MODE           write, flush (write then FlushFileBuffers),
+                        write-through (FILE_FLAG_WRITE_THROUGH), or
+                        scsi-sync (write then SYNCHRONIZE CACHE sent
+                        straight to the disk)
+  --count N             Writes to time (default 200)
+  --offset SIZE         Where the 4 KiB writes start, 64 KiB apart
+                        (default 1G)
 
   -V, --version         Print the version
   -h, --help            Print this help
@@ -38,6 +57,7 @@ fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let result = match args.first().map(String::as_str) {
         Some("spike-target") => spike_target(&args[1..]),
+        Some("probe-flush") => probe::probe_flush(&args[1..]),
         Some("-V") | Some("--version") => {
             println!("nasdisk {}", env!("CARGO_PKG_VERSION"));
             Ok(())
@@ -58,7 +78,7 @@ fn main() -> ExitCode {
 }
 
 /// Parses sizes such as `4096`, `256K`, `16M`, `8G` or `2TiB` (powers of 2).
-fn parse_size(s: &str) -> Result<u64, String> {
+pub(crate) fn parse_size(s: &str) -> Result<u64, String> {
     let s = s.trim();
     let split = s.find(|c: char| c.is_ascii_alphabetic()).unwrap_or(s.len());
     let (num, unit) = s.split_at(split);
@@ -74,7 +94,7 @@ fn parse_size(s: &str) -> Result<u64, String> {
     n.checked_mul(mult).ok_or_else(|| format!("size {s:?} is too large"))
 }
 
-fn value<'a>(it: &mut std::slice::Iter<'a, String>, name: &str) -> Result<&'a str, String> {
+pub(crate) fn value<'a>(it: &mut std::slice::Iter<'a, String>, name: &str) -> Result<&'a str, String> {
     it.next().map(String::as_str).ok_or_else(|| format!("{name} needs a value"))
 }
 
@@ -92,6 +112,8 @@ fn spike_target(args: &[String]) -> Result<(), String> {
     let mut iqn = "iqn.2026-12.local.nasdisk:spike".to_string();
     let mut prefs = Prefs::default();
     let mut window: u32 = 128;
+    let mut workers: usize = 8;
+    let mut prefault = false;
     let mut level = logging::INFO;
 
     let mut it = args.iter();
@@ -109,6 +131,13 @@ fn spike_target(args: &[String]) -> Result<(), String> {
                     return Err("--queue-depth must be between 1 and 4096".into());
                 }
             }
+            "--workers" => {
+                workers = value(&mut it, a)?.parse().map_err(|_| "--workers needs a number".to_string())?;
+                if workers > 256 {
+                    return Err("--workers must be between 0 and 256".into());
+                }
+            }
+            "--prefault" => prefault = true,
             "-v" | "--verbose" => level = (level + 1).min(logging::TRACE),
             "-vv" => level = logging::TRACE,
             "-q" | "--quiet" => level = logging::WARN,
@@ -121,11 +150,17 @@ fn spike_target(args: &[String]) -> Result<(), String> {
     logging::set_level(level);
 
     let dev = Arc::new(RamDisk::new(size, 512, 3));
+    if prefault {
+        let t = std::time::Instant::now();
+        dev.prefault();
+        info!("allocated {} MiB of RAM disk memory in {:.1} s", size >> 20, t.elapsed().as_secs_f64());
+    }
     let mut cfg = TargetConfig::new(iqn, "NASDISKSPIKE0001");
     cfg.alias = Some("nasdisk spike".into());
     cfg.product = "nasdisk spike".into();
     cfg.prefs = prefs;
     cfg.cmd_window = window;
+    cfg.workers = workers;
     let target = Target::new(cfg, dev);
 
     let listener = TcpListener::bind(&listen).map_err(|e| format!("cannot listen on {listen}: {e}"))?;

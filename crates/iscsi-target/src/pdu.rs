@@ -192,6 +192,46 @@ pub fn skip<R: Read>(r: &mut R, mut len: usize) -> io::Result<()> {
     Ok(())
 }
 
+/// Reads at or above this size bypass `PduReader`'s buffer.
+const DIRECT_READ_MIN: usize = 16 * 1024;
+
+/// A buffered reader for an iSCSI byte stream. Headers and short data
+/// segments come out of an internal buffer, so many small PDUs cost one
+/// system call; large data segments are read straight from the socket into
+/// their destination, so bulk data is copied only once.
+pub struct PduReader<R> {
+    inner: R,
+    buf: Box<[u8]>,
+    pos: usize,
+    filled: usize,
+}
+
+impl<R: Read> PduReader<R> {
+    pub fn new(inner: R, capacity: usize) -> Self {
+        PduReader { inner, buf: vec![0u8; capacity.max(DIRECT_READ_MIN)].into_boxed_slice(), pos: 0, filled: 0 }
+    }
+}
+
+impl<R: Read> Read for PduReader<R> {
+    fn read(&mut self, out: &mut [u8]) -> io::Result<usize> {
+        if self.pos < self.filled {
+            let n = (self.filled - self.pos).min(out.len());
+            out[..n].copy_from_slice(&self.buf[self.pos..self.pos + n]);
+            self.pos += n;
+            return Ok(n);
+        }
+        if out.len() >= DIRECT_READ_MIN {
+            return self.inner.read(out);
+        }
+        self.pos = 0;
+        self.filled = self.inner.read(&mut self.buf)?;
+        let n = self.filled.min(out.len());
+        out[..n].copy_from_slice(&self.buf[..n]);
+        self.pos = n;
+        Ok(n)
+    }
+}
+
 /// Reads a data segment of `dst.len()` bytes followed by its padding.
 pub fn read_data<R: Read>(r: &mut R, dst: &mut [u8]) -> io::Result<()> {
     r.read_exact(dst)?;
@@ -273,5 +313,36 @@ mod tests {
         let mut d = vec![0u8; h.data_len()];
         read_data(&mut cur, &mut d).unwrap();
         assert_eq!(&d, b"hello");
+    }
+
+    /// Returns at most `step` bytes per read, like a socket under load.
+    struct Trickle<'a> {
+        data: &'a [u8],
+        step: usize,
+    }
+
+    impl Read for Trickle<'_> {
+        fn read(&mut self, out: &mut [u8]) -> io::Result<usize> {
+            let n = self.step.min(out.len()).min(self.data.len());
+            out[..n].copy_from_slice(&self.data[..n]);
+            self.data = &self.data[n..];
+            Ok(n)
+        }
+    }
+
+    #[test]
+    fn pdu_reader_mixes_buffered_and_direct_reads() {
+        let stream: Vec<u8> = (0..300_000u32).map(|i| (i % 251) as u8).collect();
+        for step in [1usize, 7, 4096, 100_000, usize::MAX] {
+            let mut r = PduReader::new(Trickle { data: &stream, step }, 32 * 1024);
+            let mut got = Vec::new();
+            // Small header-sized reads, then a large data segment, repeated.
+            for size in [48usize, 70_000, 48, 5, 120_000, 48, 1_000] {
+                let mut b = vec![0u8; size];
+                r.read_exact(&mut b).unwrap();
+                got.extend_from_slice(&b);
+            }
+            assert_eq!(got[..], stream[..got.len()], "step {}", step);
+        }
     }
 }
