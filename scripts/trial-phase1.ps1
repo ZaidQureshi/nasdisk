@@ -154,6 +154,18 @@ function Disable-QuickEdit {
 
 function Format-GiB([long]$b) { return '{0:N1} GiB' -f ($b / 1GB) }
 
+# Reads a file that another process still has open for writing, such as
+# serve's log ([IO.File]::ReadAllText would fail with a sharing violation).
+function Read-SharedText([string]$Path) {
+    if (-not (Test-Path -LiteralPath $Path)) { return '' }
+    $fs = [IO.File]::Open($Path, [IO.FileMode]::Open, [IO.FileAccess]::Read, [IO.FileShare]::ReadWrite)
+    try {
+        return (New-Object IO.StreamReader($fs)).ReadToEnd()
+    } finally {
+        $fs.Dispose()
+    }
+}
+
 # Parses sizes the way nasdisk does: 512, 64K, 48G, 2T (powers of 2).
 function ConvertFrom-Size([string]$Size) {
     $m = [regex]::Match($Size.Trim(), '^(\d+)\s*([KMGT]?)(i?B)?$', 'IgnoreCase')
@@ -298,21 +310,32 @@ function Start-Serve([string]$Tag) {
     $p = Start-Process -FilePath $Nasdisk -ArgumentList @('serve', '-c', $ConfPath) -WindowStyle Hidden -PassThru `
         -RedirectStandardError $log -RedirectStandardOutput "$log.out"
     $null = $p.Handle # keeps ExitCode readable after the process ends
-    $deadline = (Get-Date).AddSeconds(120)
-    $serial = $null
-    while (-not $serial) {
-        Start-Sleep -Milliseconds 250
-        $text = ''
-        if (Test-Path -LiteralPath $log) { $text = [IO.File]::ReadAllText($log) }
-        $m = [regex]::Match($text, 'serving \S+ \(serial (NASDISK[0-9A-F]+)\)')
-        if ($m.Success) { $serial = $m.Groups[1].Value; break }
-        if ($p.HasExited) { throw "serve exited with code $($p.ExitCode):`r`n$text" }
-        if ((Get-Date) -gt $deadline) { Stop-Process -Id $p.Id -Force; throw "serve did not start within 120 s:`r`n$text" }
+    # Known at once, so that a failure from here on still stops it.
+    $script:Serve = [pscustomobject]@{ Tag = $Tag; Process = $p; Log = $log; Serial = $null }
+    try {
+        $deadline = (Get-Date).AddSeconds(120)
+        $serial = $null
+        while (-not $serial) {
+            Start-Sleep -Milliseconds 250
+            $text = Read-SharedText $log
+            $m = [regex]::Match($text, 'serving \S+ \(serial (NASDISK[0-9A-F]+)\)')
+            if ($m.Success) { $serial = $m.Groups[1].Value; break }
+            if ($p.HasExited) { throw "serve exited with code $($p.ExitCode):`r`n$text" }
+            if ((Get-Date) -gt $deadline) { throw "serve did not start within 120 s:`r`n$text" }
+        }
+    } catch {
+        if (-not $p.HasExited) {
+            Write-Log 'Killing serve, which did not start (the next start will be cold)'
+            Stop-Process -Id $p.Id -Force
+            $null = $p.WaitForExit(15000)
+        }
+        $script:Serve = $null
+        throw
     }
+    $script:Serve.Serial = $serial
     foreach ($l in @(Select-String -LiteralPath $log -Pattern 'NAS volume|cache:|volume |warm start|cold start|serving')) {
         Add-Note ('serve {0}: {1}' -f $Tag, ($l.Line -replace '^\s*[\d.]+\s+\w+\s+', ''))
     }
-    $script:Serve = [pscustomobject]@{ Tag = $Tag; Process = $p; Log = $log; Serial = $serial }
 }
 
 function Stop-Serve {
@@ -398,7 +421,7 @@ function Find-SteamGame {
     $apps = Join-Path ${env:ProgramFiles(x86)} 'Steam\steamapps'
     $best = $null
     foreach ($acf in @(Get-ChildItem -LiteralPath $apps -Filter 'appmanifest_*.acf' -ErrorAction SilentlyContinue)) {
-        $t = [IO.File]::ReadAllText($acf.FullName)
+        $t = Read-SharedText $acf.FullName
         $dir = [regex]::Match($t, '"installdir"\s+"([^"]+)"')
         $size = [regex]::Match($t, '"SizeOnDisk"\s+"(\d+)"')
         if (-not $dir.Success -or -not $size.Success) { continue }
@@ -471,7 +494,7 @@ function Invoke-DiskSpdFile([string]$Name, [string]$File, [string[]]$SpdArgs, [i
     $null = $p.Handle
     if (-not $p.WaitForExit(($Duration + $Warmup + 600) * 1000)) { $p.Kill(); throw "$Name timed out" }
     $p.WaitForExit()
-    $text = [IO.File]::ReadAllText($out)
+    $text = Read-SharedText $out
     $m = [regex]::Match($text, 'Total IO[\s\S]*?total:\s*([\d]+)\s*\|\s*([\d]+)\s*\|\s*([\d.]+)\s*\|\s*([\d.]+)\s*\|\s*([\d.]+)')
     $p99 = [regex]::Match($text, '99th \|[^\r\n]*\|\s*([\d.]+)\s*[\r\n]')
     if (-not $m.Success -or $p.ExitCode -ne 0) { throw "$Name failed (exit $($p.ExitCode)); see $out" }
