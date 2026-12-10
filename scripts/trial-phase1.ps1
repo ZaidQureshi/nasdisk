@@ -173,6 +173,8 @@ function Remove-Portal([string]$Address, [int]$Port) {
     }
 }
 
+# Callers wrap this in @(): PowerShell turns an empty array returned from a
+# function into $null, and .Count on $null fails under strict mode.
 function Get-ConnectedSession([string]$Node) {
     return @(Get-IscsiSession -ErrorAction SilentlyContinue | Where-Object { $_.TargetNodeAddress -eq $Node -and $_.IsConnected })
 }
@@ -198,7 +200,7 @@ function Get-CheckedDisk($Session, [long]$SizeBytes, [string]$Serial, [string]$V
 }
 
 function Connect-Nas {
-    $session = Get-ConnectedSession $NasTarget
+    $session = @(Get-ConnectedSession $NasTarget)
     if ($session.Count -eq 0) {
         Write-Log "Logging in to the NAS LUN $NasTarget at ${NasPortal}:$NasPort"
         if (-not (Test-Path -LiteralPath $NasChapFile)) { throw "NAS CHAP secret file not found: $NasChapFile" }
@@ -216,7 +218,7 @@ function Connect-Nas {
         }
         Connect-IscsiTarget -NodeAddress $NasTarget -TargetPortalAddress $NasPortal -TargetPortalPortNumber $NasPort `
             -IsPersistent $false @chap | Out-Null
-        $session = Get-ConnectedSession $NasTarget
+        $session = @(Get-ConnectedSession $NasTarget)
         if ($session.Count -eq 0) { throw "No session to $NasTarget after login" }
     } else {
         Write-Log "Already logged in to the NAS LUN $NasTarget"
@@ -234,7 +236,7 @@ function Connect-Loop {
     if ($t.Count -eq 0) { throw "Target $LoopIqn was not discovered at ${LoopPortal}:$LoopPort" }
     Connect-IscsiTarget -NodeAddress $LoopIqn -TargetPortalAddress $LoopPortal -TargetPortalPortNumber $LoopPort `
         -AuthenticationType ONEWAYCHAP -ChapUsername $LoopUser -ChapSecret $secret -IsPersistent $false | Out-Null
-    $session = Get-ConnectedSession $LoopIqn
+    $session = @(Get-ConnectedSession $LoopIqn)
     if ($session.Count -eq 0) { throw "No session to $LoopIqn after login" }
     $disk = Get-CheckedDisk -Session $session[0] -SizeBytes $VirtualBytes -Serial $script:Serve.Serial -Vendor 'NASDISK'
     if ($disk.IsOffline) { Set-Disk -Number $disk.Number -IsOffline $false }
@@ -247,7 +249,7 @@ function Connect-Loop {
 # the logout retried.
 function Disconnect-Loop {
     for ($i = 0; $i -lt 6; $i++) {
-        $s = Get-ConnectedSession $LoopIqn
+        $s = @(Get-ConnectedSession $LoopIqn)
         if ($s.Count -eq 0) { break }
         if ($script:Drive) { try { Write-VolumeCache -DriveLetter $script:Drive } catch { } }
         try {
@@ -264,7 +266,7 @@ function Disconnect-Loop {
             Start-Sleep -Seconds 2
         }
     }
-    if ((Get-ConnectedSession $LoopIqn).Count -gt 0) { throw "Could not log out of $LoopIqn" }
+    if (@(Get-ConnectedSession $LoopIqn).Count -gt 0) { throw "Could not log out of $LoopIqn" }
     Remove-Portal $LoopPortal $LoopPort
 }
 
