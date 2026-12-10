@@ -269,10 +269,10 @@ function Disconnect-Loop {
         } catch {
             Write-Log "Logout failed: $($_.Exception.Message)"
             if ($i -ge 2) {
-                $d = Get-Disk -iSCSISession $s[0] -ErrorAction SilentlyContinue | Select-Object -First 1
-                if ($d -and -not $d.IsOffline -and ([string]$d.FriendlyName) -like 'NASDISK*') {
-                    Write-Log "Taking disk $($d.Number) offline to dismount its volume"
-                    Set-Disk -Number $d.Number -IsOffline $true
+                $loopDisk = Get-Disk -iSCSISession $s[0] -ErrorAction SilentlyContinue | Select-Object -First 1
+                if ($loopDisk -and -not $loopDisk.IsOffline -and ([string]$loopDisk.FriendlyName) -like 'NASDISK*') {
+                    Write-Log "Taking disk $($loopDisk.Number) offline to dismount its volume"
+                    Set-Disk -Number $loopDisk.Number -IsOffline $true
                 }
             }
             Start-Sleep -Seconds 2
@@ -514,7 +514,7 @@ try {
     Write-Log ('PowerShell {0}, Windows {1}' -f $PSVersionTable.PSVersion, [Environment]::OSVersion.Version)
 
     # 1. The NAS LUN.
-    $nasDisk = Connect-Nas
+    $nasLun = Connect-Nas
     $null = Invoke-Nasdisk @('list-disks')
 
     # 2. Configuration, secret, format, cache.
@@ -527,7 +527,7 @@ try {
         }
         Write-Config
         $null = Invoke-Nasdisk @('chap-create', '-c', $ConfPath)
-        Add-Note "Formatting the NAS test LUN (disk $($nasDisk.Number), serial $NasSerial) for nasdisk"
+        Add-Note "Formatting the NAS test LUN (disk $($nasLun.Number), serial $NasSerial) for nasdisk"
         $null = Invoke-Nasdisk @('image-format', '-c', $ConfPath, '--yes-destroy-data', '--label', $Name)
         $null = Invoke-Nasdisk @('cache-create', '-c', $ConfPath, '--replace')
     } elseif (-not (Test-Path -LiteralPath $ConfPath)) {
@@ -575,20 +575,20 @@ try {
     Get-NewStats 'read 2'
 
     # 5. DiskSpd on a test file, unbuffered.
-    $test = "${D}:\diskspd\test.dat"
+    $testFile = "${D}:\diskspd\test.dat"
     New-Item -ItemType Directory -Force -Path "${D}:\diskspd" | Out-Null
-    if (Test-Path -LiteralPath $test) { Remove-Item -LiteralPath $test -Force }
+    if (Test-Path -LiteralPath $testFile) { Remove-Item -LiteralPath $testFile -Force }
     $sw = [Diagnostics.Stopwatch]::StartNew()
-    Invoke-DiskSpdFile 'create-8G' $test @('-c8G', '-b1M', '-o1', '-t1', '-w0') 1
+    Invoke-DiskSpdFile 'create-8G' $testFile @('-c8G', '-b1M', '-o1', '-t1', '-w0') 1
     $sw.Stop()
     Add-Note ('Created the 8 GiB DiskSpd file in {0:N1} s' -f $sw.Elapsed.TotalSeconds)
-    Invoke-DiskSpdFile 'seq-read-1M-QD8 first (NAS)' $test @('-b1M', '-o8', '-t1', '-w0') 12
-    Invoke-DiskSpdFile 'seq-read-1M-QD8 again (SSD)' $test @('-f2G', '-b1M', '-o8', '-t1', '-w0') $Seconds 2
-    Invoke-DiskSpdFile 'rand-read-4K-QD32 (SSD)' $test @('-f2G', '-r', '-b4K', '-o8', '-t4', '-w0') $Seconds 2
-    Invoke-DiskSpdFile 'rand-read-4K-QD1 (SSD)' $test @('-f2G', '-r', '-b4K', '-o1', '-t1', '-w0') $Seconds 2
-    Invoke-DiskSpdFile 'seq-write-1M-QD8 (to NAS)' $test @('-f2G', '-b1M', '-o8', '-t1', '-w100', '-Zr') $Seconds 2
-    Invoke-DiskSpdFile 'rand-write-4K-QD32 (to NAS)' $test @('-f2G', '-r', '-b4K', '-o8', '-t4', '-w100', '-Zr') 10 2
-    Invoke-DiskSpdFile 'rand-read-4K-QD32 after writes' $test @('-f2G', '-r', '-b4K', '-o8', '-t4', '-w0') 10 2
+    Invoke-DiskSpdFile 'seq-read-1M-QD8 first (NAS)' $testFile @('-b1M', '-o8', '-t1', '-w0') 12
+    Invoke-DiskSpdFile 'seq-read-1M-QD8 again (SSD)' $testFile @('-f2G', '-b1M', '-o8', '-t1', '-w0') $Seconds 2
+    Invoke-DiskSpdFile 'rand-read-4K-QD32 (SSD)' $testFile @('-f2G', '-r', '-b4K', '-o8', '-t4', '-w0') $Seconds 2
+    Invoke-DiskSpdFile 'rand-read-4K-QD1 (SSD)' $testFile @('-f2G', '-r', '-b4K', '-o1', '-t1', '-w0') $Seconds 2
+    Invoke-DiskSpdFile 'seq-write-1M-QD8 (to NAS)' $testFile @('-f2G', '-b1M', '-o8', '-t1', '-w100', '-Zr') $Seconds 2
+    Invoke-DiskSpdFile 'rand-write-4K-QD32 (to NAS)' $testFile @('-f2G', '-r', '-b4K', '-o8', '-t4', '-w100', '-Zr') 10 2
+    Invoke-DiskSpdFile 'rand-read-4K-QD32 after writes' $testFile @('-f2G', '-r', '-b4K', '-o8', '-t4', '-w0') 10 2
 
     if ($KeepRunning) {
         Add-Note "Left running: drive ${D}: is the nasdisk volume. Stop with: Disconnect-IscsiTarget -NodeAddress $LoopIqn, then nasdisk stop -c $ConfPath"
