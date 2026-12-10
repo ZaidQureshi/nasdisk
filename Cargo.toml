@@ -1,0 +1,15 @@
+[workspace]
+resolver = "2"
+members = ["crates/iscsi-target", "crates/nasdisk"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "MIT OR Apache-2.0"
+rust-version = "1.81"
+repository = "https://github.com/ZaidQureshi/nasdisk"
+
+[profile.release]
+debug = 1
+lto = "thin"
+codegen-units = 1

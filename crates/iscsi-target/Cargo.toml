@@ -1,0 +1,9 @@
+[package]
+name = "iscsi-target"
+description = "A small user-mode iSCSI target (RFC 7143) that serves one block device"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
