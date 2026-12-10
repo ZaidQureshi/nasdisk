@@ -19,58 +19,92 @@ Secure Boot, Memory Integrity (HVCI) and anti-cheat software are unaffected:
 
 ## Status
 
-**Phase 0 (spike).** Nothing here caches anything yet. The repository has:
+**Phase 1: read cache, writes go straight through to the NAS.** The SSD
+never holds data the NAS lacks, so losing the SSD loses nothing.
 
 - `crates/iscsi-target`: a small iSCSI target (RFC 7143) that serves one block
-  device: login without CHAP, discovery, immediate and unsolicited data,
-  R2T, residuals, task management, and the SCSI block commands Windows uses
+  device: discovery, one-way CHAP, immediate and unsolicited data, R2T,
+  residuals, task management, and the SCSI block commands Windows uses
   (READ/WRITE 6/10/12/16, VERIFY, WRITE AND VERIFY, SYNCHRONIZE CACHE, UNMAP,
   INQUIRY with the VPD pages for 512e disks and thin provisioning, MODE SENSE,
-  READ CAPACITY, REPORT LUNS). It passes the relevant parts of the libiscsi
-  compliance suite (`iscsi-test-cu`).
-- `crates/nasdisk`: the command-line tool. For now it has one subcommand,
-  `spike-target`, which serves a RAM disk so the loopback path through the
-  Windows initiator can be measured.
+  READ CAPACITY, REPORT LUNS). On Windows it can refuse connections that do
+  not come from the kernel's iSCSI initiator.
+- `crates/nasdisk-engine`: the cache engine. Misses are read from the NAS in
+  64 KiB units and copied to the SSD in 256 KiB lines (S3-FIFO eviction);
+  writes and unmaps invalidate the cached copies and go to the NAS. A clean
+  shutdown saves the cache map so the next start is warm; after a crash the
+  cache starts empty.
+- `crates/nasdisk`: the command-line tool (below).
 
-Planned phases: (1) read cache with write-through, (2) write-back through a
-crash-safe SSD log, with a crash simulator, (3) hardening, (4) daily use.
+Planned phases: (2) write-back through a crash-safe SSD log, with a crash
+simulator, (3) hardening (a Windows service, read-ahead), (4) daily use.
+
+## Using it
+
+Everything is driven by one configuration file:
+
+```
+# The NAS volume: the iSCSI disk with this SCSI serial number.
+nas_serial = 9d8a0f4ba15f000
+cache_path = C:\ProgramData\nasdisk\cache.bin
+cache_size = 48G
+name = steam
+chap_secret_file = C:\ProgramData\nasdisk\loopback-chap.txt
+```
+
+From an elevated prompt, once:
+
+```
+nasdisk list-disks                                  # find the NAS disk's serial
+nasdisk chap-create  -c nasdisk.conf                # secret for the loopback login
+nasdisk image-format -c nasdisk.conf --yes-destroy-data
+nasdisk cache-create -c nasdisk.conf
+```
+
+Then `nasdisk serve -c nasdisk.conf` serves the disk on 127.0.0.1:3260 until
+Ctrl+C or `nasdisk stop -c nasdisk.conf`. Log the Windows iSCSI initiator in
+to it with one-way CHAP (user `nasdisk`, the secret from the file), and log it
+out again before stopping serve. `scripts/trial-phase1.ps1` does all of this
+end to end and measures it.
+
+`nasdisk serve` takes the NAS disk offline in Windows (so nothing offers to
+initialize it), and locks the cache file and the volume so that a second
+process cannot use them.
 
 ## Building
 
-Rust 1.81 or newer. On Windows, the MSVC toolchain and the Visual Studio Build
-Tools (C++ workload) are needed.
+Rust 1.81 or newer, no dependencies outside the standard library. On
+Windows, the MSVC toolchain and the Visual Studio Build Tools (C++ workload)
+are needed.
 
 ```
 cargo build --release
 cargo test
+scripts/e2e-libiscsi.sh     # Linux, with the libiscsi tools installed
 ```
 
-## Trying the spike target
+The tests include end-to-end runs of `nasdisk serve` (Linux): a small
+initiator writes and reads at random against a model of the disk across clean
+restarts and kills.
+
+## The Phase 0 spike target
 
 ```
 target/release/nasdisk spike-target --size 8G -v
 ```
 
 This serves an 8 GiB RAM disk as `iqn.2026-12.local.nasdisk:spike` on
-127.0.0.1:3260 with no authentication. Only bind it to the loopback address.
-Its contents vanish when the process stops.
-
-On Linux you can poke at it with the libiscsi tools:
-
-```
-iscsi-inq iscsi://127.0.0.1:3260/iqn.2026-12.local.nasdisk:spike/0
-iscsi-test-cu -t SCSI.Write10 iscsi://127.0.0.1:3260/iqn.2026-12.local.nasdisk:spike/0
-```
-
-Run `nasdisk spike-target --help` for the tuning options (data segment and
-burst sizes, queue depth).
+127.0.0.1:3260 with no authentication, to measure the loopback path. Its
+contents vanish when the process stops.
 
 ## Safety
 
-A misconfigured iSCSI connection can attach the wrong disk. Scripts in this
-repository identify disks by vendor, product and serial number
-(`NASDISK` / `nasdisk spike` / `NASDISKSPIKE0001` for the spike target) and
-refuse to touch anything else.
+A misconfigured iSCSI connection can attach the wrong disk. nasdisk finds
+the NAS disk by serial number and refuses anything that is not on the iSCSI
+bus; `image-format` shows what is on the volume and writes nothing without
+`--yes-destroy-data`. The scripts identify disks by vendor, serial number and
+size and refuse to touch anything else. The disk nasdisk serves has the
+vendor `NASDISK` and a serial number derived from the volume's UUID.
 
 ## License
 
