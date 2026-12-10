@@ -2,6 +2,7 @@
 //! and the loopback CHAP secret, and show what is on them.
 
 use crate::config::{Config, NasSource};
+use crate::lock;
 use crate::{parse_size, value};
 use nasdisk_engine::format::{self, ImageState};
 use nasdisk_engine::{create_cache, format_image, FileStorage, ImageParams, Storage, Uuid};
@@ -170,6 +171,7 @@ pub fn image_format(args: &[String]) -> Result<(), String> {
         }
         Ok(true)
     })?;
+    let _lock = lock::lock_nas(&cfg)?;
     let (nas, desc) = open_nas(&cfg, any_bus)?;
     println!("NAS volume: {desc}");
     match format::read_image(&*nas) {
@@ -246,6 +248,8 @@ pub fn cache_create(args: &[String]) -> Result<(), String> {
                 path.display()
             ));
         }
+        // Fails while a running nasdisk uses the cache.
+        drop(lock::lock_cache(&cfg)?);
         std::fs::remove_file(path).map_err(|e| format!("cannot remove {}: {e}", path.display()))?;
     }
     if let Some(dir) = path.parent() {

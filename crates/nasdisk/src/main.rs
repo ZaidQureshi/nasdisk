@@ -9,6 +9,7 @@
 mod admin;
 mod config;
 mod device;
+mod lock;
 mod probe;
 mod ramdisk;
 mod serve;

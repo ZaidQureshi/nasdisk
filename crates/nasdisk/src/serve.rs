@@ -4,6 +4,7 @@
 use crate::admin::{fmt_size, open_cache, open_nas, parse_args};
 use crate::config::read_chap_secret;
 use crate::device::EngineDevice;
+use crate::lock;
 use crate::shutdown;
 use iscsi_target::chap::ChapCredentials;
 use iscsi_target::{error, info, logging, warn, Target, TargetConfig};
@@ -36,6 +37,7 @@ pub fn serve(args: &[String]) -> Result<(), String> {
             None
         }
     };
+    let _locks = (lock::lock_nas(&cfg)?, lock::lock_cache(&cfg)?);
     let (nas, desc) = open_nas(&cfg, false)?;
     info!("NAS volume: {}", desc);
     let ssd = open_cache(&cfg)?;
