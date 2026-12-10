@@ -444,10 +444,9 @@ struct R2tSeq {
 
 /// A command waiting for its Data-Out.
 ///
-/// With ErrorRecoveryLevel 0 the data must arrive exactly in order: each
-/// sequence (the unsolicited one, and one per R2T) numbers its PDUs from
-/// DataSN 0 with contiguous buffer offsets. Anything else is a protocol
-/// error and ends the connection, which is the only recovery ERL 0 has.
+/// The data must arrive exactly in order: each sequence (the unsolicited
+/// one, and one per R2T) numbers its PDUs from DataSN 0 with contiguous
+/// buffer offsets. A PDU out of sequence fails the task (see `data_out`).
 struct Pending {
     lun: u64,
     cdb: [u8; 16],
@@ -465,6 +464,9 @@ struct Pending {
     next_r2t_offset: usize,
     r2ts: Vec<R2tSeq>,
     r2tsn: u32,
+    /// Set when a sequence error has doomed the task; it then only waits
+    /// for its outstanding data to end before reporting this sense.
+    failed: Option<Sense>,
 }
 
 /// Full feature phase, reading side.
@@ -636,6 +638,7 @@ impl Ffp<'_> {
             next_r2t_offset: imm,
             r2ts: Vec::new(),
             r2tsn: 0,
+            failed: None,
         };
         if p.received == p.edtl {
             self.finish_write(itt, p);
@@ -649,7 +652,7 @@ impl Ffp<'_> {
     /// Asks for more data, up to MaxOutstandingR2T sequences at a time, once
     /// the unsolicited data has ended.
     fn issue_r2ts(&mut self, itt: u32, p: &mut Pending) {
-        if p.unsol_open {
+        if p.unsol_open || p.failed.is_some() {
             return;
         }
         while (p.r2ts.len() as u32) < self.params.max_outstanding_r2t && p.next_r2t_offset < p.edtl {
@@ -682,52 +685,83 @@ impl Ffp<'_> {
             return pdu::skip_data(rd, len);
         };
         let end = offset.saturating_add(len);
-        let fault = if ttt == RESERVED_TAG {
-            if !p.unsol_open {
-                Some("unsolicited Data-Out after the unsolicited data ended")
-            } else if data_sn != p.unsol_next_data_sn || offset != p.unsol_next_offset {
-                Some("unsolicited Data-Out out of sequence")
-            } else if end > p.unsol_end {
-                Some("unsolicited Data-Out beyond FirstBurstLength")
-            } else {
-                None
-            }
+        let r2t = if ttt == RESERVED_TAG {
+            None
         } else {
-            match p.r2ts.iter().find(|r| r.ttt == ttt) {
-                None => Some("Data-Out with an unknown Target Transfer Tag"),
-                Some(r) if data_sn != r.next_data_sn || offset != r.next_offset => {
-                    Some("solicited Data-Out out of sequence")
+            match p.r2ts.iter().position(|r| r.ttt == ttt) {
+                Some(i) => Some(i),
+                None => {
+                    // Nothing ties this PDU to a sequence, so there is no way
+                    // to tell when the task's data ends.
+                    pdu::skip_data(rd, len)?;
+                    self.pool.put(p.buf);
+                    return Err(protocol_error(format!(
+                        "Data-Out with unknown Target Transfer Tag {:#x} for ITT {:#x}",
+                        ttt, itt
+                    )));
                 }
-                Some(r) if end > r.end || (fin && end != r.end) => Some("Data-Out does not match its R2T"),
-                Some(_) => None,
             }
         };
-        if let Some(why) = fault {
-            pdu::skip_data(rd, len)?;
-            self.pool.put(p.buf);
-            return Err(protocol_error(format!(
-                "{} (ITT {:#x}, TTT {:#x}, DataSN {}, offset {}, length {})",
-                why, itt, ttt, data_sn, offset, len
-            )));
-        }
-        pdu::read_data(rd, &mut p.buf[offset..end])?;
-        p.received += len;
-        if ttt == RESERVED_TAG {
-            p.unsol_next_offset = end;
-            p.unsol_next_data_sn += 1;
-            if fin || end == p.unsol_end {
-                p.unsol_open = false;
-                p.next_r2t_offset = end;
+        // A PDU out of sequence implies a lost one (RFC 7143, 7.8). Without
+        // recovery R2Ts (ERL 0) the task ends with CHECK CONDITION once all
+        // of its data sequences have ended (7.7, option b); the session stays.
+        let fault = match r2t {
+            None if !p.unsol_open || end > p.unsol_end => Some(Sense::UNEXPECTED_UNSOLICITED_DATA),
+            None if data_sn != p.unsol_next_data_sn || offset != p.unsol_next_offset => {
+                Some(Sense::PROTOCOL_SERVICE_CRC_ERROR)
             }
-        } else {
-            let i = p.r2ts.iter().position(|r| r.ttt == ttt).expect("checked above");
-            p.r2ts[i].next_offset = end;
-            p.r2ts[i].next_data_sn += 1;
-            if fin {
-                p.r2ts.swap_remove(i);
+            Some(i) => {
+                let r = &p.r2ts[i];
+                if data_sn != r.next_data_sn || offset != r.next_offset || end > r.end || (fin && end != r.end) {
+                    Some(Sense::PROTOCOL_SERVICE_CRC_ERROR)
+                } else {
+                    None
+                }
+            }
+            None => None,
+        };
+        match fault {
+            Some(sense) => {
+                debug!(
+                    "Data-Out out of sequence (ITT {:#x}, TTT {:#x}, DataSN {}, offset {}, length {}): failing the task",
+                    itt, ttt, data_sn, offset, len
+                );
+                pdu::skip_data(rd, len)?;
+                p.failed.get_or_insert(sense);
+            }
+            None if p.failed.is_some() => pdu::skip_data(rd, len)?,
+            None => {
+                pdu::read_data(rd, &mut p.buf[offset..end])?;
+                p.received += len;
             }
         }
-        if p.received >= p.edtl {
+        // Track where each sequence stands, also for a failed task.
+        match r2t {
+            None if p.unsol_open => {
+                p.unsol_next_offset = end;
+                p.unsol_next_data_sn = data_sn.wrapping_add(1);
+                if fin || (p.failed.is_none() && end == p.unsol_end) {
+                    p.unsol_open = false;
+                    p.next_r2t_offset = end.min(p.edtl);
+                }
+            }
+            None => {}
+            Some(i) => {
+                p.r2ts[i].next_offset = end;
+                p.r2ts[i].next_data_sn = data_sn.wrapping_add(1);
+                if fin {
+                    p.r2ts.swap_remove(i);
+                }
+            }
+        }
+        if let Some(sense) = p.failed {
+            if !p.unsol_open && p.r2ts.is_empty() {
+                self.complete(itt, p.lun, &p.cdb, &[], false, p.edtl as u32, Some(sense));
+                self.pool.put(p.buf);
+            } else {
+                self.pending.insert(itt, p);
+            }
+        } else if p.received >= p.edtl {
             self.finish_write(itt, p);
         } else {
             self.issue_r2ts(itt, &mut p);

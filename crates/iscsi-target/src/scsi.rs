@@ -34,6 +34,9 @@ impl Sense {
     pub const SAVING_PARAMETERS_NOT_SUPPORTED: Sense = Sense { key: 0x5, asc: 0x39, ascq: 0x00 };
     pub const WRITE_PROTECTED: Sense = Sense { key: 0x7, asc: 0x27, ascq: 0x00 };
     pub const MISCOMPARE_DURING_VERIFY: Sense = Sense { key: 0xe, asc: 0x1d, ascq: 0x00 };
+    // iSCSI conditions (RFC 7143, 11.4.7.2), sense key ABORTED COMMAND.
+    pub const UNEXPECTED_UNSOLICITED_DATA: Sense = Sense { key: 0xb, asc: 0x0c, ascq: 0x0c };
+    pub const PROTOCOL_SERVICE_CRC_ERROR: Sense = Sense { key: 0xb, asc: 0x47, ascq: 0x05 };
 
     /// Fixed-format sense data (SPC-4 4.5.3).
     pub fn fixed(&self) -> [u8; 18] {
