@@ -1,6 +1,7 @@
 //! Ctrl+C, console close and SIGTERM handling: they set a flag that the
 //! main thread polls, and wait (on Windows, briefly) for it to finish
-//! shutting down.
+//! shutting down. On Windows `nasdisk stop` sets a named event that does the
+//! same.
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
@@ -77,4 +78,78 @@ pub fn install() {
     unsafe {
         SetConsoleCtrlHandler(Some(on_ctrl), 1);
     }
+}
+
+#[cfg(windows)]
+mod event {
+    use std::ffi::c_void;
+
+    pub type Handle = *mut c_void;
+    pub const EVENT_MODIFY_STATE: u32 = 2;
+    pub const ERROR_FILE_NOT_FOUND: u32 = 2;
+    pub const ERROR_ALREADY_EXISTS: u32 = 183;
+    pub const INFINITE: u32 = u32::MAX;
+
+    #[link(name = "kernel32")]
+    extern "system" {
+        pub fn CreateEventW(attributes: *const c_void, manual_reset: i32, initial: i32, name: *const u16) -> Handle;
+        pub fn OpenEventW(access: u32, inherit: i32, name: *const u16) -> Handle;
+        pub fn SetEvent(event: Handle) -> i32;
+        pub fn WaitForSingleObject(handle: Handle, ms: u32) -> u32;
+        pub fn CloseHandle(handle: Handle) -> i32;
+        pub fn GetLastError() -> u32;
+    }
+
+    pub fn name(disk: &str) -> Vec<u16> {
+        use std::os::windows::ffi::OsStrExt;
+        std::ffi::OsStr::new(&format!("Global\\nasdisk-stop-{disk}")).encode_wide().chain([0]).collect()
+    }
+}
+
+/// Lets `nasdisk stop` end this process: a thread waits on an event named
+/// after the disk. Only administrators can open it.
+#[cfg(windows)]
+pub fn listen_for_stop(disk: &str) -> Result<(), String> {
+    let name = event::name(disk);
+    // SAFETY: a NUL-terminated name and default security.
+    let (h, err) = unsafe { (event::CreateEventW(std::ptr::null(), 1, 0, name.as_ptr()), event::GetLastError()) };
+    if h.is_null() {
+        return Err(format!("cannot create the stop event: {}", std::io::Error::from_raw_os_error(err as i32)));
+    }
+    if err == event::ERROR_ALREADY_EXISTS {
+        // SAFETY: closes the handle just opened.
+        unsafe { event::CloseHandle(h) };
+        return Err(format!("another nasdisk serve for the disk named {disk:?} is running"));
+    }
+    let h = h as usize;
+    std::thread::Builder::new()
+        .name("stop-event".into())
+        .spawn(move || {
+            // SAFETY: the handle stays open for the life of the process.
+            unsafe { event::WaitForSingleObject(h as event::Handle, event::INFINITE) };
+            STOP.store(true, Ordering::SeqCst);
+        })
+        .map_err(|e| e.to_string())?;
+    Ok(())
+}
+
+/// Asks the `nasdisk serve` of the disk named `disk` to stop. Returns false
+/// if none is running.
+#[cfg(windows)]
+pub fn request_stop(disk: &str) -> Result<bool, String> {
+    let name = event::name(disk);
+    // SAFETY: a NUL-terminated name.
+    let (h, err) = unsafe { (event::OpenEventW(event::EVENT_MODIFY_STATE, 0, name.as_ptr()), event::GetLastError()) };
+    if h.is_null() {
+        if err == event::ERROR_FILE_NOT_FOUND {
+            return Ok(false);
+        }
+        return Err(format!("cannot open the stop event: {}", std::io::Error::from_raw_os_error(err as i32)));
+    }
+    // SAFETY: h is a valid event handle, closed right after.
+    unsafe {
+        event::SetEvent(h);
+        event::CloseHandle(h);
+    }
+    Ok(true)
 }

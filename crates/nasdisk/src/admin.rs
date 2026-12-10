@@ -187,7 +187,15 @@ pub fn image_format(args: &[String]) -> Result<(), String> {
     if !yes {
         return Err("nothing was written; add --yes-destroy-data to format the volume".into());
     }
-    let p = ImageParams { image_uuid: random_uuid()?, virtual_size: size, label, discard };
+    if discard {
+        // Best effort: a volume that cannot be trimmed is still usable.
+        let t = std::time::Instant::now();
+        match nas.trim(0, nas.size()) {
+            Ok(()) => println!("Trimmed the whole volume in {:.1} s.", t.elapsed().as_secs_f64()),
+            Err(e) => println!("Could not trim the volume ({e}); formatting without it."),
+        }
+    }
+    let p = ImageParams { image_uuid: random_uuid()?, virtual_size: size, label, discard: false };
     let h = format_image(&*nas, &p).map_err(|e| format!("format failed: {e}"))?;
     println!("Formatted: volume {} with a {} virtual disk.", h.image_uuid, fmt_size(h.virtual_size));
     Ok(())

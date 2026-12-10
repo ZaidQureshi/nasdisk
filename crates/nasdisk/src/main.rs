@@ -26,7 +26,10 @@ const USAGE: &str = "\
 Usage: nasdisk <command> [options]
 
 Commands:
-  serve          Serve the cached disk over iSCSI until stopped (Ctrl+C)
+  serve          Serve the cached disk over iSCSI until stopped (Ctrl+C,
+                 or nasdisk stop)
+  stop           Stop a running serve and wait until it has exited
+                 (Windows)
   cache-create   Create the cache file and initialize it
   cache-info     Show the cache's state
   image-format   Format the NAS volume for nasdisk (DESTROYS ITS DATA)
@@ -104,6 +107,7 @@ fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let result = match args.first().map(String::as_str) {
         Some("serve") => serve::serve(&args[1..]),
+        Some("stop") => serve::stop(&args[1..]),
         Some("cache-create") => admin::cache_create(&args[1..]),
         Some("cache-info") => admin::cache_info(&args[1..]),
         Some("image-format") => admin::image_format(&args[1..]),

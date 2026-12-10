@@ -67,7 +67,8 @@ mod imp {
                     // and owner PID. Addresses are in network order; ports
                     // are in network order in the low 16 bits.
                     let n = u32::from_le_bytes(buf[0..4].try_into().unwrap()) as usize;
-                    for i in 0..n {
+                    let fits = (size as usize).min(buf.len()).saturating_sub(4) / ROW;
+                    for i in 0..n.min(fits) {
                         let r = &buf[4 + i * ROW..4 + (i + 1) * ROW];
                         let port = |at: usize| u16::from_be_bytes([r[at], r[at + 1]]);
                         let same_local = r[4..8] == peer.ip().octets() && port(8) == peer.port();

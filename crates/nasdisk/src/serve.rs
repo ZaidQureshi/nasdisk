@@ -28,6 +28,8 @@ pub fn serve(args: &[String]) -> Result<(), String> {
     logging::set_level(level);
     nasdisk_engine::set_warning_sink(|m| warn!("{}", m));
     shutdown::install();
+    #[cfg(windows)]
+    shutdown::listen_for_stop(&cfg.name)?;
     info!("nasdisk {} starting with {}", env!("CARGO_PKG_VERSION"), cfg.file.display());
 
     let chap = match &cfg.chap_secret_file {
@@ -207,6 +209,38 @@ fn activity(d: &Stats, evictions: u64) -> String {
         );
     }
     s
+}
+
+/// `nasdisk stop`: asks the running `serve` to stop and waits until it has
+/// saved the cache map and exited.
+pub fn stop(args: &[String]) -> Result<(), String> {
+    let cfg = parse_args(args, |_, _| Ok(false))?;
+    #[cfg(windows)]
+    {
+        if !shutdown::request_stop(&cfg.name)? {
+            println!("nasdisk serve for {:?} is not running.", cfg.name);
+            return Ok(());
+        }
+        // serve holds the cache lock until it exits.
+        let t = Instant::now();
+        loop {
+            match lock::lock_cache(&cfg) {
+                Ok(_) => {
+                    println!("Stopped.");
+                    return Ok(());
+                }
+                Err(e) if e.contains("in use") && t.elapsed() < Duration::from_secs(120) => {
+                    std::thread::sleep(Duration::from_millis(100))
+                }
+                Err(e) => return Err(format!("serve was asked to stop, but: {e}")),
+            }
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = cfg;
+        Err("stop works on Windows only; send SIGTERM or SIGINT to the serve process".into())
+    }
 }
 
 #[cfg(test)]

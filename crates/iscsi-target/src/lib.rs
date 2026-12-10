@@ -155,9 +155,14 @@ pub fn serve_until(listener: TcpListener, target: Arc<Target>, stop: Arc<AtomicB
             }
         };
         let peer = stream.peer_addr().map(|a| a.to_string()).unwrap_or_default();
-        debug!("connection from {}", peer);
+        // Which process owns the other end (Windows only).
+        let owner = peer::remote_owner_pid(&stream);
+        match &owner {
+            Ok(pid) => info!("connection from {} (process {})", peer, pid),
+            Err(_) => debug!("connection from {}", peer),
+        }
         if let Some(allowed) = &target.config.allowed_peer_pids {
-            match peer::remote_owner_pid(&stream) {
+            match owner {
                 Ok(pid) if allowed.contains(&pid) => {}
                 Ok(pid) => {
                     warn!("refusing the connection from {}: it belongs to process {}", peer, pid);
