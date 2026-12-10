@@ -1,0 +1,10 @@
+[package]
+name = "nasdisk-engine"
+description = "The nasdisk cache engine: an SSD read cache in front of a network block device"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+
+[dependencies]
