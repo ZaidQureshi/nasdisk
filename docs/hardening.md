@@ -45,6 +45,13 @@ design; `docs/write-back.md` has the log and writeback it builds on.
   REPORTABLE (02/04/00) fails at once with `STATUS_DEVICE_NOT_READY`.
 - A service gets a preshutdown notification before Windows shuts down. The
   default allowance is 10 s; a service can ask for more.
+- The Service Control Manager waits for a service's control handler to
+  return before it sends controls to other services (30 s at most), and the
+  handler's return value for a stop is not passed back to the caller.
+- When a program holds the disk or one of its volumes open, the initiator
+  refuses a logout (`ISDSC_DEVICE_BUSY_ON_SESSION`, 0xEFFF0040) and
+  Kernel-PnP logs event 225 in the System log, naming the program and its
+  process id (the Phase 2 trials met it with Task Manager open).
 
 ## 1. The NAS link
 
@@ -219,38 +226,142 @@ volume to `cache-discard`.
 
 ## 5. Starting and stopping with Windows
 
-- `nasdisk service install -c CONFIG` registers the service: LocalSystem,
-  automatic start, depending on MSiSCSI, a 60 s preshutdown allowance, and
-  a recovery action that restarts it 5 s after a crash, well inside the
-  initiator's 60 s hold (the Phase 2 trial restarted in 1 s). It also makes
-  the NAS login persistent, so the initiator logs in at boot.
-- Start: wait for the NAS disk, open the cache (replaying the log), start
-  the target, then log the drive in through the Windows iSCSI API with CHAP.
-  Windows mounts the volume under the letter it remembers.
-- Stop (`nasdisk stop`, or the Services console): log the drive out first,
-  then close. If a program holds the drive, the stop fails and names it,
-  using the Kernel-PnP event that Windows logs for the refused removal.
-- Preshutdown: flush and dismount the volume while the disk is still
-  served (forced, since programs may still hold files open), log the drive
-  out, close the cache. If this is cut short, the log still holds every
-  write that completed.
-- Sleep, hibernation and Fast Startup need nothing extra: the process is
-  frozen with the rest of Windows, and on resume the NAS connection's
-  identity has changed, so writeback sends again from the verified point.
-- `serve` stays for running in a console.
+### Commands
+
+- `nasdisk service install -c CONFIG` copies the program to
+  `%ProgramFiles%\nasdisk\nasdisk.exe` (a LocalSystem service must not run
+  a file its user can replace) and registers the service `nasdisk-<name>`:
+  LocalSystem, automatic start, depending on MSiSCSI, a 60 s preshutdown
+  allowance, and recovery actions that restart it 5 s after a crash (5 s,
+  5 s, then 60 s, the count reset after a day), well inside the
+  initiator's 60 s hold. Only crashes restart it: a start that fails for a
+  reason that will not go away (a refused rollback, a missing cache) stops
+  the service with an error instead of looping. It also registers the
+  event log source. Installing again updates the registration.
+- `nasdisk service start` starts it and waits until the drive is logged
+  in; `nasdisk service uninstall` stops it (as `stop` below) and removes it.
+- `nasdisk stop` stops the service through the Service Control Manager, or
+  a console `serve` through its stop event, and waits.
+- `nasdisk detach` asks the service to log the drive out, write everything
+  back, release the volume and stop (a service control, 128). `nasdisk
+  status` shows the progress. The service stays installed and starts again
+  at the next boot.
+- `nasdisk service-run` is what the Service Control Manager starts; `serve`
+  stays for running in a console, and `serve --login` makes it log the
+  drive in and out as the service does.
+
+### The NAS login
+
+The NAS disk must be there before anything else. Optional configuration
+(`nas_target`, `nas_portal`, `nas_chap_user`, `nas_chap_secret_file`) lets
+the service log in to the NAS itself: at start it waits up to 20 s for the
+disk to appear (a persistent login Windows makes at boot, or the session
+that is already there), then, if the initiator has no session to that
+target at all, adds it as a static target (not persistent) and logs in
+with CHAP, trying again every 5 s until it works or a stop is requested. A
+NAS session that exists but is reconnecting is left to the initiator, so
+the NAS is never logged in twice (without MPIO that would show the volume
+as two disks, which nasdisk refuses). Without these settings the service
+waits for the disk.
+
+The service reports itself running at once and waits inside, so a NAS that
+is off for hours keeps it in "waiting for the NAS volume" rather than
+failing the start.
+
+### Start
+
+Wait for the NAS disk (and log in to it, above), open the cache (replaying
+the log), start the target, then log the drive in through the Windows
+iSCSI API: a static target `127.0.0.1:<port>` (not persistent) and
+`LoginIScsiTargetW` with the loopback CHAP secret, not persistent either,
+since the drive must only appear once nasdisk serves it. If a session to
+our target already exists (the service was restarted after a crash and the
+initiator is reconnecting, or a console serve was replaced), it is reused,
+not logged in again. The disk is then made online and writable
+persistently, if Windows remembered it otherwise, and Windows mounts the
+volume under the letter it remembers. A failed login is retried every 10 s;
+the target serves meanwhile, and writeback goes on.
+
+### Stop
+
+A stop request (Services console, `nasdisk stop`, the stop event) is never
+handled inside the control handler: the Service Control Manager waits for
+a handler before it sends controls to any other service, and its return
+value for a stop is not passed back to the caller. The handler records the
+request and returns; the service's main loop then logs the drive out with
+`LogoutIScsiTarget`, without forcing anything. Windows asks every program
+with a handle on the disk or its volume; if one refuses, the logout fails
+with `ISDSC_DEVICE_BUSY_ON_SESSION` and Windows logs Kernel-PnP event 225
+in the System log, naming the program and its process id. The service then
+stays running, reports "stop refused: <program> (process N) has the drive
+open" in the status file and the event log, and `nasdisk stop` prints it
+and fails. Only once the logout succeeded does the service report stop
+pending, stop the target and close the cache.
+
+### Preshutdown
+
+At shutdown the drive must be dismounted while nasdisk still serves it:
+after the service has stopped, Windows' final flush of the volume would
+fail and leave it dirty. On `SERVICE_CONTROL_PRESHUTDOWN` the service, with
+stop-pending checkpoints every second:
+
+1. finds the drive's disk through the session's devices, and each volume
+   on that disk (`FindFirstVolumeW`, `IOCTL_VOLUME_GET_VOLUME_DISK_EXTENTS`);
+2. flushes each volume (`FlushFileBuffers` on the volume), tries to lock
+   it, and dismounts it (`FSCTL_DISMOUNT_VOLUME`, which also works with
+   files open: programs that still hold one, such as other services, get
+   errors from then on);
+3. logs the drive out, retrying for 3 s; if Windows still refuses, takes the
+   disk offline (not persistently) and tries once more;
+4. stops the target and closes the cache, which saves the map.
+
+User programs have been closed by then. If this is cut short (the
+allowance is 60 s), the log still holds every write that completed, and
+the next start is cold.
+
+Sleep, hibernation and Fast Startup need nothing extra: the process is
+frozen with the rest of Windows (Fast Startup hibernates the services, so
+no preshutdown comes), the loopback connection survives, and on resume the
+NAS connection's identity has changed, so writeback sends again from the
+verified point.
+
+### Detach
+
+The control is accepted only after the same polite logout as a stop. The
+service then keeps running with the drive logged out, waits until the log
+is empty (writeback goes on; a NAS that is down only delays it), and closes
+the cache, which releases the volume (a new generation, not tied to this
+cache). A stop during a detach stops at once and leaves the rest of the log
+for the next start.
 
 ## 6. Status and alerts
 
-- The service writes a status file every second
-  (`C:\ProgramData\nasdisk\<name>.status`): NAS link state and since when,
-  log use, writeback rate and progress, read hit rate, the last error.
-  `nasdisk status` prints it.
-- Warnings and errors go to the Application event log (source `nasdisk`,
-  messages through `EventCreate.exe`'s generic message table). Critical
-  ones also open a message box in the signed-in session (`WTSSendMessage`),
-  since a service cannot show notifications itself: NAS down for 30 s while
-  the log is over 50% full, log over 90% full, the link fenced, a refused
-  rollback, a cache device error. A tray icon remains a later extra.
+- `serve` and the service write a status file every second (`status_path`,
+  default `<name>.status` beside the configuration file), replacing it
+  through a temporary file: state (starting, waiting for the NAS volume,
+  serving, detaching, stopping, stopped) and since when, process id, NAS
+  link state and since when, whether the drive is logged in and its disk
+  number, log use, writeback rate over the last 10 s and in all, the read
+  hit rate over the last minute, the bytes left while detaching, the last
+  error, and the last refused stop. Numbers also appear raw (bytes, Unix
+  seconds) for scripts. `nasdisk status` prints it, says when it is stale
+  (more than 5 s old: serve is not running), and on Windows adds the
+  service's state.
+- The service logs to `log_path` (default `<name>.log` beside the
+  configuration file) with the time of day on each line, starting a new
+  file at 64 MiB and keeping one old one.
+- Warnings and errors also go to the Application event log, source
+  `nasdisk`, with `EventCreate.exe`'s message table (event ids 1-1000 show
+  the text as it is): 100 started, 101 stopped, 102 detached, 200 warning,
+  201 stop refused, 202 NAS down with the log filling, 203 log nearly full,
+  300 error, 301 start refused, 302 link fenced, 303 cache device errors.
+  At most 30 warnings an hour reach the event log; the rest only the file.
+- Alerts open a message box in the console session (`WTSSendMessageW`,
+  not waiting for an answer), since a service cannot show notifications:
+  the NAS down for 30 s while the log is over half full, the log over 90%
+  full, the link fenced, a refused start, cache device errors. Each fires
+  at most once an hour and again only after its condition has cleared. A
+  tray icon remains a later extra.
 
 ## 7. Faster writeback
 
@@ -395,5 +506,10 @@ point. Until Step 2 such TRIMs were only counted.
    back at 200 MiB/s or more, reads of uncached data are timed while
    writeback runs, and the copy must read back from the SSD after it was
    written back.
-3. **Service**: sections 5 and 6 and `detach`. Trial: install the service,
-   kill it during a copy, stop it with a file open, and restart beast once.
+3. **Service**: sections 5 and 6 and `detach`. Trial
+   (`scripts/trial-phase3-service.ps1`): install the service and let it log
+   in to the NAS and the drive; kill it during a copy (Windows restarts it
+   and the copy completes); stop it with a file open (refused, naming the
+   program) and again after closing it; start it again and read the files
+   back; detach. Then, with your OK, restart beast once: the drive must be
+   dismounted cleanly at shutdown and served again at boot, warm.
