@@ -464,7 +464,7 @@ fn save_scratch(rep: &Report, s: &Session, vol: &Volume, target: &str) -> Result
         f.write_all(&d).map_err(|e| e.to_string())?;
         lba += n as u64;
     }
-    f.sync_all().map_err(|e| e.to_string())?;
+    f.sync_all().map_err(|e| format!("{}: {e}", bin.display()))?;
     let meta = format!(
         "target={target}\nserial={}\nblock={}\nlba={}\nblocks={}\n",
         vol.serial,
@@ -472,8 +472,9 @@ fn save_scratch(rep: &Report, s: &Session, vol: &Volume, target: &str) -> Result
         vol.scratch_lba,
         vol.scratch_blocks
     );
-    fs::write(&txt, meta).map_err(|e| e.to_string())?;
-    File::open(&txt).and_then(|f| f.sync_all()).map_err(|e| e.to_string())?;
+    // Flushing needs a handle that can write (FlushFileBuffers on Windows).
+    let mut m = File::create(&txt).map_err(|e| format!("{}: {e}", txt.display()))?;
+    m.write_all(meta.as_bytes()).and_then(|_| m.sync_all()).map_err(|e| format!("{}: {e}", txt.display()))?;
     rep.log(&format!(
         "saved the scratch range ({} MiB at byte {}) to {} in {:.1} s",
         vol.scratch_blocks * vol.block() as u64 / MIB,
