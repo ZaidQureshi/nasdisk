@@ -27,7 +27,9 @@ created with a write log (`cache-create --log-size 8G`) completes writes
 once the SSD has them and copies them to the NAS in the background, in an
 order that keeps the NAS volume a valid crash state at all times. A crash
 simulator checks this across power cuts of the PC at any I/O, NAS crashes
-and loss of the SSD. See [docs/write-back.md](docs/write-back.md).
+and loss of the SSD; a crash of nasdisk itself loses no completed write.
+See [docs/write-back.md](docs/write-back.md). `scripts/trial-phase2.ps1`
+tries it on Windows, killing serve in the middle of a copy.
 
 - `crates/iscsi-target`: a small iSCSI target (RFC 7143) that serves one block
   device: discovery, one-way CHAP, immediate and unsolicited data, R2T,

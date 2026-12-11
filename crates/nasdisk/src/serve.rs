@@ -119,7 +119,7 @@ fn run(
     tc.allowed_peer_services = cfg.allowed_services.clone();
     let target = Target::new(tc, Arc::new(EngineDevice(engine.clone())));
 
-    let listener = TcpListener::bind(cfg.listen).map_err(|e| format!("cannot listen on {}: {e}", cfg.listen))?;
+    let listener = bind(cfg.listen)?;
     info!(
         "serving {} (serial {}) on {}{}",
         cfg.iqn,
@@ -212,6 +212,27 @@ fn wake_address(listen: SocketAddr) -> SocketAddr {
     }
 }
 
+/// Listens on `addr`. A serve that was just killed can hold the port until
+/// its process has fully ended, so a busy port is tried again for a few
+/// seconds; the initiator holds its requests meanwhile.
+fn bind(addr: SocketAddr) -> Result<TcpListener, String> {
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let mut warned = false;
+    loop {
+        match TcpListener::bind(addr) {
+            Ok(l) => return Ok(l),
+            Err(e) if e.kind() == std::io::ErrorKind::AddrInUse && Instant::now() < deadline => {
+                if !warned {
+                    warn!("{addr} is in use; trying again for up to 5 s");
+                    warned = true;
+                }
+                std::thread::sleep(Duration::from_millis(100));
+            }
+            Err(e) => return Err(format!("cannot listen on {addr}: {e}")),
+        }
+    }
+}
+
 fn mib(b: u64) -> String {
     format!("{:.1} MiB", b as f64 / (1u64 << 20) as f64)
 }
@@ -293,8 +314,8 @@ fn activity(d: &Stats, evictions: u64, t: &TargetStats, secs: f64) -> String {
     if d.log.size > 0 {
         s += &format!(
             "; log {} of {} used ({} unsent, {} unverified, {} dirty), {} records, cache flushes {}, waits for \
-             space {}; written back {} in {} writes ({} batches, {} trims, {} partial-sector reads), NAS flushes \
-             {} ({} for overlaps)",
+             space {}, for order {}; written back {} in {} writes ({} batches, {} trims, {} partial-sector reads), \
+             NAS flushes {} ({} for overlaps)",
             mib(d.log.used),
             mib(d.log.size),
             mib(d.log.unsent),
@@ -303,6 +324,7 @@ fn activity(d: &Stats, evictions: u64, t: &TargetStats, secs: f64) -> String {
             d.log_records,
             d.log_flushes,
             d.log_waits,
+            d.log_order_waits,
             mib(d.wb_bytes),
             d.wb_writes,
             d.wb_batches,

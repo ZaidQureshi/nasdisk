@@ -219,6 +219,9 @@ counters! {
     log_flushes,
     /// Write-back: writes that waited for log space.
     log_waits,
+    /// Write-back: writes whose record was on the SSD before an earlier
+    /// record was, and that waited for it (writes complete in log order).
+    log_order_waits,
     /// Writeback: batches, bytes and NAS writes sent, NAS TRIMs, and NAS
     /// sectors read to merge 512-byte writes.
     wb_batches,
@@ -1271,18 +1274,30 @@ impl Engine {
             end_write(&mut st.index, off, end);
         }
         self.progress.notify_all();
-        match r {
-            Ok(()) => {
-                self.st.log_records.fetch_add(1, Relaxed);
-                self.st.log_bytes.fetch_add(data.map_or(0, |d| d.len() as u64), Relaxed);
-                Ok(lsn + rec_len)
-            }
-            Err(e) => {
-                self.st.ssd_write_errors.fetch_add(1, Relaxed);
-                self.warn(|| format!("write log record at {lsn} failed; the log takes no more writes: {e}"));
-                Err(e)
+        if let Err(e) = r {
+            self.st.ssd_write_errors.fetch_add(1, Relaxed);
+            self.warn(|| format!("write log record at {lsn} failed; the log takes no more writes: {e}"));
+            return Err(e);
+        }
+        self.st.log_records.fetch_add(1, Relaxed);
+        self.st.log_bytes.fetch_add(data.map_or(0, |d| d.len() as u64), Relaxed);
+        // Writes complete in log order. Recovery replays only the unbroken
+        // start of the log, and if this process dies while Windows keeps
+        // running, Windows still counts on every write it was told had
+        // completed, flushed or not. So a record is acknowledged only once
+        // every record before it is on the device too.
+        let end = lsn + rec_len;
+        let mut st = self.lock();
+        if st.log.complete < end {
+            self.st.log_order_waits.fetch_add(1, Relaxed);
+            while st.log.complete < end {
+                if st.log.broken.is_some_and(|b| b < end) {
+                    return Err(broken_error());
+                }
+                st = self.progress.wait(st).expect("cache engine lock poisoned");
             }
         }
+        Ok(end)
     }
 
     /// Closes the epoch and makes every record reserved so far durable.

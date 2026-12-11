@@ -11,7 +11,13 @@ leaves a usable disk.
    CACHE was issued, or a write with FUA, survives any crash once that
    command completes. Writes after the last completed flush may survive in
    any combination, as on a disk with a volatile write cache.
-2. **The NAS image is always a crash state.** At every moment the NAS
+2. **A crash of nasdisk alone loses no completed write.** If the nasdisk
+   process dies (killed, or a bug) while Windows keeps running, Windows
+   still counts on every write it saw complete, flushed or not. Those
+   writes are on the cache device already (only a power cut loses its
+   unflushed writes), and writes complete in log order, so the next start
+   replays every one of them.
+3. **The NAS image is always a crash state.** At every moment the NAS
    image equals the virtual disk at the end of some epoch (see Terms),
    plus some of the writes of the next epoch. If the cache device dies,
    the image mounts like a disk after a power cut. TrueNAS snapshots taken
@@ -19,7 +25,7 @@ leaves a usable disk.
    order of acknowledged writes across its own crash, which ZFS does (it
    rolls back to a transaction group); a NAS crash alone loses nothing,
    since writeback sends everything after the verified point again.
-3. **The log is the durability point.** A flush costs one SSD flush, never
+4. **The log is the durability point.** A flush costs one SSD flush, never
    a network round trip.
 
 ## Terms
@@ -72,12 +78,15 @@ must find every record up to that head, or it refuses to start.
 1. A write builds its record (header and data in one aligned buffer, data
    CRC computed outside any lock), reserves space at the head under the
    engine lock (waiting while the log is full), and writes the record to
-   the SSD. Records are written in parallel and may complete out of order.
+   the SSD. Records are written in parallel and may land out of order.
 2. When the SSD write completes, the write's range enters the **dirty
    map**, which says where the newest data of every range not yet verified
    on the NAS lives in the log. Overlapping writes in flight at once are
    ordered by LSN, the same order writeback uses. The read cache drops its
-   copies of the range when the write starts.
+   copies of the range when the write starts. The write itself completes
+   only once every record before it has landed too: recovery replays a
+   prefix of the log, so after a crash of the process a completed write
+   behind a record that never landed would be lost (guarantee 2).
 3. A flush closes the epoch, then waits until every record reserved before
    it is written, then flushes the SSD (concurrent flushes share one SSD
    flush). Recovery replays a prefix of the log, so a record is durable
@@ -213,6 +222,9 @@ everything reaches the NAS and the volume's dirty flag is cleared.
 --release sim::crash_simulator_long -- --ignored` runs more, and
 `NASDISK_SIM_SEED=N NASDISK_SIM_TRACE=sector` traces one seed. Threaded
 tests (`tests/writeback.rs`) run writeback in the background against
-concurrent I/O, a full log, NAS and cache device errors and power loss of
-the cache device's write cache; `tests/serve.rs` and
+concurrent I/O, a full log, NAS and cache device errors, power loss of
+the cache device's write cache, and a process killed with writes in
+flight (every acknowledged write must survive); `tests/serve.rs` and
 `LOG_SIZE=64M scripts/e2e-libiscsi.sh` do the same over iSCSI.
+`scripts/trial-phase2.ps1` runs the whole thing on Windows against the
+TrueNAS test LUN, including a kill of `serve` in the middle of a copy.

@@ -8,8 +8,9 @@ use nasdisk_engine::storage::{MemStorage, Storage};
 use nasdisk_engine::{
     create_cache, create_cache_with_log, format_image, Engine, ImageParams, OpenReport, Options, Step, Uuid,
 };
+use std::io;
 use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
@@ -505,4 +506,144 @@ fn small_writes_into_shared_nas_sectors_are_merged_by_writeback() {
     }
     assert!(e.stats().wb_rmw_reads > 0);
     e.close().unwrap();
+}
+
+/// A cache device for a crash of the nasdisk process while Windows keeps
+/// running. Once killed it takes no more I/O, but what reached it stays (no
+/// power is lost). Each write waits a random moment before it lands, so
+/// writes land out of order and a kill finds some still on their way: those
+/// never land.
+struct Killable {
+    mem: Arc<MemStorage>,
+    killed: AtomicBool,
+    rng: Mutex<Rng>,
+}
+
+impl Killable {
+    fn gate(&self) -> io::Result<()> {
+        if self.killed.load(SeqCst) {
+            return Err(io::Error::other("the process was killed"));
+        }
+        Ok(())
+    }
+}
+
+impl Storage for Killable {
+    fn size(&self) -> u64 {
+        self.mem.size()
+    }
+
+    fn sector_size(&self) -> u32 {
+        self.mem.sector_size()
+    }
+
+    fn read_at(&self, off: u64, buf: &mut [u8]) -> io::Result<()> {
+        self.gate()?;
+        self.mem.read_at(off, buf)
+    }
+
+    fn write_at(&self, off: u64, buf: &[u8]) -> io::Result<()> {
+        self.gate()?;
+        let us = self.rng.lock().unwrap().below(300);
+        thread::sleep(Duration::from_micros(us));
+        self.gate()?;
+        self.mem.write_at(off, buf)
+    }
+
+    fn flush(&self) -> io::Result<()> {
+        self.gate()?;
+        self.mem.flush()
+    }
+
+    fn trim(&self, off: u64, len: u64) -> io::Result<()> {
+        self.gate()?;
+        self.mem.trim(off, len)
+    }
+}
+
+/// A 4 KiB block filled with `v` (zeros for 0).
+fn block_of(v: u64) -> Vec<u8> {
+    let mut b = vec![0u8; 4096];
+    if v != 0 {
+        for c in b.chunks_mut(8) {
+            c.copy_from_slice(&v.to_le_bytes());
+        }
+    }
+    b
+}
+
+#[test]
+fn a_killed_process_loses_no_acknowledged_write() {
+    // Unlike a power cut, a crash of the nasdisk process leaves Windows
+    // running with its view of the disk, and the initiator resends only the
+    // commands that had not completed. So every write that completed must
+    // read back after the restart, flushed or not, although records are
+    // written in parallel and recovery replays only the unbroken start of
+    // the log.
+    const THREADS: usize = 8;
+    let size = 4 * MIB;
+    let blocks = (size / 4096) as usize;
+    for round in 0..12u64 {
+        let (nas, mem) = setup(4, 8, 4, MemStorage::new(8 * MIB, 4096));
+        let ssd =
+            Arc::new(Killable { mem: mem.clone(), killed: AtomicBool::new(false), rng: Mutex::new(Rng(round + 1)) });
+        let (e, _) = Engine::open(nas.clone() as Arc<dyn Storage>, ssd.clone() as Arc<dyn Storage>, fast()).unwrap();
+        let e = Arc::new(e);
+        let driver = Driver::start(&e);
+        let writers: Vec<_> = (0..THREADS)
+            .map(|t| {
+                let e = e.clone();
+                thread::spawn(move || {
+                    let mut rng = Rng(0x51ed ^ (round << 8) ^ (t as u64 + 1));
+                    let mine: Vec<usize> = (0..blocks).filter(|b| b % THREADS == t).collect();
+                    // Per block: the last acknowledged value, and the value
+                    // of the write the kill cut short (it may have landed).
+                    let mut acked = vec![0u64; mine.len()];
+                    let mut cut = vec![None; mine.len()];
+                    for i in 0u64.. {
+                        let k = rng.below(mine.len() as u64) as usize;
+                        let v = ((t as u64 + 1) << 48) | (i + 1);
+                        match e.write(mine[k] as u64 * 4096, &block_of(v), false) {
+                            Ok(()) => acked[k] = v,
+                            Err(_) => {
+                                cut[k] = Some(v);
+                                break;
+                            }
+                        }
+                        if i % 64 == 63 {
+                            let _ = e.flush();
+                        }
+                    }
+                    (mine, acked, cut)
+                })
+            })
+            .collect();
+        thread::sleep(Duration::from_millis(5 + 3 * round));
+        ssd.killed.store(true, SeqCst);
+        let results: Vec<_> = writers.into_iter().map(|w| w.join().unwrap()).collect();
+        driver.stop();
+        // No close: the process is gone. serve starts again on the devices.
+        drop(e);
+        let (e, rep) = Engine::open(nas.clone() as Arc<dyn Storage>, mem.clone() as Arc<dyn Storage>, fast()).unwrap();
+        assert!(rep.write_back && !rep.warm);
+        let mut writes = 0;
+        for (mine, acked, cut) in &results {
+            writes += acked.iter().filter(|&&v| v != 0).count();
+            for (k, &blk) in mine.iter().enumerate() {
+                let mut b = vec![0u8; 4096];
+                e.read(blk as u64 * 4096, &mut b).unwrap();
+                let found = u64::from_le_bytes(b[..8].try_into().unwrap());
+                let fine = b == block_of(acked[k]) || cut[k].is_some_and(|c| b == block_of(c));
+                assert!(
+                    fine,
+                    "round {round}: block {blk} reads {found:#x}, but write {:#x} to it was acknowledged{}",
+                    acked[k],
+                    cut[k].map_or(String::new(), |c| format!(" (and {c:#x} was cut short)"))
+                );
+            }
+        }
+        assert!(writes > 0, "round {round}: no write completed before the kill");
+        e.drain().unwrap();
+        e.close().unwrap();
+    }
 }
