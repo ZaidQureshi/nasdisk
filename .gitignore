@@ -2,3 +2,4 @@
 *.swp
 scripts/trial.local.psd1
 tools/
+/proofs/target

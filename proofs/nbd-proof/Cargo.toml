@@ -1,0 +1,10 @@
+[package]
+name = "nbd-proof"
+description = "Phase 0 proof: a disk served through the Linux kernel NBD driver over netlink"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[dependencies]
