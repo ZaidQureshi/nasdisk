@@ -4,8 +4,9 @@
 //! file or partition on a local SSD, and serves the cached disk to the
 //! Windows inbox iSCSI initiator over the loopback address. The setup
 //! commands create the cache, format the volume and make the CHAP secret.
-//! `spike-target` and `probe-flush` are the Phase 0 measurement tools, and
-//! `bench-read` measures reads from the cache file alone.
+//! `spike-target` and `probe-flush` are the Phase 0 measurement tools,
+//! `bench-read` measures reads from the cache file alone, and `read-tree`
+//! times parallel reads of a folder's files.
 
 mod admin;
 mod bench;
@@ -14,6 +15,7 @@ mod device;
 mod lock;
 mod probe;
 mod ramdisk;
+mod readtree;
 mod serve;
 mod shutdown;
 
@@ -44,9 +46,11 @@ Commands:
                  it writes)
   bench-read     Time random reads from a file the way serve reads its
                  cache file (only reads)
+  read-tree      Time reading every file under a folder with several
+                 threads, as a game loads its files (only reads)
 
-All commands but list-disks, spike-target, probe-flush and bench-read need
---config FILE (or -c FILE), the configuration file. Example:
+All commands but list-disks, spike-target, probe-flush, bench-read and
+read-tree need --config FILE (or -c FILE), the configuration file. Example:
 
   nas_serial = 9d8a0f4ba15f000     # the NAS volume's SCSI serial number
   cache_path = C:\\ProgramData\\nasdisk\\cache.bin
@@ -58,9 +62,9 @@ Other settings: nas_path and nas_sector (a file instead of a disk, for
 tests), listen (default 127.0.0.1:3260), iqn, chap_user (default nasdisk),
 allowed_pids (default 4 on Windows; any turns the connection check off),
 allowed_services (default MSiSCSI on Windows: the initiator's service,
-whose process opens its connections), workers (8), io (handles, or
-overlapped: how the NAS disk and the cache file are read and written on
-Windows), handles (16, with io = handles), fetch_unit (64K),
+whose process opens its connections), workers (8), io (overlapped, or
+handles: how the NAS disk and the cache file are read and written on
+Windows), handles (16, only with io = handles), fetch_unit (64K),
 stats_interval (60 seconds), warm_start (yes).
 
 serve options:
@@ -106,6 +110,12 @@ bench-read FILE options:
   --aligned             Read into 4 KiB-aligned buffers (by default the
                         buffers are unaligned and copied, as in serve)
 
+read-tree FOLDER... options:
+  --threads N           Files read at once (default 8)
+  --block SIZE          Read size (default 1M)
+  --unbuffered          Bypass the Windows file cache, so every run reads
+                        the drive (Windows only)
+
 probe-flush options (all but --count and --offset are required):
   --disk N              Physical disk number (\\\\.\\PhysicalDriveN)
   --expect-size BYTES   Refuse to run unless the disk has exactly this size
@@ -135,6 +145,7 @@ fn main() -> ExitCode {
         Some("spike-target") => spike_target(&args[1..]),
         Some("probe-flush") => probe::probe_flush(&args[1..]),
         Some("bench-read") => bench::bench_read(&args[1..]),
+        Some("read-tree") => readtree::read_tree(&args[1..]),
         Some("-V") | Some("--version") => {
             println!("nasdisk {}", env!("CARGO_PKG_VERSION"));
             Ok(())
