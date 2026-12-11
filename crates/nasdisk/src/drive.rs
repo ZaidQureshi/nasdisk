@@ -259,63 +259,104 @@ pub(crate) fn parse_veto(text: &str) -> Option<String> {
     Some(format!("{exe} (process {pid})"))
 }
 
-/// Waits, while the service waits for the NAS volume, for a session to the
-/// NAS to appear by itself (a persistent login at boot), then logs in to it
-/// if the initiator has none at all.
+/// How long a persistent login to the NAS target, which Windows makes by
+/// itself at boot, gets before the service logs in itself.
+const PERSISTENT_LOGIN_WAIT: Duration = Duration::from_secs(20);
+
+/// The service's own login to the NAS while it waits for the NAS volume:
+/// made only if the initiator has no session to that target at all, so the
+/// NAS is never logged in twice. If Windows has a persistent login to the
+/// target, that login gets 20 s first; otherwise the service logs in at
+/// once and tries again every 5 s.
 pub(crate) struct NasLoginState {
     first: Option<Instant>,
     next: Option<Instant>,
-    last_error: String,
+    windows_logs_in: Option<bool>,
+    announced: bool,
+    problem: Option<String>,
 }
 
 impl NasLoginState {
     pub(crate) fn new() -> NasLoginState {
-        NasLoginState { first: None, next: None, last_error: String::new() }
+        NasLoginState { first: None, next: None, windows_logs_in: None, announced: false, problem: None }
     }
 
-    pub(crate) fn tick(&mut self, login: &NasLogin) {
+    /// Called about every second while waiting. Problems are logged when
+    /// they change, as information while the wait is `normal` (at boot the
+    /// network may still be coming up) and as warnings after it. Returns
+    /// what stands in the way of the login now, if anything.
+    pub(crate) fn tick(&mut self, login: &NasLogin, normal: bool) -> Option<String> {
         let now = Instant::now();
         let first = *self.first.get_or_insert(now);
-        if now - first < Duration::from_secs(20) || self.next.is_some_and(|t| now < t) {
-            return;
+        let due = self.next.map_or(true, |t| now >= t);
+        if due && !(now - first < PERSISTENT_LOGIN_WAIT && self.windows_logs_in(login)) {
+            self.next = Some(now + Duration::from_secs(5));
+            match self.try_login(login) {
+                Ok(()) => self.problem = None,
+                Err(e) => {
+                    if self.problem.as_ref() != Some(&e) {
+                        if normal {
+                            info!("{e}");
+                        } else {
+                            warn!("{e}");
+                        }
+                    }
+                    self.problem = Some(e);
+                }
+            }
         }
-        self.next = Some(now + Duration::from_secs(5));
-        let sessions = match win::iscsi_sessions() {
-            Ok(s) => s,
-            Err(e) => return self.note(format!("cannot list the initiator's sessions: {e}")),
-        };
+        self.problem.clone()
+    }
+
+    fn try_login(&mut self, login: &NasLogin) -> Result<(), String> {
+        let sessions = win::iscsi_sessions().map_err(|e| format!("cannot list the initiator's sessions: {e}"))?;
         if let Some(s) = sessions.iter().find(|s| s.target.eq_ignore_ascii_case(&login.target)) {
             // Reconnecting, or its disk is on its way: the initiator's job.
-            return self.note(format!(
+            return Err(format!(
                 "the initiator has a session to {} ({} connection(s)) but its disk is not there yet",
                 login.target, s.connections
             ));
         }
         let secret = match &login.chap {
-            Some((user, file)) => match read_chap_secret(file) {
-                Ok(s) => Some((user.clone(), s)),
-                Err(e) => return self.note(e),
-            },
+            Some((user, file)) => Some((user.clone(), read_chap_secret(file)?)),
             None => None,
         };
         let chap = secret.as_ref().map(|(u, s)| (u.as_str(), s.as_slice()));
-        info!("logging in to the NAS: {} at {}:{}", login.target, login.address, login.port);
-        match win::add_static_target(&login.target, &login.address, login.port)
-            .and_then(|_| win::login_target(&login.target, &login.address, login.port, chap))
-        {
-            Ok(id) => {
-                info!("logged in to the NAS (session {id})");
-                self.last_error.clear();
-            }
-            Err(e) => self.note(format!("cannot log in to the NAS (trying again every 5 s): {e}")),
+        if !self.announced {
+            info!("logging in to the NAS: {} at {}:{}", login.target, login.address, login.port);
+            self.announced = true;
         }
+        let id = win::add_static_target(&login.target, &login.address, login.port)
+            .and_then(|_| win::login_target(&login.target, &login.address, login.port, chap))
+            .map_err(|e| format!("cannot log in to the NAS (trying again every 5 s): {e}"))?;
+        info!("logged in to the NAS (session {id})");
+        self.announced = false;
+        Ok(())
     }
 
-    fn note(&mut self, e: String) {
-        if e != self.last_error {
-            warn!("{e}");
-            self.last_error = e;
-        }
+    /// Whether Windows logs in to the NAS target by itself at boot (asked
+    /// once; if the initiator cannot say, it is given the time anyway).
+    fn windows_logs_in(&mut self, login: &NasLogin) -> bool {
+        *self.windows_logs_in.get_or_insert_with(|| match win::persistent_login_targets() {
+            Ok(t) if t.iter().any(|t| t.eq_ignore_ascii_case(&login.target)) => {
+                info!(
+                    "Windows logs in to {} by itself at boot (a persistent login): giving it {} s before nasdisk \
+                     does",
+                    login.target,
+                    PERSISTENT_LOGIN_WAIT.as_secs()
+                );
+                true
+            }
+            Ok(_) => false,
+            Err(e) => {
+                info!(
+                    "cannot list the initiator's persistent logins ({e}): giving Windows {} s to log in to the NAS \
+                     first",
+                    PERSISTENT_LOGIN_WAIT.as_secs()
+                );
+                true
+            }
+        })
     }
 }
 

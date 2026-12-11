@@ -223,6 +223,7 @@ extern "system" {
         connection: *mut IscsiUniqueId,
     ) -> u32;
     fn LogoutIScsiTarget(session: *const IscsiUniqueId) -> u32;
+    fn ReportIScsiPersistentLoginsW(count: *mut u32, logins: *mut c_void, buffer_size: *mut u32) -> u32;
 }
 
 const ISCSI_ANY_INITIATOR_PORT: u32 = u32::MAX;
@@ -567,6 +568,23 @@ const CONNECTION_INFO_SIZE: usize = 40;
 const DEVICE_ON_SESSION_SIZE: usize = 2040;
 const DEVICE_LEGACY_NAME: usize = 1504;
 const DEVICE_NUMBER: usize = 2024;
+
+/// PERSISTENT_ISCSI_LOGIN_INFOW, of which only the target's name (the
+/// first field) is read.
+#[repr(C)]
+#[allow(dead_code)]
+struct PersistentLoginInfo {
+    target_name: [u16; 224],
+    informational: u8,
+    initiator_instance: [u16; 256],
+    initiator_port: u32,
+    portal: TargetPortal,
+    security_flags: u64,
+    mappings: *const c_void,
+    login: LoginOptions,
+}
+const PERSISTENT_LOGIN_SIZE: usize = std::mem::size_of::<PersistentLoginInfo>();
+const _: () = assert!(PERSISTENT_LOGIN_SIZE == 2080);
 
 /// A buffer the iSCSI API fills, aligned for the structures it writes.
 struct ApiBuf(Vec<u64>);
@@ -1114,6 +1132,33 @@ pub fn iscsi_sessions() -> io::Result<Vec<IscsiSession>> {
         out.push(IscsiSession { id: SessionId(id), target, connections: le32(b, at + 48) });
     }
     Ok(out)
+}
+
+/// The targets Windows logs in to by itself at boot (its persistent
+/// logins), by name.
+pub fn persistent_login_targets() -> io::Result<Vec<String>> {
+    let mut size = (4 * PERSISTENT_LOGIN_SIZE) as u32;
+    loop {
+        if size > 16 << 20 {
+            return Err(io::Error::other("ReportIScsiPersistentLoginsW wants more than 16 MiB"));
+        }
+        let mut buf = ApiBuf::new(size as usize);
+        let (mut want, mut count) = (size, 0u32);
+        // SAFETY: the buffer holds `size` bytes, aligned for the structures.
+        let r = unsafe { ReportIScsiPersistentLoginsW(&mut count, buf.ptr(), &mut want) };
+        match r {
+            0 => {
+                let b = buf.bytes();
+                return Ok((0..count as usize)
+                    .map(|i| i * PERSISTENT_LOGIN_SIZE)
+                    .filter(|at| at + PERSISTENT_LOGIN_SIZE <= b.len())
+                    .map(|at| utf16_until_nul(&b[at..at + 448]))
+                    .collect());
+            }
+            ERROR_INSUFFICIENT_BUFFER | ERROR_MORE_DATA => size = want.max(size.saturating_mul(2)),
+            e => return Err(iscsi_error("ReportIScsiPersistentLoginsW", e)),
+        }
+    }
 }
 
 /// The physical disk numbers of a session's disks.

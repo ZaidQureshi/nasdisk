@@ -448,7 +448,7 @@ if ($AfterReboot) {
             }
         }
         Add-Check 'E: the service started at boot and serves the drive' ($st['state'] -eq 'serving') "drive: $($st['drive'])"
-        foreach ($l in @(Find-ServiceLog $markBoot '^(NAS login|logging in to the NAS|logged in to the NAS|waiting for the NAS volume|cannot log in to the NAS|the initiator has a session|logged the drive in|the drive is already logged in|warm start|cold start|write-back:|the drive is disk)')) {
+        foreach ($l in @(Find-ServiceLog $markBoot '^(NAS login|logging in to the NAS|logged in to the NAS|waiting for the NAS volume|still waiting for the NAS volume|the NAS volume is there|Windows logs in to|cannot log in to the NAS|the initiator has a session|logged the drive in|the drive is already logged in|warm start|cold start|write-back:|the drive is disk)')) {
             Add-Note "service at boot: $l"
         }
         $warm = @(Find-ServiceLog $markBoot '^(warm|cold) start')

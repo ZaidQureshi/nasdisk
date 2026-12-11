@@ -28,8 +28,12 @@ pub(crate) trait Host {
         false
     }
     /// Called about every second while waiting, with why the volume is not
-    /// open yet. The service logs in to the NAS from here.
-    fn waiting_for_nas(&mut self, _cfg: &Config, _why: &str) {}
+    /// open yet, and whether the wait is still `normal` (see
+    /// [`NAS_WAIT_NORMAL`]). The service logs in to the NAS from here, and
+    /// returns what stands in the way of that login, if anything.
+    fn waiting_for_nas(&mut self, _cfg: &Config, _why: &str, _normal: bool) -> Option<String> {
+        None
+    }
     /// The state changed (the service tells the Service Control Manager).
     fn state(&mut self, _state: State) {}
     /// The disk is served: log the drive in, if this host does.
@@ -153,24 +157,72 @@ pub(crate) fn run(cfg: &Config, host: &mut dyn Host) -> Result<(), String> {
 /// The opened NAS volume and its description.
 type NasVolume = (Arc<dyn NasDevice>, String);
 
+/// How long a wait for the NAS volume is normal: at boot the service logs
+/// in to the NAS itself, while the network may still be coming up. Until
+/// then the wait is logged as information, after it as a warning.
+const NAS_WAIT_NORMAL: Duration = Duration::from_secs(60);
+
+/// What to log about the wait for the NAS volume, after waiting `waited`
+/// so far.
+#[derive(Debug, PartialEq, Eq)]
+enum WaitNote {
+    Nothing,
+    Info,
+    Warn,
+    /// The wait has stopped being normal: one warning that says so.
+    StillWaiting,
+}
+
+fn wait_note(waited: Duration, reason_changed: bool, warned: bool) -> WaitNote {
+    if waited >= NAS_WAIT_NORMAL && !warned {
+        WaitNote::StillWaiting
+    } else if !reason_changed {
+        WaitNote::Nothing
+    } else if warned {
+        WaitNote::Warn
+    } else {
+        WaitNote::Info
+    }
+}
+
 /// Opens the NAS volume, waiting for it if the host does (logging the
-/// reason once each time it changes). `None` if a stop came first. A
-/// detach cannot be done without the NAS, so it is refused meanwhile.
+/// reason each time it changes, as information for the first minute and
+/// as a warning after it). `None` if a stop came first. A detach cannot be
+/// done without the NAS, so it is refused meanwhile.
 fn open_nas_volume(cfg: &Config, host: &mut dyn Host, status: &mut StatusFile) -> Result<Option<NasVolume>, String> {
     let mut last = String::new();
+    let mut since: Option<Instant> = None;
+    let mut warned = false;
     loop {
         match nas_device(cfg) {
-            Ok(x) => return Ok(Some(x)),
-            Err(e) if host.waits_for_nas() => {
-                if e != last {
-                    warn!("waiting for the NAS volume: {e}");
-                    last = e.clone();
+            Ok(x) => {
+                if let Some(t) = since {
+                    info!("the NAS volume is there, after waiting {} s", t.elapsed().as_secs());
                 }
+                return Ok(Some(x));
+            }
+            Err(e) if host.waits_for_nas() => {
+                let waited = since.get_or_insert_with(Instant::now).elapsed();
+                let note = wait_note(waited, e != last, warned);
+                match note {
+                    WaitNote::Info => info!("waiting for the NAS volume: {e}"),
+                    WaitNote::Warn => warn!("waiting for the NAS volume: {e}"),
+                    WaitNote::Nothing | WaitNote::StillWaiting => {}
+                }
+                last = e.clone();
                 if status.state() != State::WaitingForNas {
                     status.set_state(State::WaitingForNas, None);
                     host.state(State::WaitingForNas);
                 }
-                host.waiting_for_nas(cfg, &e);
+                let login = host.waiting_for_nas(cfg, &e, waited < NAS_WAIT_NORMAL);
+                if note == WaitNote::StillWaiting {
+                    warned = true;
+                    warn!(
+                        "still waiting for the NAS volume after {} s: {e}{}",
+                        waited.as_secs(),
+                        login.map(|l| format!("; {l}")).unwrap_or_default()
+                    );
+                }
                 shutdown::sleep(Duration::from_secs(1));
                 match shutdown::reason() {
                     Some(Reason::Detach) => {
@@ -349,9 +401,12 @@ fn serve_disk(
                 status.set_state(State::Stopping, None);
                 host.state(State::Stopping);
                 host.shutdown_drive(&cx);
+                status.set_drive(&host.drive());
                 break;
             }
-            match host.release_drive(&cx) {
+            let released = host.release_drive(&cx);
+            status.set_drive(&host.drive());
+            match released {
                 Ok(()) if reason == Reason::Stop => {
                     status.set_state(State::Stopping, None);
                     host.state(State::Stopping);
@@ -676,6 +731,21 @@ pub fn stop(args: &[String]) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn nas_wait_is_information_for_a_minute() {
+        let s = Duration::from_secs;
+        // At boot: the first reason and its changes are information.
+        assert_eq!(wait_note(s(0), true, false), WaitNote::Info);
+        assert_eq!(wait_note(s(5), false, false), WaitNote::Nothing);
+        assert_eq!(wait_note(s(59), true, false), WaitNote::Info);
+        // After a minute, one warning that says so, whether or not the
+        // reason changed then; after it, each change is a warning.
+        assert_eq!(wait_note(s(60), false, false), WaitNote::StillWaiting);
+        assert_eq!(wait_note(s(60), true, false), WaitNote::StillWaiting);
+        assert_eq!(wait_note(s(61), false, true), WaitNote::Nothing);
+        assert_eq!(wait_note(s(3600), true, true), WaitNote::Warn);
+    }
 
     #[test]
     fn wake_addresses() {

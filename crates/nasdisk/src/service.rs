@@ -894,10 +894,8 @@ impl Host for ServiceHost {
         true
     }
 
-    fn waiting_for_nas(&mut self, cfg: &Config, _why: &str) {
-        if let Some(login) = &cfg.nas_login {
-            self.nas_login.tick(login);
-        }
+    fn waiting_for_nas(&mut self, cfg: &Config, _why: &str, normal: bool) -> Option<String> {
+        cfg.nas_login.as_ref().and_then(|login| self.nas_login.tick(login, normal))
     }
 
     fn state(&mut self, state: State) {
