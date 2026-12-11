@@ -42,6 +42,17 @@ if (-not $Initiator) {
     $port = Get-InitiatorPort -ErrorAction SilentlyContinue | Where-Object { $_.ConnectionType -eq 'iSCSI' } | Select-Object -First 1
     if ($port) { $Initiator = $port.NodeAddress }
 }
+if (-not $Initiator) {
+    # Get-InitiatorPort returns nothing in a shell that isn't elevated. The
+    # Microsoft initiator's default name is this prefix plus the computer's
+    # full DNS name (host name and primary DNS suffix) in lower case; a NAS
+    # that admits only known initiators answers "target not found" to others.
+    $ip = [System.Net.NetworkInformation.IPGlobalProperties]::GetIPGlobalProperties()
+    $name = $ip.HostName
+    if ($ip.DomainName) { $name += '.' + $ip.DomainName }
+    $Initiator = 'iqn.1991-05.com.microsoft:' + $name.ToLowerInvariant()
+    Write-Host "Initiator name: $Initiator (the Microsoft default; pass -Initiator if it was changed)"
+}
 if (-not $Results) {
     $Results = Join-Path $root ('target\proofs\iscsi-' + (Get-Date -Format 'yyyyMMdd-HHmmss'))
 }
