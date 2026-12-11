@@ -62,6 +62,8 @@ pub struct Config {
     /// Windows services whose process may also own it (when
     /// `allowed_pids` is set).
     pub allowed_services: Vec<String>,
+    /// Threads that execute reads, and as many again for the other disk
+    /// commands.
     pub workers: usize,
     /// How the NAS disk and the cache file are read and written (Windows;
     /// one file descriptor serves any number of threads elsewhere).

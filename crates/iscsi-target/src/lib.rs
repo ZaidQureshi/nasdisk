@@ -45,8 +45,11 @@ pub struct TargetConfig {
     pub prefs: params::Prefs,
     /// How many commands the initiator may have outstanding (CmdSN window).
     pub cmd_window: u32,
-    /// Threads that execute READ, WRITE and the other media commands. With
-    /// 0 they run on the thread that reads the connection.
+    /// Threads that execute the media commands: this many for the reads
+    /// (READ, VERIFY) and as many again for the rest (WRITE, SYNCHRONIZE
+    /// CACHE, UNMAP), so that a read never queues behind writes that wait
+    /// for the device, as writes wait for room in a full write log. With 0
+    /// they all run on the thread that reads the connection.
     pub workers: usize,
     /// When set, normal sessions must authenticate with one-way CHAP.
     /// Discovery sessions may still log in without it.
@@ -80,7 +83,7 @@ impl TargetConfig {
     }
 }
 
-/// Counters of the commands run on the worker pool.
+/// Counters of the commands run on the worker pools.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct TargetStats {
     /// Commands run.
@@ -90,6 +93,10 @@ pub struct TargetStats {
     pub command_ns: u64,
     /// The part of `command_ns` spent waiting for a free worker.
     pub queued_ns: u64,
+    /// Of `commands`, the reads, which have workers of their own.
+    pub reads: u64,
+    /// The part of `queued_ns` that reads spent waiting.
+    pub read_queued_ns: u64,
 }
 
 impl TargetStats {
@@ -99,6 +106,8 @@ impl TargetStats {
             commands: self.commands.wrapping_sub(earlier.commands),
             command_ns: self.command_ns.wrapping_sub(earlier.command_ns),
             queued_ns: self.queued_ns.wrapping_sub(earlier.queued_ns),
+            reads: self.reads.wrapping_sub(earlier.reads),
+            read_queued_ns: self.read_queued_ns.wrapping_sub(earlier.read_queued_ns),
         }
     }
 }
@@ -108,13 +117,18 @@ pub(crate) struct Counters {
     pub commands: AtomicU64,
     pub command_ns: AtomicU64,
     pub queued_ns: AtomicU64,
+    pub reads: AtomicU64,
+    pub read_queued_ns: AtomicU64,
 }
 
 /// A target with one logical unit.
 pub struct Target {
     pub config: TargetConfig,
     pub lun: scsi::LogicalUnit,
+    /// Workers for the media commands other than reads.
     pub(crate) workers: Option<exec::Pool>,
+    /// Workers for the reads.
+    pub(crate) readers: Option<exec::Pool>,
     pub(crate) counters: Counters,
     next_tsih: AtomicU16,
     /// Open connections, so they can be closed at shutdown.
@@ -131,10 +145,12 @@ impl Target {
             serial: config.serial.clone(),
         };
         let workers = (config.workers > 0).then(|| exec::Pool::new(config.workers, "iscsi-exec"));
+        let readers = (config.workers > 0).then(|| exec::Pool::new(config.workers, "iscsi-read"));
         Arc::new(Target {
             lun: scsi::LogicalUnit::new(device, &id),
             config,
             workers,
+            readers,
             counters: Counters::default(),
             next_tsih: AtomicU16::new(1),
             conns: Mutex::new(HashMap::new()),
@@ -150,12 +166,14 @@ impl Target {
         }
     }
 
-    /// The counters of the commands run on the worker pool.
+    /// The counters of the commands run on the worker pools.
     pub fn stats(&self) -> TargetStats {
         TargetStats {
             commands: self.counters.commands.load(Ordering::Relaxed),
             command_ns: self.counters.command_ns.load(Ordering::Relaxed),
             queued_ns: self.counters.queued_ns.load(Ordering::Relaxed),
+            reads: self.counters.reads.load(Ordering::Relaxed),
+            read_queued_ns: self.counters.read_queued_ns.load(Ordering::Relaxed),
         }
     }
 

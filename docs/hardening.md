@@ -441,6 +441,24 @@ Goal: writeback at the speed of the link (about 265 MiB/s over today's
 2.5 GbE) also while the log is more than half full, as far as the NAS's
 flushes keep up (it flushed 1.3 GiB in 2 to 5 s in the trials).
 
+**Trial, December 11.** Writeback reaches the link: 270 to 284 MiB/s
+with 8 writes in flight in every second the NAS keeps up, also while it
+flushes. The averages while the log is busy are lower: 187 MiB/s for the
+7 GiB copy (114 in Step 1), 219 for 1 MiB writes that fill the log, 200
+for 40 s of 1 MiB writes. Two things pull them down:
+
+- The NAS falls behind for 9 to 17 s at a time, after 15 to 30 s at link
+  speed: 81 MiB/s on average then, with 8 writes in flight and its
+  flushes taking 4 to 6.5 s. That is the NAS's disks and ZFS's write
+  throttle, not the link or the pipeline.
+- In the copy, once the log is full, batches wait for overlap verifies
+  (NTFS rewrites its metadata) and at epoch ends, with 1.3 to 8 writes in
+  flight.
+
+Random 4 KiB writes went back at 18 MiB/s: a batch, then a NAS flush
+forced by overlaps, in turn, each flush about twice as slow as in Phase 2
+while the NAS was still writing out the 11 GiB sent just before.
+
 **Considered and left out: NAS markers instead of overlap verifies.**
 Writing the header marker after each batch, one small write instead of a
 NAS flush, would let writeback send again from the marker and drop the
@@ -455,6 +473,17 @@ While foreground reads wait on the NAS, writeback keeps at most 2 writes
 in flight instead of 8, unless the log is over 75% full. A read command
 queues behind the writes already sent on the same connection: 8 writes of
 1 MiB hold the link for about 30 ms, 2 for about 8 ms.
+
+**Reads have command threads of their own.** The target ran every media
+command from one queue on 8 threads. A write that finds the log full
+waits, holding its thread, until a verify frees room; 8 such writes left
+reads queued behind them. In the Step 2 trial, uncached 64 KiB reads took
+0.7 ms on average alone and 33 ms at most while writes went on at
+150 MB/s, but up to 4.7 s while the log was full, as long as the longest
+write waited. Reads (READ and VERIFY) now run on 8 threads of their own,
+and serve's statistics show how long reads waited for a thread. Reads can
+still wait when waiting writes fill the 128-command window or Windows'
+queue for the disk; this does not change that.
 
 ## 9. Written data in the read cache
 
@@ -529,7 +558,9 @@ point. Until Step 2 such TRIMs were only counted.
    again, with writeback timing: a copy larger than the log must write
    back at 200 MiB/s or more, reads of uncached data are timed while
    writeback runs, and the copy must read back from the SSD after it was
-   written back.
+   written back. Run 1 (December 11): 7 of 8 checks; the copy wrote back
+   at 187 MiB/s (section 7), and reads waited behind writes while the log
+   was full, which gave reads their own threads (section 8).
 3. **Service**: sections 5 and 6 and `detach`. Trial
    (`scripts/trial-phase3-service.ps1`): install the service and let it log
    in to the NAS and the drive; kill it during a copy (Windows restarts it

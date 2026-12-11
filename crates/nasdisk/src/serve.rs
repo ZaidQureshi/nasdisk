@@ -524,6 +524,11 @@ fn timing(d: &Stats, t: &TargetStats, secs: f64) -> String {
             ms_each(t.queued_ns, t.commands),
             flight(t.command_ns)
         );
+        // Reads have workers of their own: a wait here means that many
+        // reads at once, not writes in their way.
+        if t.reads > 0 {
+            s += &format!(", reads {} waiting for a worker", ms_each(t.read_queued_ns, t.reads));
+        }
     }
     s
 }
@@ -729,7 +734,13 @@ mod tests {
             ssd_read_ns: 1_500_000_000,
             ..Stats::default()
         };
-        let t = TargetStats { commands: 1000, command_ns: 8_000_000_000, queued_ns: 6_000_000_000 };
+        let t = TargetStats {
+            commands: 1000,
+            command_ns: 8_000_000_000,
+            queued_ns: 6_000_000_000,
+            reads: 400,
+            read_queued_ns: 20_000_000,
+        };
         let s = activity(&d, 0, &t, 0.25);
         assert!(
             s.contains(
@@ -738,9 +749,14 @@ mod tests {
             "{s}"
         );
         assert!(
-            s.contains("target: 1000 commands, avg 8.000 ms (6.000 ms waiting for a worker), 32.0 in flight"),
+            s.contains(
+                "target: 1000 commands, avg 8.000 ms (6.000 ms waiting for a worker), 32.0 in flight, \
+                 reads 0.050 ms waiting for a worker"
+            ),
             "{s}"
         );
+        let t = TargetStats { reads: 0, read_queued_ns: 0, ..t };
+        assert!(activity(&d, 0, &t, 0.25).ends_with("32.0 in flight"), "no reads, no read part");
         assert!(!activity(&Stats::default(), 0, &TargetStats::default(), 1.0).contains("timing"));
     }
 }

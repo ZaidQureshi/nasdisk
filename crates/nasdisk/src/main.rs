@@ -78,10 +78,11 @@ Other settings: nas_path and nas_sector (a file instead of a disk, for
 tests), listen (default 127.0.0.1:3260), iqn, chap_user (default nasdisk),
 allowed_pids (default 4 on Windows; any turns the connection check off),
 allowed_services (default MSiSCSI on Windows: the initiator's service,
-whose process opens its connections), workers (8), io (overlapped, or
-handles: how the NAS disk and the cache file are read and written on
-Windows), handles (16, only with io = handles), fetch_unit (64K),
-stats_interval (60 seconds), warm_start (yes), log_size (0: the size of
+whose process opens its connections), workers (8 threads for reads and 8
+for the other disk commands), io (overlapped, or handles: how the NAS disk
+and the cache file are read and written on Windows), handles (16, only
+with io = handles), fetch_unit (64K), stats_interval (60 seconds),
+warm_start (yes), log_size (0: the size of
 the write log cache-create makes; 0 makes a write-through cache, where
 writes go straight to the NAS), nas_wait (15: seconds a request that
 needs the NAS waits for it before Windows is told to retry, at most 20),
@@ -143,15 +144,16 @@ spike-target options:
   --first-burst SIZE    Largest unsolicited write burst (default 256K)
   --max-burst SIZE      Largest solicited burst (default 16M - 1K)
   --queue-depth N       Commands the initiator may have queued (default 128)
-  --workers N           Threads that execute disk commands (default 8; 0
-                        runs them on the connection's reading thread)
+  --workers N           Threads that execute reads, and as many again for
+                        the other disk commands (default 8; 0 runs them on
+                        the connection's reading thread)
   --prefault            Allocate all RAM disk memory at start (for benchmarks)
   -v, --verbose         More logging (repeat for protocol traces)
   -q, --quiet           Warnings and errors only
 
 bench-read FILE options:
   --threads N           Threads reading at once (default 8, as serve's
-                        workers)
+                        read workers)
   --mode MODE           handles, overlapped or both (default both; see io)
   --handles N           Handles for --mode handles (default 16)
   --block SIZE          Read size (default 4K)

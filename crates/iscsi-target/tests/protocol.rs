@@ -61,37 +61,65 @@ fn start_target_with(setup: impl FnOnce(&mut TargetConfig)) -> SocketAddr {
     addr
 }
 
-/// A disk whose reads wait while it is held, as reads wait for a NAS that
-/// does not answer.
+/// A disk whose reads wait while they are held, as reads wait for a NAS
+/// that does not answer, and whose writes wait while those are held, as
+/// writes wait for room in a full write log.
 struct HeldDisk {
     mem: MemDisk,
-    held: Mutex<bool>,
+    /// (reads held, writes held)
+    held: Mutex<(bool, bool)>,
     released: Condvar,
     waiting: AtomicUsize,
+    writes_waiting: AtomicUsize,
 }
 
 impl HeldDisk {
     fn new() -> Arc<HeldDisk> {
         Arc::new(HeldDisk {
             mem: MemDisk(Mutex::new(vec![0; 1 << 20])),
-            held: Mutex::new(false),
+            held: Mutex::new((false, false)),
             released: Condvar::new(),
             waiting: AtomicUsize::new(0),
+            writes_waiting: AtomicUsize::new(0),
         })
     }
 
     fn hold(&self, on: bool) {
-        *self.held.lock().unwrap() = on;
+        self.held.lock().unwrap().0 = on;
+        self.released.notify_all();
+    }
+
+    fn hold_writes(&self, on: bool) {
+        self.held.lock().unwrap().1 = on;
         self.released.notify_all();
     }
 
     /// Waits until `n` reads are held.
     fn wait_held(&self, n: usize) {
+        Self::wait_for(&self.waiting, n, "the reads never reached the disk");
+    }
+
+    /// Waits until `n` writes are held.
+    fn wait_writes_held(&self, n: usize) {
+        Self::wait_for(&self.writes_waiting, n, "the writes never reached the disk");
+    }
+
+    fn wait_for(count: &AtomicUsize, n: usize, what: &str) {
         let t0 = Instant::now();
-        while self.waiting.load(Ordering::SeqCst) < n {
-            assert!(t0.elapsed() < Duration::from_secs(5), "the reads never reached the disk");
+        while count.load(Ordering::SeqCst) < n {
+            assert!(t0.elapsed() < Duration::from_secs(5), "{what}");
             std::thread::sleep(Duration::from_millis(1));
         }
+    }
+
+    /// Waits while `held` picks a set flag.
+    fn wait_released(&self, held: impl Fn(&(bool, bool)) -> bool, count: &AtomicUsize) {
+        let mut h = self.held.lock().unwrap();
+        count.fetch_add(1, Ordering::SeqCst);
+        while held(&h) {
+            h = self.released.wait(h).unwrap();
+        }
+        count.fetch_sub(1, Ordering::SeqCst);
     }
 }
 
@@ -103,16 +131,11 @@ impl BlockDevice for HeldDisk {
         self.mem.num_blocks()
     }
     fn read(&self, lba: u64, buf: &mut [u8]) -> io::Result<()> {
-        let mut h = self.held.lock().unwrap();
-        self.waiting.fetch_add(1, Ordering::SeqCst);
-        while *h {
-            h = self.released.wait(h).unwrap();
-        }
-        self.waiting.fetch_sub(1, Ordering::SeqCst);
-        drop(h);
+        self.wait_released(|h| h.0, &self.waiting);
         self.mem.read(lba, buf)
     }
     fn write(&self, lba: u64, buf: &[u8], fua: bool) -> io::Result<()> {
+        self.wait_released(|h| h.1, &self.writes_waiting);
         self.mem.write(lba, buf, fua)
     }
     fn flush(&self) -> io::Result<()> {
@@ -552,6 +575,40 @@ fn aborting_running_commands_does_not_stall_the_connection() {
     assert_eq!(ini.tmf_response(tmf), 0);
     assert_eq!(ini.test_unit_ready(), 0);
     assert_eq!(ini.read10(0, 8), vec![0u8; 8 * BS]);
+}
+
+#[test]
+fn reads_do_not_wait_behind_writes_that_wait_for_the_disk() {
+    let disk = HeldDisk::new();
+    let addr = start_target_on(disk.clone());
+    let mut ini = Initiator::login(addr, &[("InitialR2T", "No"), ("ImmediateData", "Yes")]);
+    let data = pattern(8 * BS, 7);
+    // More writes than there are workers wait for the disk, as writes wait
+    // when the write log is full.
+    disk.hold_writes(true);
+    let writes: Vec<u32> =
+        (0..12u32).map(|i| ini.command(&write10_cdb(i * 8, 8), 0x80 | 0x20, data.len() as u32, &data)).collect();
+    disk.wait_writes_held(8);
+    // Reads, and a VERIFY, are answered meanwhile.
+    for _ in 0..3 {
+        assert_eq!(ini.read10(512, 8), vec![0u8; 8 * BS]);
+    }
+    let verify = ini.command(&[0x2f, 0, 0, 0, 2, 0, 0, 0, 8, 0], 0x80, 0, &[]);
+    assert_eq!(ini.response(verify).0, 0, "VERIFY without data to compare");
+    // Once the disk takes them, every write completes, in any order.
+    disk.hold_writes(false);
+    let mut done = Vec::new();
+    for _ in 0..writes.len() {
+        let r = ini.recv().unwrap();
+        assert_eq!(r.opcode(), 0x21, "SCSI response");
+        assert_eq!(r.bhs[3], 0, "write status");
+        done.push(r.itt());
+    }
+    done.sort_unstable();
+    assert_eq!(done, writes);
+    for i in 0..12u32 {
+        assert_eq!(ini.read10(i * 8, 8), data);
+    }
 }
 
 #[test]

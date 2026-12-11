@@ -940,8 +940,8 @@ impl Ffp {
     }
 
     /// Runs a command whose Data-Out (if any) is complete and queues its
-    /// response. Media commands go to the worker pool; the rest, which only
-    /// touch memory, run here.
+    /// response. Media commands go to the worker pools (reads to their own);
+    /// the rest, which only touch memory, run here.
     #[allow(clippy::too_many_arguments)]
     fn complete(
         &mut self,
@@ -963,7 +963,9 @@ impl Ffp {
         self.seq.running.fetch_add(1, Ordering::AcqRel);
         let (target, pool, running, seq, tx, cdb) =
             (self.target.clone(), self.pool.clone(), self.running.clone(), self.seq.clone(), self.tx.clone(), *cdb);
-        let workers = self.target.workers.as_ref().expect("checked above");
+        let reads = reads_medium(cdb[0]);
+        let workers = if reads { &self.target.readers } else { &self.target.workers };
+        let workers = workers.as_ref().expect("checked above");
         let handed = Instant::now();
         workers.spawn(move || {
             let started = Instant::now();
@@ -983,9 +985,14 @@ impl Ffp {
                     });
             pool.put(dout);
             let c = &target.counters;
+            let queued = nanos(started - handed);
             c.commands.fetch_add(1, Ordering::Relaxed);
-            c.queued_ns.fetch_add(nanos(started - handed), Ordering::Relaxed);
+            c.queued_ns.fetch_add(queued, Ordering::Relaxed);
             c.command_ns.fetch_add(nanos(handed.elapsed()), Ordering::Relaxed);
+            if reads {
+                c.reads.fetch_add(1, Ordering::Relaxed);
+                c.read_queued_ns.fetch_add(queued, Ordering::Relaxed);
+            }
             // Forget the task before its response goes out, so the initiator
             // may reuse the ITT as soon as it sees the response.
             let (aborted, ready) = {
@@ -1147,7 +1154,18 @@ impl Ffp {
     }
 }
 
-/// Commands that may block on the device run on the worker pool.
+/// The media commands that only read. They run on workers of their own, so
+/// that a read never waits behind writes that wait for the device (a full
+/// write log holds writes for seconds).
+fn reads_medium(opcode: u8) -> bool {
+    matches!(
+        opcode,
+        0x08 | 0x28 | 0xa8 | 0x88 // READ
+            | 0x2f | 0xaf | 0x8f // VERIFY
+    )
+}
+
+/// Commands that may block on the device run on the worker pools.
 fn runs_on_pool(opcode: u8) -> bool {
     matches!(
         opcode,
