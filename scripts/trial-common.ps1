@@ -775,10 +775,10 @@ function Wait-Copy($Copy, [string]$Label, [int]$TimeoutSec = 1800) {
 }
 
 # Storage and iSCSI events in the System and Application logs since
-# $Since, into events.txt: how the initiator saw the kill (connection lost,
+# $Since, into $File (events.txt): how the initiator saw the kill (connection lost,
 # reconnected), programs that kept the drive from being removed, retrim
 # results and any disk or NTFS errors. Each kind gets a line in the notes.
-function Write-SystemEvents([datetime]$Since) {
+function Write-SystemEvents([datetime]$Since, [string]$File = 'events.txt') {
     $pattern = '^(iScsiPrt|MSiSCSI|disk|Ntfs|Microsoft-Windows-Ntfs|volmgr|partmgr|storport|Microsoft-Windows-StorPort|' +
         'Microsoft-Windows-Kernel-PnP|Microsoft-Windows-Defrag|Defrag)$'
     $ev = @(Get-WinEvent -FilterHashtable @{ LogName = 'System', 'Application'; StartTime = $Since } -ErrorAction SilentlyContinue |
@@ -787,7 +787,7 @@ function Write-SystemEvents([datetime]$Since) {
     $lines = foreach ($e in $ev) {
         '{0:HH:mm:ss.fff}  {1} {2} ({3}): {4}' -f $e.TimeCreated, $e.ProviderName, $e.Id, $e.LevelDisplayName, (& $first $e)
     }
-    Set-Content -LiteralPath (Join-Path $OutDir 'events.txt') -Value ($lines -join "`r`n")
+    Set-Content -LiteralPath (Join-Path $OutDir $File) -Value ($lines -join "`r`n")
     foreach ($g in @($ev | Group-Object ProviderName, Id)) {
         $e = $g.Group[0]
         Add-Note ('System log: {0} event {1} x{2} ({3}, first at {4:HH:mm:ss}): {5}' -f $e.ProviderName, $e.Id, $g.Count,

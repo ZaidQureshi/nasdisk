@@ -533,7 +533,11 @@ point. Until Step 2 such TRIMs were only counted.
 3. **Service**: sections 5 and 6 and `detach`. Trial
    (`scripts/trial-phase3-service.ps1`): install the service and let it log
    in to the NAS and the drive; kill it during a copy (Windows restarts it
-   and the copy completes); stop it with a file open (refused, naming the
-   program) and again after closing it; start it again and read the files
-   back; detach. Then, with your OK, restart beast once: the drive must be
-   dismounted cleanly at shutdown and served again at boot, warm.
+   and the copy completes); try Windows' own stop (refused) and
+   `nasdisk stop` with a file open (refused, naming the program), then stop
+   it after closing the file; start it again (warm) and read the files
+   back; show a test alert; detach, empty the cache and read everything
+   back from the NAS. Then, with `-Reboot` and your OK, restart beast once:
+   a one-time task that runs at the next sign-in checks that the drive was
+   dismounted at shutdown and served again at boot, warm, with a clean
+   volume and every file intact, then removes the service.
