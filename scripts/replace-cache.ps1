@@ -15,7 +15,8 @@
        back to the NAS, releases the volume, logs the drive out and stops.
        It refuses while a program has a file open on the drive, and names
        the program; the script asks again for a minute, then gives up,
-       having changed nothing.
+       having changed nothing. Task Manager holds every disk open: the
+       script waits up to 10 minutes for it to be closed.
     2. Sets cache_size and log_size in <ConfigDir>\<Name>.conf (the old
        file is kept beside it as <Name>.conf.bak-<time>).
     3. DELETES THE OLD CACHE FILE AND CREATES THE NEW ONE (cache-create
@@ -75,6 +76,41 @@ function Add-Note([string]$Msg) {
 }
 
 function Format-GiB([long]$Bytes) { return '{0:N1} GiB' -f ($Bytes / 1GB) }
+
+# A click in the console window starts a QuickEdit selection, which pauses
+# the script at its next output until the selection ends; turn it off.
+function Disable-QuickEdit {
+    try {
+        Add-Type -Namespace NasdiskReplace -Name ConsoleMode -MemberDefinition @'
+[DllImport("kernel32.dll", SetLastError = true)] public static extern IntPtr GetStdHandle(int nStdHandle);
+[DllImport("kernel32.dll", SetLastError = true)] public static extern bool GetConsoleMode(IntPtr h, out uint mode);
+[DllImport("kernel32.dll", SetLastError = true)] public static extern bool SetConsoleMode(IntPtr h, uint mode);
+'@
+        $h = [NasdiskReplace.ConsoleMode]::GetStdHandle(-10)
+        [uint32]$mode = 0
+        if ([NasdiskReplace.ConsoleMode]::GetConsoleMode($h, [ref]$mode)) {
+            $null = [NasdiskReplace.ConsoleMode]::SetConsoleMode($h, [uint32](($mode -band 0xFFBF) -bor 0x80))
+        }
+    } catch {
+        Write-Log "Could not turn QuickEdit off: $($_.Exception.Message)"
+    }
+}
+
+# Task Manager holds every disk open, so the drive would refuse to detach:
+# waits until it is closed.
+function Wait-TaskManagerClosed([int]$TimeoutSec = 600) {
+    $deadline = (Get-Date).AddSeconds($TimeoutSec)
+    $told = $false
+    while (@(Get-Process -Name Taskmgr -ErrorAction SilentlyContinue).Count -gt 0) {
+        if (-not $told) {
+            Write-Log 'Task Manager is open. Please close it: it holds every disk open, so the drive would refuse to detach. Waiting...'
+            $told = $true
+        }
+        if ((Get-Date) -gt $deadline) { throw 'Task Manager is still open; nothing was changed. Close it and run this again.' }
+        Start-Sleep -Seconds 2
+    }
+    if ($told) { Add-Note 'Waited for Task Manager to be closed' }
+}
 
 # A size as nasdisk reads it: a number and an optional unit K, M, G or T
 # (binary).
@@ -138,6 +174,7 @@ function Write-Summary {
 
 try {
     Write-Log "nasdisk cache replacement for '$Name', results in $OutDir"
+    Disable-QuickEdit
     Add-Note ('nasdisk: ' + ((Invoke-Exe @('--version')).Output -join ' ') + " ($Exe)")
 
     # 0. Checks before anything is changed.
@@ -177,6 +214,7 @@ try {
     # 1. Detach. Refused while a program holds a file on the drive.
     $t = Get-Date
     for ($try = 1; ; $try++) {
+        Wait-TaskManagerClosed
         $r = Invoke-Exe @('detach', '-c', $ConfPath)
         if ($r.ExitCode -eq 0) { break }
         $out = $r.Output -join ' '
