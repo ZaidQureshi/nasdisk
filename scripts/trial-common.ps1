@@ -698,6 +698,8 @@ function Wait-WrittenBack([string]$Label, [int]$TimeoutSec = 1200) {
     $sw.Stop()
     $note = 'writeback caught up {0:N0} s later ({1} MiB of the log in use then)' -f $sw.Elapsed.TotalSeconds, $start
     $wb = Get-WritebackRate
+    # For callers that check the rate.
+    $script:LastWbRate = $wb
     $mibs = $null
     if ($wb) {
         $mibs = $wb.MiBs
@@ -792,4 +794,147 @@ function Write-SystemEvents([datetime]$Since) {
             $e.LevelDisplayName, $e.TimeCreated, (& $first $e))
     }
     if ($ev.Count -eq 0) { Add-Note 'System log: no storage or iSCSI events during the trial' }
+}
+
+# --------------------------------------------------------------- checks --
+
+# A line in the notes that says whether a check passed; a failed check is
+# also a failure of the trial.
+function Add-Check([string]$Check, [bool]$Passed, [string]$Detail) {
+    $word = if ($Passed) { 'passed' } else { 'FAILED' }
+    $more = if ($Detail) { " ($Detail)" } else { '' }
+    Add-Note ('CHECK {0}: {1}{2}' -f $Check, $word, $more)
+    if (-not $Passed) { $failures.Add(('{0}{1}' -f $Check, $more)) }
+}
+
+function Test-VolumeScan([string]$Letter, [string]$Label) {
+    try {
+        $scan = "$(Repair-Volume -DriveLetter $Letter -Scan -ErrorAction Stop)"
+    } catch {
+        $scan = "failed: $($_.Exception.Message)"
+    }
+    Add-Check "${Label}: no file system errors" ($scan -match '^(NoErrorsFound|0)$') "Repair-Volume -Scan: $scan"
+}
+
+function Get-Sha256([string]$Path) { return (Get-FileHash -LiteralPath $Path -Algorithm SHA256).Hash }
+
+# ------------------------------------------------------------ the serve log --
+
+function Get-ServeLines {
+    if (-not $script:Serve) { return @() }
+    return @((Read-SharedText $script:Serve.Log) -split "`r?`n")
+}
+
+# How many lines the current serve log has: a mark to search from.
+function Get-ServeMark { return @(Get-ServeLines).Count }
+
+# The lines of the current serve log from $Mark on that match $Pattern,
+# without the time and level (callers wrap this in @()).
+function Find-ServeLines([int]$Mark, [string]$Pattern) {
+    $lines = @(Get-ServeLines)
+    $found = New-Object System.Collections.Generic.List[string]
+    for ($i = [math]::Max(0, $Mark - 1); $i -lt $lines.Count; $i++) {
+        if ($lines[$i] -match $Pattern) { $found.Add(($lines[$i] -replace '^\s*[\d.]+\s+\w+\s+', '')) }
+    }
+    return $found.ToArray()
+}
+
+# Waits for a line matching $Pattern from $Mark on; returns it, or $null
+# after $TimeoutSec or if serve exits.
+function Wait-ServeLine([int]$Mark, [string]$Pattern, [int]$TimeoutSec) {
+    $sw = [Diagnostics.Stopwatch]::StartNew()
+    while ($sw.Elapsed.TotalSeconds -lt $TimeoutSec) {
+        $found = @(Find-ServeLines $Mark $Pattern)
+        if ($found.Count -gt 0) { return $found[0] }
+        if (-not $script:Serve -or $script:Serve.Process.HasExited) { return $null }
+        Start-Sleep -Milliseconds 500
+    }
+    return $null
+}
+
+# ------------------------------------------------------------- the data --
+
+# Writes a new file of $MiB MiB (incompressible) through Windows' file cache
+# and flushes it to the drive.
+function New-DataFile([string]$Path, [int]$MiB) {
+    New-Item -ItemType Directory -Force -Path (Split-Path -Parent $Path) | Out-Null
+    $chunk = New-Object byte[] (4MB)
+    (New-Object Random).NextBytes($chunk)
+    $sw = [Diagnostics.Stopwatch]::StartNew()
+    $fs = New-Object IO.FileStream($Path, [IO.FileMode]::CreateNew, [IO.FileAccess]::Write, [IO.FileShare]::Read, 4MB)
+    try {
+        for ($i = 0; $i -lt [math]::Ceiling($MiB / 4); $i++) {
+            [BitConverter]::GetBytes([long]$i).CopyTo($chunk, 0)
+            $fs.Write($chunk, 0, $chunk.Length)
+        }
+        $fs.Flush($true)
+    } finally {
+        $fs.Dispose()
+    }
+    $sw.Stop()
+    Write-Log ('Wrote {0} ({1} MiB) in {2:N1} s' -f $Path, $MiB, $sw.Elapsed.TotalSeconds)
+}
+
+# Makes a file whose data was never written through nasdisk: its clusters
+# hold whatever the NAS volume holds there, so reading it goes to the NAS
+# (nothing of it is in the cache or the write log).
+function New-UnwrittenFile([string]$Path, [long]$Bytes) {
+    New-Item -ItemType Directory -Force -Path (Split-Path -Parent $Path) | Out-Null
+    foreach ($op in 'createnew', 'setvaliddata') {
+        $r = Invoke-Native 'fsutil.exe' @('file', $op, $Path, "$Bytes")
+        if ($r.ExitCode -ne 0) { throw "fsutil file $op $Path failed: $($r.Output -join ' ')" }
+    }
+    Write-Log ('Made {0} ({1}) without writing its data' -f $Path, (Format-GiB $Bytes))
+}
+
+# DiskSpd's totals: MiB/s, IOPS, average, p99 and max latency in ms; $null
+# if the output has none.
+function Read-DiskSpdTotals([string]$Text) {
+    $m = [regex]::Match($Text, 'Total IO[\s\S]*?total:\s*([\d]+)\s*\|\s*([\d]+)\s*\|\s*([\d.]+)\s*\|\s*([\d.]+)\s*\|\s*([\d.]+)')
+    if (-not $m.Success) { return $null }
+    $p99 = [regex]::Match($Text, '99th \|[^\r\n]*\|\s*([\d.]+)\s*[\r\n]')
+    $max = [regex]::Match($Text, '\n\s*max \|[^\r\n]*\|\s*([\d.]+)\s*[\r\n]')
+    return [pscustomobject]@{
+        Ios   = [long]$m.Groups[2].Value
+        MiBs  = [double]$m.Groups[3].Value
+        Iops  = [double]$m.Groups[4].Value
+        AvgMs = [double]$m.Groups[5].Value
+        P99Ms = $(if ($p99.Success) { [double]$p99.Groups[1].Value } else { $null })
+        MaxMs = $(if ($max.Success) { [double]$max.Groups[1].Value } else { $null })
+    }
+}
+
+function Start-DiskSpdBackground([string]$Label, [string]$File, [string[]]$SpdArgs) {
+    $safe = $Label -replace '[^\w.-]+', '_'
+    $out = Join-Path $OutDir "diskspd-$safe.txt"
+    $allArgs = @('-L', '-Sh') + $SpdArgs + @((ConvertTo-Arg $File))
+    Write-Log ('{0}: diskspd {1} (in the background)' -f $Label, ($allArgs -join ' '))
+    $p = Start-Process -FilePath $DiskSpd -ArgumentList $allArgs -NoNewWindow -PassThru `
+        -RedirectStandardOutput $out -RedirectStandardError "$out.err"
+    $null = $p.Handle
+    $job = [pscustomobject]@{ Label = $Label; Process = $p; Out = $out }
+    $script:Background.Add($job)
+    return $job
+}
+
+# Waits for a background DiskSpd and records its totals; $null if it
+# failed (its last lines go into the notes).
+function Complete-DiskSpdBackground($Job, [int]$TimeoutSec) {
+    if (-not $Job.Process.WaitForExit($TimeoutSec * 1000)) {
+        Stop-Process -Id $Job.Process.Id -Force -ErrorAction SilentlyContinue
+        Add-Note "$($Job.Label): DiskSpd did not finish within $TimeoutSec s"
+        return $null
+    }
+    $Job.Process.WaitForExit()
+    $text = Read-SharedText $Job.Out
+    $t = Read-DiskSpdTotals $text
+    if ($Job.Process.ExitCode -ne 0 -or -not $t) {
+        $all = ($text + "`n" + (Read-SharedText "$($Job.Out).err")) -split "`r?`n" | Where-Object { $_ -match '\S' }
+        Add-Note ('{0}: DiskSpd failed (exit {1}): {2}' -f $Job.Label, $Job.Process.ExitCode, (@($all | Select-Object -Last 6) -join ' / '))
+        return $null
+    }
+    Add-Result $Job.Label $t.MiBs $t.Iops $t.AvgMs $t.P99Ms ('max {0} ms, {1} I/Os' -f $t.MaxMs, $t.Ios)
+    Add-Note ('{0}: {1} MiB/s, {2} IOPS, avg {3} ms, p99 {4} ms, max {5} ms, {6} I/Os' -f $Job.Label, $t.MiBs, $t.Iops,
+        $t.AvgMs, $t.P99Ms, $t.MaxMs, $t.Ios)
+    return $t
 }
