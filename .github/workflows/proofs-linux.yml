@@ -1,0 +1,56 @@
+# Phase 0 proof of the Linux frontend: the kernel NBD driver over netlink.
+# See proofs/README.md. Runs only on the branch that develops the port.
+name: Proofs - Linux NBD
+
+on:
+  push:
+    branches: ['claude/project-thread-n6xjt3']
+    paths: ['proofs/nbd-proof/**', 'proofs/scripts/nbd-proof.sh']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  nbd:
+    name: Linux NBD (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, ubuntu-24.04-arm]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - name: Rust toolchain
+        run: |
+          if ! command -v rustup > /dev/null; then
+            curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal
+            echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+            export PATH="$HOME/.cargo/bin:$PATH"
+          fi
+          rustup toolchain install stable --profile minimal && rustup default stable
+      - name: Build and unit tests
+        working-directory: proofs
+        run: cargo test --release && cargo build --release
+      - name: Kernel NBD driver
+        run: |
+          uname -a
+          if ! sudo modprobe nbd; then
+            echo "nbd is not in the base module package; trying linux-modules-extra"
+            sudo apt-get update -q
+            sudo apt-get install -y -q "linux-modules-extra-$(uname -r)"
+            sudo modprobe nbd
+          fi
+          modinfo nbd | grep -E '^(filename|vermagic)'
+      - name: Tools
+        run: sudo apt-get install -y -q fio
+      - name: Proof
+        run: sudo proofs/scripts/nbd-proof.sh proofs/target/release/nbd-proof "$RUNNER_TEMP/nbd-proof"
+      - name: Logs
+        if: always()
+        run: |
+          cat "$RUNNER_TEMP/nbd-proof/log.txt" || true
+          sudo dmesg | grep -iE 'nbd|ext4|I/O error' | tail -n 60 || true

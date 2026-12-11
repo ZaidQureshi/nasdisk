@@ -1,0 +1,43 @@
+# Phase 0 proof of the NAS backend for Linux and macOS: a user-mode iSCSI initiator.
+# See proofs/README.md. Runs only on the branch that develops the port.
+name: Proofs - iSCSI initiator
+
+on:
+  push:
+    branches: ['claude/project-thread-n6xjt3']
+    paths: ['proofs/iscsi-proof/**', 'proofs/scripts/iscsi-proof-windows.ps1', 'crates/iscsi-target/**', '.github/workflows/proofs-iscsi.yml']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  iscsi:
+    name: iSCSI initiator self-test (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, ubuntu-24.04-arm, macos-15, windows-2025]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - name: Rust toolchain
+        run: |
+          if ! command -v rustup > /dev/null; then
+            curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal
+            echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+            export PATH="$HOME/.cargo/bin:$PATH"
+          fi
+          rustup toolchain install stable --profile minimal && rustup default stable
+      - name: Build and unit tests
+        working-directory: proofs
+        run: cargo test --release -p iscsi-proof && cargo build --release -p iscsi-proof
+      - name: Self-test
+        working-directory: proofs
+        run: target/release/iscsi-proof selftest --results "$RUNNER_TEMP/iscsi-proof" --idle-secs 5 --speed-secs 3
