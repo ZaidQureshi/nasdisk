@@ -359,6 +359,9 @@ try {
     Wait-Reconnected
     Add-Note ('serve was running again {0:N1} s after the kill, and the initiator connected again {1:N1} s after it' -f
         $restarted, ((Get-Date) - $killedAt).TotalSeconds)
+    # Without MPIO the initiator holds requests for 60 s (MaxRequestHoldTime)
+    # and then fails them: Windows loses the writes it had queued.
+    if ($restarted -gt 20) { $failures.Add(('the restart after the kill took {0:N1} s; it must stay well under 60 s' -f $restarted)) }
     $code = Wait-Copy $copy2 'copy 2 (nasdisk killed and restarted during it)'
     $sw.Stop()
     Add-Result "copy 2 (killed and restarted at $KillAfter s)" ([math]::Round($src.Bytes / 1MB / $sw.Elapsed.TotalSeconds, 0)) `

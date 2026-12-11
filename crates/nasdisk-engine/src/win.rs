@@ -349,20 +349,33 @@ fn disk_path(number: u32) -> String {
     format!(r"\\.\PhysicalDrive{number}")
 }
 
-/// Asks Windows about one physical disk. Needs no special rights.
-pub fn query_disk(number: u32) -> io::Result<DiskInfo> {
-    let f = OpenOptions::new().access_mode(0).share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE).open(disk_path(number))?;
-    let mut g = [0u8; 256];
-    ioctl(&f, IOCTL_DISK_GET_DRIVE_GEOMETRY_EX, &[], &mut g)?;
-    // DISK_GEOMETRY_EX: BytesPerSector at 20, DiskSize at 24.
-    let sector = le32(&g, 20);
-    let size = le64(&g, 24);
+/// Vendor of the disks our own iSCSI target serves (its INQUIRY data).
+pub const LOOPBACK_VENDOR: &str = "NASDISK";
 
+/// What Windows read about a disk when it arrived: vendor, product, unit
+/// serial number and bus type.
+struct Descriptor {
+    vendor: String,
+    product: String,
+    serial: String,
+    bus_type: u32,
+}
+
+fn open_query(number: u32) -> io::Result<File> {
+    OpenOptions::new().access_mode(0).share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE).open(disk_path(number))
+}
+
+/// The disk's descriptor, answered from what Windows kept when the disk
+/// arrived, without sending the disk anything. So it does not wait on a
+/// disk whose target is down, such as our own loopback disk while serve
+/// restarts: the initiator holds that disk's requests until serve is back,
+/// for up to a minute, and a serve that asked it would wait for itself.
+fn descriptor(f: &File) -> io::Result<Descriptor> {
     let mut q = [0u8; 12];
     q[0..4].copy_from_slice(&STORAGE_DEVICE_PROPERTY.to_le_bytes());
     q[4..8].copy_from_slice(&PROPERTY_STANDARD_QUERY.to_le_bytes());
     let mut d = vec![0u8; 1024];
-    let n = ioctl(&f, IOCTL_STORAGE_QUERY_PROPERTY, &q, &mut d)?;
+    let n = ioctl(f, IOCTL_STORAGE_QUERY_PROPERTY, &q, &mut d)?;
     d.truncate(n);
     // STORAGE_DEVICE_DESCRIPTOR: string offsets at 12 (vendor), 16
     // (product) and 24 (serial), bus type at 28.
@@ -379,20 +392,38 @@ pub fn query_disk(number: u32) -> io::Result<DiskInfo> {
         String::from_utf8_lossy(&raw[..end]).trim().to_string()
     };
     let bus_type = if d.len() >= 32 { le32(&d, 28) } else { 0 };
+    Ok(Descriptor { vendor: text(12), product: text(16), serial: text(24), bus_type })
+}
 
+/// The rest of what we want to know: size and sector size (the geometry,
+/// which can send the disk a READ CAPACITY), and the offline and read-only
+/// attributes.
+fn details(f: &File, number: u32, d: Descriptor) -> io::Result<DiskInfo> {
+    let mut g = [0u8; 256];
+    ioctl(f, IOCTL_DISK_GET_DRIVE_GEOMETRY_EX, &[], &mut g)?;
+    // DISK_GEOMETRY_EX: BytesPerSector at 20, DiskSize at 24.
+    let sector = le32(&g, 20);
+    let size = le64(&g, 24);
     let mut a = [0u8; 16];
-    let attrs = ioctl(&f, IOCTL_DISK_GET_DISK_ATTRIBUTES, &[], &mut a).map(|_| le64(&a, 8)).unwrap_or(0);
+    let attrs = ioctl(f, IOCTL_DISK_GET_DISK_ATTRIBUTES, &[], &mut a).map(|_| le64(&a, 8)).unwrap_or(0);
     Ok(DiskInfo {
         number,
         size,
         sector,
-        vendor: text(12),
-        product: text(16),
-        serial: text(24),
-        bus_type,
+        vendor: d.vendor,
+        product: d.product,
+        serial: d.serial,
+        bus_type: d.bus_type,
         offline: attrs & DISK_ATTRIBUTE_OFFLINE != 0,
         read_only: attrs & DISK_ATTRIBUTE_READ_ONLY != 0,
     })
+}
+
+/// Asks Windows about one physical disk. Needs no special rights.
+pub fn query_disk(number: u32) -> io::Result<DiskInfo> {
+    let f = open_query(number)?;
+    let d = descriptor(&f)?;
+    details(&f, number, d)
 }
 
 /// Every physical disk Windows can tell us about.
@@ -400,10 +431,20 @@ pub fn list_disks() -> Vec<DiskInfo> {
     (0..128).filter_map(|n| query_disk(n).ok()).collect()
 }
 
-/// The one disk with this unit serial number.
+/// The one disk with this unit serial number. Only that disk is asked
+/// anything that can reach the device, and our own loopback disks are
+/// never candidates (see [`descriptor`]).
 pub fn find_disk_by_serial(serial: &str) -> io::Result<DiskInfo> {
-    let mut found: Vec<DiskInfo> =
-        list_disks().into_iter().filter(|d| d.serial.eq_ignore_ascii_case(serial.trim())).collect();
+    let want = serial.trim();
+    let mut found = Vec::new();
+    for n in 0..128 {
+        let Ok(f) = open_query(n) else { continue };
+        let Ok(d) = descriptor(&f) else { continue };
+        if d.vendor.eq_ignore_ascii_case(LOOPBACK_VENDOR) || !d.serial.eq_ignore_ascii_case(want) {
+            continue;
+        }
+        found.push(details(&f, n, d)?);
+    }
     match found.len() {
         0 => Err(io::Error::new(io::ErrorKind::NotFound, format!("no disk has serial number {serial:?}"))),
         1 => Ok(found.pop().unwrap()),
