@@ -8,7 +8,7 @@
 //! ```text
 //! nfs-proof serve --store PATH --size BYTES [--tcp 127.0.0.1:PORT] [--unix PATH]
 //!                 [--control PATH] [--log PATH] [--volatile-unstable yes]
-//!                 [--name disk.img] [--workers N]
+//!                 [--name disk.img] [--workers N] [--verifier N]
 //! nfs-proof ctl --control PATH stats | jukebox SECS | delay MS | flushlog
 //! nfs-proof fsync-test --dir DIR --control PATH [--mb N]
 //! nfs-proof handle            # the root file handle, for mount_nfs -o fh=
@@ -121,6 +121,10 @@ fn serve(a: &Args) -> Result<(), String> {
             handle_key: HANDLE_KEY,
             log,
             tcp_port,
+            verifier: match a.opts.get("verifier") {
+                Some(v) => Some(v.parse().map_err(|_| "--verifier needs a number".to_string())?),
+                None => None,
+            },
         })
         .map_err(|e| e.to_string())?,
     );

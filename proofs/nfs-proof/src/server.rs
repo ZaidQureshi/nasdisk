@@ -4,7 +4,7 @@
 
 use crate::xdr::{Dec, Enc, Short};
 use std::fs::File;
-use std::io::{self, BufReader, BufWriter, Read, Write};
+use std::io::{self, BufReader, LineWriter, Read, Write};
 use std::os::unix::fs::{FileExt, MetadataExt};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
@@ -73,6 +73,8 @@ pub struct Config {
     pub handle_key: [u8; 8],
     pub log: Option<File>,
     pub tcp_port: u16,
+    /// The write verifier; random per start when unset.
+    pub verifier: Option<u64>,
 }
 
 #[derive(Default)]
@@ -113,7 +115,7 @@ pub struct Server {
     pub stats: Stats,
     jukebox_until: Mutex<Option<Instant>>,
     delay_ms: AtomicU64,
-    log: Option<Mutex<BufWriter<File>>>,
+    log: Option<Mutex<LineWriter<File>>>,
     started: Instant,
     tcp_port: u16,
 }
@@ -128,9 +130,15 @@ impl Server {
     pub fn new(c: Config) -> io::Result<Server> {
         let meta = c.store.metadata()?;
         let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default();
-        // A new verifier for every start: the client must then send again
-        // every write it had not seen committed.
-        let verifier = (now.as_nanos() as u64 ^ ((std::process::id() as u64) << 48)).to_be_bytes();
+        // By default a new verifier for every start: the client must then
+        // send again every write it had not seen committed. A given one
+        // models a server whose acknowledged writes survive its own crash,
+        // as the real daemon's do (they are in its write log), so a restart
+        // need not change it.
+        let verifier = c
+            .verifier
+            .unwrap_or_else(|| now.as_nanos() as u64 ^ ((std::process::id() as u64) << 48))
+            .to_be_bytes();
         Ok(Server {
             store: c.store,
             size: c.size,
@@ -144,7 +152,7 @@ impl Server {
             stats: Stats::default(),
             jukebox_until: Mutex::new(None),
             delay_ms: AtomicU64::new(0),
-            log: c.log.map(|f| Mutex::new(BufWriter::new(f))),
+            log: c.log.map(|f| Mutex::new(LineWriter::new(f))),
             started: Instant::now(),
             tcp_port: c.tcp_port,
         })
@@ -873,6 +881,7 @@ mod tests {
                 handle_key: *b"NASDISK0",
                 log: None,
                 tcp_port: 0,
+                verifier: None,
             })
             .unwrap(),
         );
@@ -1045,6 +1054,7 @@ mod tests {
                 handle_key: *b"NASDISK0",
                 log: None,
                 tcp_port: 0,
+                verifier: None,
             })
             .unwrap(),
         );

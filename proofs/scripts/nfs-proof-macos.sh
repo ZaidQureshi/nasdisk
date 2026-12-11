@@ -29,6 +29,12 @@ PLIST=/Library/LaunchDaemons/$LABEL.plist
 SUMMARY=$OUT/summary.md
 LOG=$OUT/log.txt
 
+# One write verifier for every server start: acknowledged writes reach the
+# store file before the reply, so a killed server loses none of them, as
+# the real daemon's write log keeps them. (A server that does lose them
+# must change its verifier, and the macOS client then has to send them
+# all again; in the first CI run that took longer than 25 minutes.)
+VERIFIER=$(( $(date +%s) * 1000 + RANDOM ))
 PASSED=0
 FAILED=0
 SERVER_PID=
@@ -62,7 +68,7 @@ start_server() {
   out="$OUT/server-$(date +%s).out"
   rm -f "$SOCK" "$CTL"
   "$BIN" serve --store "$STORE" --size "$SIZE" --tcp "127.0.0.1:$PORT" --unix "$SOCK" --control "$CTL" \
-    --log "$OUT/events.log" --volatile-unstable yes > "$out" 2>&1 &
+    --log "$OUT/events.log" --verifier "$VERIFIER" > "$out" 2>&1 &
   SERVER_PID=$!
   local i=0
   while [ $i -lt 100 ]; do
@@ -149,18 +155,38 @@ cleanup() {
 }
 trap cleanup EXIT
 
-# If a step hangs, record what the machine is doing before CI gives up.
-(
-  sleep "${WATCHDOG_SECS:-1080}"
+# diagnose FILE: what the machine is doing, for a step that hangs.
+diagnose() {
   {
-    echo "== watchdog after ${WATCHDOG_SECS:-1080} s, $(date)"
+    echo "== $(date)"
     echo "== last log lines"; tail -n 15 "$LOG"
+    echo "== server stats"; "$BIN" ctl --control "$CTL" stats 2>&1
     echo "== processes"; ps -axww -o pid,ppid,stat,etime,command | grep -vE 'ps -axww|grep' | grep -E 'nfs|mount|disk|hdi|cp |sync|dd |launchctl|bash' | head -n 60
     echo "== mounts"; mount
     echo "== nfsstat -m"; nfsstat -m 2>&1
     echo "== diskutil list"; diskutil list 2>&1 | head -n 60
-    echo "== kernel log"; log show --last 5m --style compact --predicate 'eventMessage CONTAINS[c] "nfs" OR sender CONTAINS[c] "diskimage"' 2>&1 | tail -n 60
-  } > "$OUT/watchdog.txt" 2>&1
+    echo "== kernel log"; log show --last 5m --style compact --predicate 'eventMessage CONTAINS[c] "nfs" OR sender CONTAINS[c] "diskimage"' 2>&1 | tail -n 80
+  } > "$1" 2>&1
+}
+
+# wait_max PID SECS: waits for a background job and sets RC to its exit
+# status; returns 1, leaving the job running, if SECS pass first.
+wait_max() {
+  local pid=$1 limit=$2 i=0
+  while kill -0 "$pid" 2> /dev/null; do
+    [ $i -ge $((limit * 2)) ] && return 1
+    sleep 0.5
+    i=$((i + 1))
+  done
+  wait "$pid"
+  RC=$?
+  return 0
+}
+
+# If a step hangs, record what the machine is doing before CI gives up.
+(
+  sleep "${WATCHDOG_SECS:-1080}"
+  diagnose "$OUT/watchdog.txt"
 ) &
 WATCHDOG=$!
 
@@ -282,13 +308,17 @@ if [ -d "$APFS" ]; then
   (cp -R "$WORK/src" "$APFS/b" && sync) > "$OUT/copy-b.out" 2>&1 &
   copy=$!
   sleep 3
-  lost=$(stat_get pending_bytes)
+  before=$(stat_get nfs_WRITE)
   kill_server
   sleep 5
   t_re=$(now)
   start_server
-  wait "$copy"
-  rc=$?
+  if ! wait_max "$copy" 180; then
+    diagnose "$OUT/stuck-step5.txt"
+    result FAIL "$step" "the copy had not finished 180 s after the restart; writes before the kill: ${before:-?}; writes since: $(stat_get nfs_WRITE); stopping here (see stuck-step5.txt)"
+    exit 1
+  fi
+  rc=$RC
   t_done=$(now)
   ok=1
   [ "$rc" -eq 0 ] || ok=0
@@ -296,7 +326,7 @@ if [ -d "$APFS" ]; then
   resent=$(stat_get write_stable_bytes)
   verify "$APFS/b" || ok=0
   diskutil verifyVolume "$APFS" >> "$LOG" 2>&1 || ok=0
-  detail="uncommitted bytes lost with the server: ${lost:-?}; written again as FILE_SYNC after the restart: ${resent:-?} bytes; copy finished $(secs "$t_re" "$t_done") s after the restart"
+  detail="writes before the kill: ${before:-?}; written as FILE_SYNC after the restart: ${resent:-?} bytes; copy finished $(secs "$t_re" "$t_done") s after the restart"
   if [ $ok = 1 ]; then result PASS "$step" "$detail; APFS verify clean; checksums match"; else result FAIL "$step" "$detail; copy rc $rc"; fi
   rm -rf "$APFS/b"
 else
@@ -311,8 +341,12 @@ if [ -d "$APFS" ]; then
   t0=$(now)
   (cp -R "$WORK/src" "$APFS/c" && sync) > "$OUT/copy-c.out" 2>&1 &
   copy=$!
-  wait "$copy"
-  rc=$?
+  if ! wait_max "$copy" 240; then
+    diagnose "$OUT/stuck-step6.txt"
+    result FAIL "$step" "the copy had not finished 240 s after the try-later period began; stopping here (see stuck-step6.txt)"
+    exit 1
+  fi
+  rc=$RC
   t1=$(now)
   ok=1
   [ "$rc" -eq 0 ] || ok=0

@@ -106,7 +106,7 @@ jobs:
         if: always()
         run: |
           cd "$RUNNER_TEMP/nfs-proof" 2>/dev/null || exit 0
-          for f in log.txt tools.txt fsync-*.txt kernel-nfs.txt daemon.log daemon.out server-*.out watchdog.txt; do
+          for f in log.txt tools.txt fsync-*.txt kernel-nfs.txt daemon.log daemon.out server-*.out watchdog.txt stuck-*.txt; do
             [ -f "$f" ] && { echo "===== $f"; cat "$f"; }
           done
           echo "===== events.log (last 60 lines)"; tail -n 60 events.log 2>/dev/null || true
