@@ -464,6 +464,15 @@ Random 4 KiB writes went back at 18 MiB/s: a batch, then a NAS flush
 forced by overlaps, in turn, each flush about twice as slow as in Phase 2
 while the NAS was still writing out the 11 GiB sent just before.
 
+Run 2 (`edced5f`) found the same picture with a slower NAS: the copy
+wrote back at 170 MiB/s (its NAS flushes averaged 863 ms, against 518 ms
+in run 1), the filling log at 186, 40 s of 1 MiB writes at 223, random
+4 KiB writes at 18. Every second with 8 writes in flight and the NAS
+keeping up still ran at 280 to 285 MiB/s. In the copy, the slow seconds
+are partly the NAS (8 writes in flight, few acknowledged) and partly the
+waits at epoch ends, which drain the writes in flight while those
+acknowledgements are slow.
+
 **Considered and left out: NAS markers instead of overlap verifies.**
 Writing the header marker after each batch, one small write instead of a
 NAS flush, would let writeback send again from the marker and drop the
@@ -489,6 +498,17 @@ write waited. Reads (READ and VERIFY) now run on 8 threads of their own,
 and serve's statistics show how long reads waited for a thread. Reads can
 still wait when waiting writes fill the 128-command window or Windows'
 queue for the disk; this does not change that.
+
+Run 2 of the trial: reads timed while the log was full averaged 0.47 ms
+(58 ms in run 1) and took 142 ms at most (4.7 s), and in every second of
+that test reads waited about 0.01 ms for a thread. Most of those reads
+came from the SSD, though, in both runs: DiskSpd draws the same random
+offsets each time, and the three read tests shared one file, so each
+reread what the one before had cached. The 1,400 reads that did go to
+the NAS took 9 to 17 ms (per-second averages) while writeback kept the
+link full with 8 writes in flight, and about 1.1 ms while writes went on
+at 150 MB/s, with writeback holding back to 2. The script now gives each
+read test a file of its own and notes how much of it came from the SSD.
 
 ## 9. Written data in the read cache
 
@@ -565,7 +585,10 @@ point. Until Step 2 such TRIMs were only counted.
    writeback runs, and the copy must read back from the SSD after it was
    written back. Run 1 (December 11): 7 of 8 checks; the copy wrote back
    at 187 MiB/s (section 7), and reads waited behind writes while the log
-   was full, which gave reads their own threads (section 8).
+   was full, which gave reads their own threads (section 8). Run 2
+   (`edced5f`): reads no longer wait behind writes; the copy wrote back
+   at 170 MiB/s, again under 200, with the NAS flushing more slowly than
+   in run 1 (section 7).
 3. **Service**: sections 5 and 6 and `detach`. Trial
    (`scripts/trial-phase3-service.ps1`): install the service and let it log
    in to the NAS and the drive; kill it during a copy (Windows restarts it

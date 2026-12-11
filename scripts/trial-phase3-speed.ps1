@@ -205,9 +205,19 @@ function Test-WritebackRate([string]$Label) {
 
 # Random 64 KiB reads, one at a time, of a file whose data the cache does
 # not hold, for -Seconds; returns DiskSpd's totals ($null if it failed).
+# A note says how much of it came from the SSD after all: DiskSpd reads
+# some offsets twice, and the second read finds the data cached.
 function Invoke-UncachedReads([string]$Label, [string]$File) {
+    $from = Get-Date
     $job = Start-DiskSpdBackground $Label $File @("-d$Seconds", '-W0', '-r', '-b64K', '-o1', '-t1', '-w0')
-    return Complete-DiskSpdBackground $job ($Seconds + 300)
+    $totals = Complete-DiskSpdBackground $job ($Seconds + 300)
+    Start-Sleep -Seconds 2
+    $s = Get-StatsSummary $from (Get-Date)
+    if ($s.ReadMiB -gt 0) {
+        Add-Note ('{0}: {1:N1}% of the {2:N0} MiB read came from the SSD, {3:N0} MiB from the NAS' -f $Label,
+            (100 * $s.SsdMiB / $s.ReadMiB), $s.ReadMiB, $s.NasReadMiB)
+    }
+    return $totals
 }
 
 # ----------------------------------------------------------------- main --
@@ -293,19 +303,22 @@ try {
     Add-Check 'B: the copy came back from the SSD' ($s.ReadMiB -gt 0 -and $pct -ge 95) `
         ('{0:N1}% of {1:N0} MiB read came from the SSD; NAS reads {2:N0} MiB' -f $pct, $s.ReadMiB, $s.NasReadMiB)
 
-    # C. Uncached reads, alone and while writeback runs.
-    $cold = "${D}:\uncached\reads.dat"
+    # C. Uncached reads, alone and while writeback runs. Each read test has
+    # a file of its own: DiskSpd draws its random offsets from the same
+    # seed every time, so a second test over the same file would read what
+    # the first one put in the cache (run 2 of this trial found that).
+    $cold = @(1, 2, 3 | ForEach-Object { "${D}:\uncached\reads-c$_.dat" })
     $target = "${D}:\uncached\writes.dat"
-    New-UnwrittenFile $cold 8GB
+    foreach ($f in $cold) { New-UnwrittenFile $f 8GB }
     New-UnwrittenFile $target 16GB
     Write-VolumeCache -DriveLetter $D
     Wait-WrittenBack 'C: files made'
-    $alone = Invoke-UncachedReads 'C1: uncached 64K reads QD1, nothing else running' $cold
+    $alone = Invoke-UncachedReads 'C1: uncached 64K reads QD1, nothing else running' $cold[0]
     $from = Get-Date
     $writer = Start-DiskSpdBackground 'C2: 1M writes at 150 MB/s' $target `
         @("-d$($Seconds + 10)", '-W0', '-b1M', '-o2', '-t1', '-w100', '-g150000', '-Zr')
     Start-Sleep -Seconds 5
-    $busy = Invoke-UncachedReads 'C2: uncached 64K reads QD1 while writes go on at 150 MB/s' $cold
+    $busy = Invoke-UncachedReads 'C2: uncached 64K reads QD1 while writes go on at 150 MB/s' $cold[1]
     $wrote = Complete-DiskSpdBackground $writer 300
     $c2 = Add-WritebackNote 'C2: writeback' $from (Get-Date)
     Add-Check 'C2: reads and writes completed while writeback ran' ($null -ne $busy -and $null -ne $wrote -and $c2.WbMiB -gt 0) `
@@ -315,7 +328,7 @@ try {
     $writer = Start-DiskSpdBackground 'C3: 1M writes as fast as they go' $target `
         @("-d$($Seconds + 10)", '-W0', '-b1M', '-o8', '-t1', '-w100', '-Zr')
     Start-Sleep -Seconds 5
-    $full = Invoke-UncachedReads 'C3: uncached 64K reads QD1 while the log fills' $cold
+    $full = Invoke-UncachedReads 'C3: uncached 64K reads QD1 while the log fills' $cold[2]
     $null = Complete-DiskSpdBackground $writer 300
     $null = Add-WritebackNote 'C3: writeback' $from (Get-Date)
     Wait-WrittenBack 'C3'
