@@ -1,0 +1,141 @@
+# Builds nasdisk.exe, signs it with Azure Artifact Signing and puts it in a
+# DRAFT GitHub release for a pushed tag vX.Y.Z. A maintainer reviews the
+# draft and publishes it. Setup: docs/releasing.md.
+name: Release
+
+on:
+  push:
+    tags: ['v*']
+
+permissions:
+  contents: read
+
+env:
+  # Not secret: they name the signing account, as the signature shows.
+  SIGNING_ENDPOINT: https://eus.codesigning.azure.net/
+  SIGNING_ACCOUNT: nasdisk
+  SIGNING_PROFILE: nasdisk
+
+jobs:
+  build:
+    runs-on: windows-2025
+    # The Azure federated credential trusts only this environment, which
+    # only v* tags may use (and which can require an approval).
+    environment: release
+    permissions:
+      contents: read
+      id-token: write      # sign in to Azure with OIDC, no stored keys
+      attestations: write  # build provenance
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+
+      - name: Check the tag matches the version
+        shell: pwsh
+        run: |
+          $version = (Select-String -Path Cargo.toml -Pattern '^version = "(.+)"').Matches[0].Groups[1].Value
+          if ("v$version" -ne $env:GITHUB_REF_NAME) {
+            throw "Tag $env:GITHUB_REF_NAME does not match Cargo.toml version $version"
+          }
+
+      - name: Rust toolchain
+        run: rustup toolchain install stable --profile minimal && rustup default stable
+
+      - name: Test
+        run: cargo test --release --locked
+
+      - name: Build
+        run: cargo build --release --locked
+
+      - name: Azure login
+        uses: azure/login@a641126d1b8aa4d1fa005f4f92df94a3a4c4c906 # v3
+        with:
+          client-id: ${{ secrets.AZURE_CLIENT_ID }}
+          tenant-id: ${{ secrets.AZURE_TENANT_ID }}
+          subscription-id: ${{ secrets.AZURE_SUBSCRIPTION_ID }}
+
+      - name: Sign
+        uses: azure/artifact-signing-action@c7ab2a863ab5f9a846ddb8265964877ef296ee82 # v2
+        with:
+          endpoint: ${{ env.SIGNING_ENDPOINT }}
+          signing-account-name: ${{ env.SIGNING_ACCOUNT }}
+          certificate-profile-name: ${{ env.SIGNING_PROFILE }}
+          files: ${{ github.workspace }}\target\release\nasdisk.exe
+          file-digest: SHA256
+          timestamp-rfc3161: http://timestamp.acs.microsoft.com
+          timestamp-digest: SHA256
+          description: nasdisk
+          description-url: https://github.com/${{ github.repository }}
+          # Only the Azure CLI sign-in made by azure/login above.
+          exclude-environment-credential: true
+          exclude-workload-identity-credential: true
+          exclude-managed-identity-credential: true
+          exclude-shared-token-cache-credential: true
+          exclude-visual-studio-credential: true
+          exclude-visual-studio-code-credential: true
+          exclude-azure-cli-credential: false
+          exclude-azure-powershell-credential: true
+          exclude-azure-developer-cli-credential: true
+          exclude-interactive-browser-credential: true
+
+      - name: Verify the signature
+        shell: pwsh
+        run: |
+          $sig = Get-AuthenticodeSignature target\release\nasdisk.exe
+          $sig | Format-List Status, StatusMessage, SignerCertificate, TimeStamperCertificate
+          if ($sig.Status -ne 'Valid') { throw "Signature is $($sig.Status)" }
+          if (-not $sig.TimeStamperCertificate) { throw 'Signature has no timestamp' }
+
+      - name: Package
+        shell: pwsh
+        run: |
+          $name = "nasdisk-$env:GITHUB_REF_NAME-windows-x64"
+          New-Item -ItemType Directory -Path dist, "dist\$name" | Out-Null
+          Copy-Item target\release\nasdisk.exe, README.md, LICENSE-MIT, LICENSE-APACHE, CHANGELOG.md "dist\$name"
+          Copy-Item docs\install.md "dist\$name\INSTALL.md"
+          Compress-Archive -Path "dist\$name" -DestinationPath "dist\$name.zip"
+          Copy-Item target\release\nasdisk.exe dist\nasdisk.exe
+          Copy-Item target\release\nasdisk.pdb "dist\nasdisk-$env:GITHUB_REF_NAME.pdb"
+          Remove-Item -Recurse "dist\$name"
+          Push-Location dist
+          Get-ChildItem -File | Sort-Object Name | ForEach-Object {
+            "{0}  {1}" -f (Get-FileHash $_.Name -Algorithm SHA256).Hash.ToLower(), $_.Name
+          } | Set-Content -Encoding ascii SHA256SUMS.txt
+          Get-Content SHA256SUMS.txt
+          Pop-Location
+
+      - name: Attest build provenance
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4
+        with:
+          subject-path: |
+            dist/*.zip
+            dist/nasdisk.exe
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: dist
+          path: dist/
+          if-no-files-found: error
+
+  draft-release:
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          name: dist
+          path: dist
+      - name: Create a draft release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          gh release create "$TAG" dist/* \
+            --repo "$GITHUB_REPOSITORY" \
+            --draft \
+            --verify-tag \
+            --title "nasdisk $TAG" \
+            --notes "Signed Windows x64 build of nasdisk $TAG. See CHANGELOG.md for what changed and INSTALL.md (in the zip) to set it up. Check the download with SHA256SUMS.txt, or with: gh attestation verify nasdisk.exe --repo $GITHUB_REPOSITORY"

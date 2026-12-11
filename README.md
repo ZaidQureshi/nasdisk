@@ -19,17 +19,67 @@ Secure Boot, Memory Integrity (HVCI) and anti-cheat software are unaffected:
 
 ## Status
 
-**Phase 1: read cache, writes go straight through to the NAS.** The SSD
-never holds data the NAS lacks, so losing the SSD loses nothing.
+Early software: its author has just started using it every day, for a
+Steam library on a TrueNAS zvol over 10 GbE. Version 0.1 has:
 
-**Phase 2 (on this branch, not yet tried on Windows): write-back.** A cache
-created with a write log (`cache-create --log-size 8G`) completes writes
-once the SSD has them and copies them to the NAS in the background, in an
-order that keeps the NAS volume a valid crash state at all times. A crash
-simulator checks this across power cuts of the PC at any I/O, NAS crashes
-and loss of the SSD; a crash of nasdisk itself loses no completed write.
-See [docs/write-back.md](docs/write-back.md). `scripts/trial-phase2.ps1`
-tries it on Windows, killing serve in the middle of a copy.
+- **A read cache** on the SSD: misses are read from the NAS in 64 KiB units
+  and kept in 256 KiB lines (S3-FIFO eviction). A clean shutdown saves the
+  cache map, so the next start is warm.
+- **Write-back** (optional): writes complete once the SSD's write log has
+  them and are copied to the NAS in the background, in an order that keeps
+  the NAS volume a valid crash state at all times. A crash simulator checks
+  this across power cuts at any I/O, NAS crashes and loss of the SSD. See
+  [docs/write-back.md](docs/write-back.md). Without a write log the cache
+  is write-through and the SSD never holds data the NAS lacks.
+- **A Windows service** that starts at boot, logs in to the NAS itself,
+  survives NAS reboots and network drops, dismounts cleanly at shutdown,
+  and reports through a status command, the event log and alerts. See
+  [docs/hardening.md](docs/hardening.md).
+- TRIM all the way to the NAS, so deleted files free pool space.
+
+Only TrueNAS has been tested as the NAS, and only x64 Windows 10 and 11.
+
+## Install
+
+Download the signed `nasdisk.exe` from the
+[releases](https://github.com/ZaidQureshi/nasdisk/releases) and follow
+[docs/install.md](docs/install.md): a zvol and iSCSI share on the NAS, a
+configuration file, and `nasdisk service install`.
+
+## Using it
+
+Everything is driven by one configuration file per drive:
+
+```
+name = games
+nas_serial = 0123456789abcdef           # the NAS volume's SCSI serial
+nas_target = iqn.2005-10.org.freenas.ctl:games
+nas_portal = 192.0.2.10
+nas_chap_user = mypc
+nas_chap_secret_file = nas-chap.txt
+cache_path = games-cache.bin
+cache_size = 64G
+log_size = 8G                           # 0 for a write-through cache
+chap_secret_file = games-chap.txt
+```
+
+The main commands (`nasdisk --help` lists them all):
+
+```
+nasdisk list-disks                                   # find the NAS disk's serial
+nasdisk chap-create  -c games.conf                   # loopback login secret
+nasdisk image-format -c games.conf --yes-destroy-data
+nasdisk cache-create -c games.conf
+nasdisk service install -c games.conf --start        # serve from boot
+nasdisk status -c games.conf
+nasdisk stop   -c games.conf
+nasdisk detach -c games.conf                         # write everything back, release
+```
+
+`nasdisk serve -c games.conf` serves the disk in a console instead of as a
+service, until Ctrl+C or `nasdisk stop`.
+
+## Code
 
 - `crates/iscsi-target`: a small iSCSI target (RFC 7143) that serves one block
   device: discovery, one-way CHAP, immediate and unsolicited data, R2T,
@@ -38,47 +88,12 @@ tries it on Windows, killing serve in the middle of a copy.
   INQUIRY with the VPD pages for 512e disks and thin provisioning, MODE SENSE,
   READ CAPACITY, REPORT LUNS). On Windows it can refuse connections that do
   not come from the kernel's iSCSI initiator.
-- `crates/nasdisk-engine`: the cache engine. Misses are read from the NAS in
-  64 KiB units and copied to the SSD in 256 KiB lines (S3-FIFO eviction);
-  writes and unmaps invalidate the cached copies and go to the NAS. A clean
-  shutdown saves the cache map so the next start is warm; after a crash the
-  cache starts empty.
-- `crates/nasdisk`: the command-line tool (below).
-
-Planned phases: (3) hardening (a Windows service, read-ahead, a NAS
-reboot check for write-back), (4) daily use.
-
-## Using it
-
-Everything is driven by one configuration file:
-
-```
-# The NAS volume: the iSCSI disk with this SCSI serial number.
-nas_serial = 9d8a0f4ba15f000
-cache_path = C:\ProgramData\nasdisk\cache.bin
-cache_size = 48G
-name = steam
-chap_secret_file = C:\ProgramData\nasdisk\loopback-chap.txt
-```
-
-From an elevated prompt, once:
-
-```
-nasdisk list-disks                                  # find the NAS disk's serial
-nasdisk chap-create  -c nasdisk.conf                # secret for the loopback login
-nasdisk image-format -c nasdisk.conf --yes-destroy-data
-nasdisk cache-create -c nasdisk.conf
-```
-
-Then `nasdisk serve -c nasdisk.conf` serves the disk on 127.0.0.1:3260 until
-Ctrl+C or `nasdisk stop -c nasdisk.conf`. Log the Windows iSCSI initiator in
-to it with one-way CHAP (user `nasdisk`, the secret from the file), and log it
-out again before stopping serve. `scripts/trial-phase1.ps1` does all of this
-end to end and measures it.
-
-`nasdisk serve` takes the NAS disk offline in Windows (so nothing offers to
-initialize it), and locks the cache file and the volume so that a second
-process cannot use them.
+- `crates/nasdisk-engine`: the cache engine, write log, writeback and the
+  crash simulator.
+- `crates/nasdisk`: the command-line tool and Windows service.
+- `scripts/`: the PowerShell trials used to test each phase on a real PC
+  and NAS (`trial-*.ps1`, settings in `trial.local.psd1`), the libiscsi
+  test suite runner, and the local signing script.
 
 ## Building
 
@@ -94,20 +109,11 @@ scripts/e2e-libiscsi.sh     # Linux, with the libiscsi tools installed
 
 The tests include end-to-end runs of `nasdisk serve` (Linux): a small
 initiator writes and reads at random against a model of the disk across clean
-restarts and kills.
+restarts and kills. Releases are built, signed and published by GitHub
+Actions; see [docs/releasing.md](docs/releasing.md).
 
-Release builds of `nasdisk.exe` are signed with Azure Artifact Signing; see
-[docs/signing.md](docs/signing.md).
-
-## The Phase 0 spike target
-
-```
-target/release/nasdisk spike-target --size 8G -v
-```
-
-This serves an 8 GiB RAM disk as `iqn.2026-12.local.nasdisk:spike` on
-127.0.0.1:3260 with no authentication, to measure the loopback path. Its
-contents vanish when the process stops.
+`nasdisk spike-target --size 8G` serves a RAM disk with no authentication
+on 127.0.0.1:3260, to measure the loopback path on its own.
 
 ## Safety
 
@@ -117,6 +123,11 @@ bus; `image-format` shows what is on the volume and writes nothing without
 `--yes-destroy-data`. The scripts identify disks by vendor, serial number and
 size and refuse to touch anything else. The disk nasdisk serves has the
 vendor `NASDISK` and a serial number derived from the volume's UUID.
+
+## Reporting problems
+
+Bugs and questions: [GitHub issues](https://github.com/ZaidQureshi/nasdisk/issues).
+Security problems: see [SECURITY.md](SECURITY.md).
 
 ## License
 

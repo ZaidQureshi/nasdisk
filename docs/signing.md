@@ -33,7 +33,9 @@ Certificates last only 3 days, and every signing run gets a fresh one. The
 timestamp keeps a signature valid after its certificate expires, so there is
 nothing to renew.
 
-## Not yet done
+## In GitHub Actions
 
-Signing in GitHub Actions would need the workflow to sign in to Azure on its
-own (OIDC federated credential), plus `azure/artifact-signing-action`.
+Releases are signed by `.github/workflows/release.yml` with
+`azure/artifact-signing-action`, signed in to Azure through OIDC (a
+federated credential, so no key or secret is stored in GitHub). Setup:
+[releasing.md](releasing.md).
