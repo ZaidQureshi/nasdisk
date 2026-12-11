@@ -150,7 +150,7 @@ Two rules see to it:
   sector twice: a batch that touches a sector sent since the verified LSN
   waits until a verify covering that send has finished (the running one if
   it covers it, else one begun for it). Without it: epoch 1 writes X=1, epoch 2 writes X=2 and
-  epoch 3 writes Y; writeback sends all three, beast crashes before a
+  epoch 3 writes Y; writeback sends all three, the PC crashes before a
   verify, and sending again from the verified point puts X=1 back while Y
   from epoch 3 is already on the NAS. That is not a state any crash could
   leave. The rule also covers one epoch split over several batches.
@@ -233,14 +233,14 @@ the log), so every run is reproducible from its seed. Both devices model volatil
 caches. A seeded generator mixes writes (some FUA), reads, flushes and
 TRIMs of 512-byte-aligned ranges with writeback steps and:
 
-- beast crashes: power is cut at a random I/O (also during recovery,
+- the PC crashes: power is cut at a random I/O (also during recovery,
   close and open); any subset of the cache device's unflushed writes
   survives, torn at sector granularity;
 - NAS crashes: a prefix of the NAS's unflushed writes survives, the last
   one possibly torn; the NAS is then unreachable for a moment;
 - clean restarts.
 
-Checks: every read returns the current state; after a beast crash the disk
+Checks: every read returns the current state; after a PC crash the disk
 equals the state at the last completed flush plus a prefix of the writes
 after it, and that state sticks; at any time the NAS image alone equals
 the disk at the end of some epoch plus some writes of the next epoch; no

@@ -76,12 +76,12 @@ param(
     [long]$MinFreeAfterCache = 15GB,
 
     # The NAS test LUN.
-    [string]$NasPortal = '10.0.0.6',
+    [string]$NasPortal = (& "$PSScriptRoot\trial-defaults.ps1" NasPortal),
     [int]$NasPort = 3260,
-    [string]$NasTarget = 'iqn.2005-10.org.freenas.ctl:nasdisk-spike',
-    [string]$NasUser = 'beast',
+    [string]$NasTarget = (& "$PSScriptRoot\trial-defaults.ps1" NasTarget),
+    [string]$NasUser = (& "$PSScriptRoot\trial-defaults.ps1" NasUser),
     [string]$NasChapFile = "$env:USERPROFILE\.nasdisk\nas-chap.txt",
-    [string]$NasSerial = '9d8a0f4ba15f000',
+    [string]$NasSerial = (& "$PSScriptRoot\trial-defaults.ps1" NasSerial),
     [long]$NasSizeBytes = 100GB,
 
     # What to copy; by default the largest Steam game of 1 GiB to this size.
@@ -91,7 +91,7 @@ param(
     # The NAS: the zvol behind the test LUN, an SSH login that may run
     # midclt (directly or with sudo -n), and its iSCSI service.
     [string]$Zvol = 'data/nasdisk/spike',
-    [string]$NasSsh = 'zqureshi@10.0.0.6',
+    [string]$NasSsh = (& "$PSScriptRoot\trial-defaults.ps1" NasSsh),
     [string]$NasService = 'iscsitarget',
 
     # Seconds into the copy at which the NAS's iSCSI service is restarted.

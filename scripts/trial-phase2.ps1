@@ -39,7 +39,7 @@
        copies again, now read entirely from the NAS: the NAS volume alone
        holds every write, including those the kill interrupted.
     8. Deletes the second copy and the DiskSpd file, waits for writeback,
-       and checks that the zvol on the NAS shrank (over SSH, if beast's
+       and checks that the zvol on the NAS shrank (over SSH, if this PC's
        key works); then the same after a retrim. Logs out and stops serve.
 
     serve logs statistics every second. Results: log.txt, summary.txt, the
@@ -64,12 +64,12 @@ param(
     [long]$MinFreeAfterCache = 20GB,
 
     # The NAS test LUN.
-    [string]$NasPortal = '10.0.0.6',
+    [string]$NasPortal = (& "$PSScriptRoot\trial-defaults.ps1" NasPortal),
     [int]$NasPort = 3260,
-    [string]$NasTarget = 'iqn.2005-10.org.freenas.ctl:nasdisk-spike',
-    [string]$NasUser = 'beast',
+    [string]$NasTarget = (& "$PSScriptRoot\trial-defaults.ps1" NasTarget),
+    [string]$NasUser = (& "$PSScriptRoot\trial-defaults.ps1" NasUser),
     [string]$NasChapFile = "$env:USERPROFILE\.nasdisk\nas-chap.txt",
-    [string]$NasSerial = '9d8a0f4ba15f000',
+    [string]$NasSerial = (& "$PSScriptRoot\trial-defaults.ps1" NasSerial),
     [long]$NasSizeBytes = 100GB,
 
     # What to copy; by default the largest Steam game of 1 GiB to this size.
@@ -79,7 +79,7 @@ param(
     # For the TRIM check: the zvol behind the test LUN, and an SSH login on
     # the NAS that may run zfs get.
     [string]$Zvol = 'data/nasdisk/spike',
-    [string]$NasSsh = 'zqureshi@10.0.0.6',
+    [string]$NasSsh = (& "$PSScriptRoot\trial-defaults.ps1" NasSsh),
 
     # Seconds into the second copy at which nasdisk is killed.
     [int]$KillAfter = 5,

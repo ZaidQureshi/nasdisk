@@ -247,7 +247,7 @@ impl Config {
         if !(1..=256).contains(&workers) {
             return Err("workers must be between 1 and 256".into());
         }
-        // Overlapped I/O is the default: on beast it doubled cached reads
+        // Overlapped I/O is the default: on the test PC it doubled cached reads
         // (1.3 to 2.8 GB/s sequential, 18K to 28K IOPS for 4 KiB at QD32).
         let overlapped = overlapped.unwrap_or(true);
         if overlapped && handles.is_some() {
@@ -412,16 +412,16 @@ mod tests {
         assert_eq!(c.chap_secret_file, Some(PathBuf::from("/etc/nasdisk/s.txt")));
         assert_eq!(c.log_path, PathBuf::from("/etc/nasdisk/l.log"));
         let c = parse(&format!(
-            "{base}nas_target = iqn.2005-10.org.freenas.ctl:x\nnas_portal = 10.0.0.6\nnas_chap_user = beast\n\
+            "{base}nas_target = iqn.2005-10.org.freenas.ctl:x\nnas_portal = 192.0.2.10\nnas_chap_user = mypc\n\
              nas_chap_secret_file = s.txt\nstatus_path = st\nlog_path = lg"
         ))
         .unwrap();
         let l = c.nas_login.unwrap();
         assert_eq!(
             (l.target.as_str(), l.address.as_str(), l.port),
-            ("iqn.2005-10.org.freenas.ctl:x", "10.0.0.6", 3260)
+            ("iqn.2005-10.org.freenas.ctl:x", "192.0.2.10", 3260)
         );
-        assert_eq!(l.chap, Some(("beast".to_string(), PathBuf::from("s.txt"))));
+        assert_eq!(l.chap, Some(("mypc".to_string(), PathBuf::from("s.txt"))));
         assert_eq!((c.status_path, c.log_path), (PathBuf::from("st"), PathBuf::from("lg")));
         let l = parse(&format!("{base}nas_target = t\nnas_portal = nas.lan:3261")).unwrap().nas_login.unwrap();
         assert_eq!((l.address.as_str(), l.port, l.chap), ("nas.lan", 3261, None));
@@ -430,9 +430,9 @@ mod tests {
         let l = parse(&format!("{base}nas_target = t\nnas_portal = fd00::6")).unwrap().nas_login.unwrap();
         assert_eq!((l.address.as_str(), l.port), ("fd00::6", 3260));
         assert!(parse(&format!("{base}nas_target = t")).unwrap_err().contains("nas_portal"));
-        assert!(parse(&format!("{base}nas_portal = 10.0.0.6")).unwrap_err().contains("nas_target"));
-        assert!(parse(&format!("{base}nas_target = t\nnas_portal = 10.0.0.6\nnas_chap_user = b")).is_err());
-        assert!(parse(&format!("{base}nas_target = t\nnas_portal = 10.0.0.6:0")).is_err());
-        assert!(parse(&format!("{base}nas_target = t\nnas_portal = 10.0.0.6:x")).is_err());
+        assert!(parse(&format!("{base}nas_portal = 192.0.2.10")).unwrap_err().contains("nas_target"));
+        assert!(parse(&format!("{base}nas_target = t\nnas_portal = 192.0.2.10\nnas_chap_user = b")).is_err());
+        assert!(parse(&format!("{base}nas_target = t\nnas_portal = 192.0.2.10:0")).is_err());
+        assert!(parse(&format!("{base}nas_target = t\nnas_portal = 192.0.2.10:x")).is_err());
     }
 }

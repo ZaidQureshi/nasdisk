@@ -32,7 +32,7 @@ mod tests {
     #[test]
     fn roundtrip() {
         let pairs = vec![
-            ("InitiatorName".to_string(), "iqn.1991-05.com.microsoft:beast".to_string()),
+            ("InitiatorName".to_string(), "iqn.1991-05.com.microsoft:pc1".to_string()),
             ("SessionType".to_string(), "Normal".to_string()),
         ];
         let enc = encode(&pairs);

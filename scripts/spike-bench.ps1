@@ -46,7 +46,7 @@
 
 .EXAMPLE
     .\spike-bench.ps1 -SkipLoopback -NasFlushProbe -NasPortal 192.0.2.10 `
-        -NasTarget iqn.2005-10.org.freenas.ctl:nasdisk-spike -NasUser beast -NasSizeBytes 100GB `
+        -NasTarget iqn.2005-10.org.freenas.ctl:nasdisk-test -NasUser mypc -NasSizeBytes 100GB `
         -NasZvol pool/nasdisk/spike -SshTarget admin@192.0.2.10
 #>
 [CmdletBinding()]

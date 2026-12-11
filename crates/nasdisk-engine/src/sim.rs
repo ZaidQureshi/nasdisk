@@ -3,7 +3,7 @@
 //! One thread drives the engine and writeback piece by piece, so that a run
 //! is reproducible from its seed. Both devices model volatile write caches.
 //!
-//! - A **beast crash** cuts power at any I/O: every later I/O fails, the
+//! - A **PC crash** cuts power at any I/O: every later I/O fails, the
 //!   engine is dropped without closing, and of the cache device's unflushed
 //!   writes any subset survives, torn at sector granularity. Recovery may be
 //!   cut again. Afterwards the whole disk must equal its state at the last
@@ -15,7 +15,7 @@
 //!   unreachable for a while, or its disk is removed and comes back under a
 //!   new handle, or nothing fails at all and only the iSCSI connection is
 //!   new (Windows replayed the requests it held). Nothing may be lost.
-//! - A **rollback**: while beast is down, the NAS volume is replaced by an
+//! - A **rollback**: while the PC is down, the NAS volume is replaced by an
 //!   earlier state of itself (a snapshot). The next open must either show
 //!   the state it would have shown anyway (the log covers what the snapshot
 //!   lacks), or start cold on exactly the snapshot (the log is empty), or
@@ -71,7 +71,7 @@ impl Rng {
     }
 }
 
-/// beast's power, shared by the devices beast uses: once it is cut, every
+/// the PC's power, shared by the devices the PC uses: once it is cut, every
 /// I/O fails.
 struct Power {
     /// I/Os left before the cut; the cut happens when this reaches zero.
@@ -99,7 +99,7 @@ impl Power {
     }
 }
 
-/// A device as beast sees it.
+/// A device as the PC sees it.
 struct Dev {
     mem: Arc<MemStorage>,
     power: Arc<Power>,
@@ -464,7 +464,7 @@ struct Sim {
     step_no: u32,
 }
 
-/// The engine failed while beast's power was on.
+/// The engine failed while the PC's power was on.
 fn unexpected(what: &str, e: io::Error) -> ! {
     panic!("{what} failed without a power cut: {e}")
 }
@@ -739,7 +739,7 @@ impl Sim {
         self.snapshot = Some(b);
     }
 
-    /// While beast is down, the NAS volume goes back to the snapshot (if
+    /// While the PC is down, the NAS volume goes back to the snapshot (if
     /// one was taken, now and then). Returns the sectors of the rollback
     /// that the next open must deal with, if there is one.
     fn maybe_roll_back(&mut self) -> Option<Vec<u64>> {
@@ -819,7 +819,7 @@ impl Sim {
         Ok(shows_snapshot)
     }
 
-    /// beast loses power (now, or at the cut that already happened).
+    /// the PC loses power (now, or at the cut that already happened).
     fn crash(&mut self) {
         self.note("crash");
         self.counts.crashes += 1;

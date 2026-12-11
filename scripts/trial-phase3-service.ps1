@@ -76,12 +76,12 @@ param(
     [long]$MinFreeAfterCache = 15GB,
 
     # The NAS test LUN.
-    [string]$NasPortal = '10.0.0.6',
+    [string]$NasPortal = (& "$PSScriptRoot\trial-defaults.ps1" NasPortal),
     [int]$NasPort = 3260,
-    [string]$NasTarget = 'iqn.2005-10.org.freenas.ctl:nasdisk-spike',
-    [string]$NasUser = 'beast',
+    [string]$NasTarget = (& "$PSScriptRoot\trial-defaults.ps1" NasTarget),
+    [string]$NasUser = (& "$PSScriptRoot\trial-defaults.ps1" NasUser),
     [string]$NasChapFile = "$env:USERPROFILE\.nasdisk\nas-chap.txt",
-    [string]$NasSerial = '9d8a0f4ba15f000',
+    [string]$NasSerial = (& "$PSScriptRoot\trial-defaults.ps1" NasSerial),
     [long]$NasSizeBytes = 100GB,
 
     # What to copy; by default the largest Steam game of 1 GiB to this size.

@@ -162,7 +162,7 @@ it; the log keeps everything meanwhile. It matters only if the cache
 device is lost, or a NAS snapshot is taken and later restored, inside that
 window, which lasts until the next verify (at most 5 s today). Step 2 can
 shorten it to one batch by checking the identity before each batch, once
-the check's cost is measured on beast (serve's totals print it).
+the check's cost is measured on the test PC (serve's totals print it).
 
 ## 3. The volume header and rollbacks
 
@@ -480,7 +480,7 @@ acknowledgements are slow.
 Writing the header marker after each batch, one small write instead of a
 NAS flush, would let writeback send again from the marker and drop the
 overlap verifies. But a marker written after a NAS crash that Windows hid
-could claim writes the NAS had lost, and a beast crash before the next
+could claim writes the NAS had lost, and a PC crash before the next
 check would then lose them for good. The copies forced no overlap
 verifies anyway.
 
@@ -557,7 +557,7 @@ point. Until Step 2 such TRIMs were only counted.
 - The crash simulator gains NAS hangs (requests block until released),
   NAS disk removal and return under a new handle, hidden NAS reboots (lose
   unflushed writes, keep the link up, change the connection identity), and
-  rollbacks (while beast is down, the NAS volume is replaced by an earlier
+  rollbacks (while the PC is down, the NAS volume is replaced by an earlier
   state of itself). It also interleaves, in random order, the NAS writes
   of the batches in flight, the steps of a running verify, and crashes.
   Its checks stay, plus: open refuses exactly when the log
@@ -570,7 +570,7 @@ point. Until Step 2 such TRIMs were only counted.
 - End-to-end tests of the commands against `serve`: a refused rollback,
   `cache-discard`, `cache-create --replace` with and without
   `--discard-unwritten`, and `image-release --force` after a lost cache.
-- Beast trials, one per step below.
+- Trials on the test PC, one per step below.
 
 ## Steps
 
@@ -599,7 +599,7 @@ point. Until Step 2 such TRIMs were only counted.
    `nasdisk stop` with a file open (refused, naming the program), then stop
    it after closing the file; start it again (warm) and read the files
    back; show a test alert; detach, empty the cache and read everything
-   back from the NAS. Then, with `-Reboot` and your OK, restart beast once:
+   back from the NAS. Then, with `-Reboot` and your OK, restart the PC once:
    a one-time task that runs at the next sign-in checks that the drive was
    dismounted at shutdown and served again at boot, warm, with a clean
    volume and every file intact, then removes the service. Run 1
@@ -617,7 +617,7 @@ point. Until Step 2 such TRIMs were only counted.
    2,080 MiB in 11.5 s and released the volume; after the cache was
    emptied every file read back intact from the NAS. One event per thing,
    and no box for the nearly full log. Run 3 (December 11, `edced5f`,
-   with `-Reboot`): 39 of 39 checks. Beast restarted with 915 MiB in the
+   with `-Reboot`): 39 of 39 checks. The PC restarted with 915 MiB in the
    log; at shutdown the service flushed, dismounted and logged the drive
    out in 5.3 s, and the volume came back clean (no unexpected-shutdown
    event, nothing for a repair to find). The service started 11 s after
@@ -626,7 +626,7 @@ point. Until Step 2 such TRIMs were only counted.
    had drained before the shutdown, so replay after a restart is covered
    by the kill test only. The run showed a warning at every boot while the
    service waited for its own NAS login, a fixed 20 s wait for a
-   persistent login beast does not have (most of the 33 s from boot to the
+   persistent login the PC does not have (most of the 33 s from boot to the
    drive), and a status file that kept naming the disk after a stop; all
    three fixed in `f1398de` (the NAS login above, and the status file's
    drive line is updated at a stop).
