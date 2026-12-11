@@ -1,0 +1,79 @@
+# Releasing
+
+Pushing a tag `vX.Y.Z` runs `.github/workflows/release.yml` on a GitHub
+Windows runner. It:
+
+1. checks that the tag matches `version` in `Cargo.toml`;
+2. runs the tests and builds `nasdisk.exe`;
+3. signs it with Azure Artifact Signing, timestamped, and checks the
+   signature;
+4. packages `nasdisk-vX.Y.Z-windows-x64.zip` (the program, README,
+   INSTALL.md, licences, changelog), the bare `nasdisk.exe`, its `.pdb` and
+   `SHA256SUMS.txt`, with a GitHub build provenance attestation;
+5. creates a **draft** release with those files.
+
+A maintainer then reads the draft, edits its notes and publishes it.
+
+## Making a release
+
+```
+# Cargo.toml: bump version; CHANGELOG.md: add the section. Merge to main.
+git tag -s vX.Y.Z -m "nasdisk vX.Y.Z"   # or -a if you do not sign tags
+git push origin vX.Y.Z
+```
+
+If the `release` environment requires a reviewer, approve the run in the
+Actions tab. Then publish the draft under Releases.
+
+## One-time setup
+
+The workflow signs in to Azure as an app registration that trusts only
+this repository's `release` environment (OpenID Connect; no secret is
+stored). Reference: [Microsoft: connect GitHub Actions to Azure with
+OIDC](https://learn.microsoft.com/azure/developer/github/connect-from-azure-openid-connect)
+and [the signing action's OIDC notes](https://github.com/Azure/artifact-signing-action/blob/main/docs/OIDC.md).
+
+### GitHub: the `release` environment
+
+Settings → Environments → New environment `release`:
+
+- Deployment branches and tags: **Selected branches and tags**, add the
+  tag rule `v*`.
+- Required reviewers: yourself (recommended: nothing is signed without
+  your click).
+
+### Azure: an app registration for GitHub
+
+1. Microsoft Entra ID → App registrations → New registration, name
+   `nasdisk-github-release`, single tenant. Note its **Application
+   (client) ID** and **Directory (tenant) ID**.
+2. In it: Certificates & secrets → Federated credentials → Add credential
+   → *GitHub Actions deploying Azure resources*:
+   - Organization: the repository's owner; Repository: `nasdisk`
+   - Entity type: **Environment**, name `release`
+   - (Subject shown: `repo:<owner>/nasdisk:environment:release`)
+3. On the Artifact Signing account (resource group, then the account) →
+   Access control (IAM) → Add role assignment → **Artifact Signing
+   Certificate Profile Signer** → select the app `nasdisk-github-release`.
+   Give it no other role.
+
+### GitHub: secrets
+
+In the `release` environment (not the repository, so other workflows
+cannot read them), add:
+
+| Secret | Value |
+| --- | --- |
+| `AZURE_CLIENT_ID` | the app's Application (client) ID |
+| `AZURE_TENANT_ID` | the Directory (tenant) ID |
+| `AZURE_SUBSCRIPTION_ID` | the subscription that holds the signing account |
+
+The signing endpoint, account and certificate profile names are in the
+workflow's `env` block.
+
+## Checking a release
+
+```
+gh attestation verify nasdisk.exe --repo ZaidQureshi/nasdisk
+Get-AuthenticodeSignature nasdisk.exe
+```

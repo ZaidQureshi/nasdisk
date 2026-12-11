@@ -1,0 +1,4 @@
+/target
+*.swp
+scripts/trial.local.psd1
+tools/

@@ -1,0 +1,12 @@
+[package]
+name = "nasdisk"
+description = "SSD-cached network disk for Windows, backed by a TrueNAS zvol"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+iscsi-target = { path = "../iscsi-target" }
+nasdisk-engine = { path = "../nasdisk-engine" }

@@ -1,0 +1,343 @@
+//! nasdisk: an SSD-cached network disk for Windows, backed by a TrueNAS zvol.
+//!
+//! `serve` attaches the NAS volume (an iSCSI disk from TrueNAS) and a cache
+//! file or partition on a local SSD, and serves the cached disk to the
+//! Windows inbox iSCSI initiator over the loopback address. The setup
+//! commands create the cache, format the volume and make the CHAP secret.
+//! `ram-target` and `probe-flush` measure the loopback path and a disk's
+//! flush behaviour,
+//! `bench-read` measures reads from the cache file alone, and `read-tree`
+//! times parallel reads of a folder's files.
+
+mod admin;
+mod bench;
+mod config;
+mod device;
+#[cfg(windows)]
+mod drive;
+mod events;
+mod lock;
+mod nas;
+mod probe;
+mod ramdisk;
+mod readtree;
+mod serve;
+#[cfg(windows)]
+mod service;
+mod shutdown;
+mod status;
+
+use iscsi_target::params::Prefs;
+use iscsi_target::{info, logging, Target, TargetConfig};
+use ramdisk::RamDisk;
+use std::net::TcpListener;
+use std::process::ExitCode;
+use std::sync::Arc;
+
+const USAGE: &str = "\
+Usage: nasdisk <command> [options]
+
+Commands:
+  serve          Serve the cached disk over iSCSI until stopped (Ctrl+C,
+                 or nasdisk stop)
+  service        install, uninstall or start the Windows service that
+                 serves the disk from boot, or test-alert (Windows)
+  stop           Stop the service, or a running serve, and wait until it
+                 has stopped; refused while a program has the drive open
+                 (Windows)
+  detach         Have the service log the drive out, write everything
+                 back to the NAS, release the volume and stop (Windows)
+  status         Show what serve or the service is doing
+  cache-create   Create the cache file and initialize it
+  cache-info     Show the cache's state
+  cache-discard  Empty the cache, dropping writes its write log has not yet
+                 written back (for a volume rolled back on the NAS)
+  image-format   Format the NAS volume for nasdisk (DESTROYS ITS DATA)
+  image-info     Show the NAS volume's header
+  image-release  Untie the volume from a lost cache's write log
+  chap-create    Write a new random CHAP secret for the loopback login
+  list-disks     List the disks Windows sees, with their serial numbers
+  ram-target     Serve a RAM disk over iSCSI (to benchmark the loopback
+                 path; no authentication)
+  probe-flush    Show a raw disk's cache settings, then time writes with and
+                 without flushes (Windows only; DESTROYS DATA in the range
+                 it writes)
+  bench-read     Time random reads from a file the way serve reads its
+                 cache file (only reads)
+  read-tree      Time reading every file under a folder with several
+                 threads, as a game loads its files (only reads)
+
+All commands but list-disks, ram-target, probe-flush, bench-read and
+read-tree need --config FILE (or -c FILE), the configuration file. Example:
+
+  nas_serial = 0123456789abcdef    # the NAS volume's SCSI serial number
+  cache_path = C:\\ProgramData\\nasdisk\\cache.bin
+  cache_size = 48G
+  name = steam
+  chap_secret_file = C:\\ProgramData\\nasdisk\\loopback-chap.txt
+
+Other settings: nas_path and nas_sector (a file instead of a disk, for
+tests), listen (default 127.0.0.1:3260), iqn, chap_user (default nasdisk),
+allowed_pids (default 4 on Windows; any turns the connection check off),
+allowed_services (default MSiSCSI on Windows: the initiator's service,
+whose process opens its connections), workers (8 threads for reads and 8
+for the other disk commands), io (overlapped, or handles: how the NAS disk
+and the cache file are read and written on Windows), handles (16, only
+with io = handles), fetch_unit (64K), stats_interval (60 seconds),
+warm_start (yes), log_size (0: the size of
+the write log cache-create makes; 0 makes a write-through cache, where
+writes go straight to the NAS), nas_wait (15: seconds a request that
+needs the NAS waits for it before Windows is told to retry, at most 20),
+nas_fail_fast (120: seconds without the NAS after which such requests
+fail at once), status_path and log_path (default NAME.status and
+NAME.log beside the configuration file: the status file, and the
+service's log), and nas_target, nas_portal (address[:port]),
+nas_chap_user and nas_chap_secret_file: the NAS login the service makes
+when Windows has no session to the NAS. Relative paths are relative to
+the configuration file's folder.
+
+serve options:
+  --login               Log the initiator in to the disk once it is
+                        served, and out before stopping, as the service
+                        does (Windows)
+
+  -v, --verbose         More logging (repeat for protocol traces)
+  -q, --quiet           Warnings and errors only
+
+service install options:
+  --start               Start the service once installed
+service start options:
+  --wait SECONDS        How long to wait for the drive (default 180)
+
+cache-create options:
+  --size SIZE           Cache size (default: cache_size)
+  --log-size SIZE       Write log size, at least 64M, or 0 for a
+                        write-through cache (default: log_size). With a
+                        log, writes complete once the cache file has them
+                        and reach the NAS in the background.
+  --replace             Replace an existing cache file (its cached data is
+                        lost; refused while its write log holds writes the
+                        NAS lacks)
+  --discard-unwritten   With --replace: drop those writes too
+
+cache-discard options:
+  --yes                 Required: confirms that the cache's contents, and
+                        writes not yet written back, may be dropped
+
+image-release options:
+  --force               Required: confirms that writes only the cache's
+                        write log holds may be lost
+
+image-format options:
+  --yes-destroy-data    Required: confirms that the volume may be wiped
+  --size SIZE           Virtual disk size (default: as large as the volume)
+  --label TEXT          A label stored in the header
+  --no-discard          Do not trim the whole volume first
+
+image-format and image-info also take --any-bus, which allows a disk that
+is not an iSCSI disk.
+
+ram-target options:
+  --listen ADDR         Address to listen on (default 127.0.0.1:3260)
+  --size SIZE           RAM disk size, e.g. 8G (default 8G; memory is used
+                        only as blocks are written)
+  --iqn IQN             Target name (default iqn.2026-12.local.nasdisk:ramdisk)
+  --max-recv-data SIZE  Largest data segment we accept (default 256K)
+  --first-burst SIZE    Largest unsolicited write burst (default 256K)
+  --max-burst SIZE      Largest solicited burst (default 16M - 1K)
+  --queue-depth N       Commands the initiator may have queued (default 128)
+  --workers N           Threads that execute reads, and as many again for
+                        the other disk commands (default 8; 0 runs them on
+                        the connection's reading thread)
+  --prefault            Allocate all RAM disk memory at start (for benchmarks)
+  -v, --verbose         More logging (repeat for protocol traces)
+  -q, --quiet           Warnings and errors only
+
+bench-read FILE options:
+  --threads N           Threads reading at once (default 8, as serve's
+                        read workers)
+  --mode MODE           handles, overlapped or both (default both; see io)
+  --handles N           Handles for --mode handles (default 16)
+  --block SIZE          Read size (default 4K)
+  --span SIZE           Read within the first SIZE bytes (default 2G)
+  --seconds N           Seconds per mode, after 1 s of warm-up (default 10)
+  --aligned             Read into 4 KiB-aligned buffers (by default the
+                        buffers are unaligned and copied, as in serve)
+
+read-tree FOLDER... options:
+  --threads N           Files read at once (default 8)
+  --block SIZE          Read size (default 1M)
+  --unbuffered          Bypass the Windows file cache, so every run reads
+                        the drive (Windows only)
+
+probe-flush options (all but --count and --offset are required):
+  --disk N              Physical disk number (\\\\.\\PhysicalDriveN)
+  --expect-size BYTES   Refuse to run unless the disk has exactly this size
+  --mode MODE           write, flush (write then FlushFileBuffers),
+                        write-through (FILE_FLAG_WRITE_THROUGH), or
+                        scsi-sync (write then SYNCHRONIZE CACHE sent
+                        straight to the disk)
+  --count N             Writes to time (default 200)
+  --offset SIZE         Where the 4 KiB writes start, 64 KiB apart
+                        (default 1G)
+
+  -V, --version         Print the version
+  -h, --help            Print this help
+";
+
+fn main() -> ExitCode {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let result = match args.first().map(String::as_str) {
+        Some("serve") => serve::serve(&args[1..]),
+        Some("stop") => serve::stop(&args[1..]),
+        Some("status") => status::status(&args[1..]),
+        #[cfg(windows)]
+        Some("service") => service::command(&args[1..]),
+        #[cfg(windows)]
+        Some("service-run") => service::run(&args[1..]),
+        #[cfg(windows)]
+        Some("detach") => service::detach(&args[1..]),
+        #[cfg(not(windows))]
+        Some("service" | "service-run" | "detach") => Err("the service works on Windows only".into()),
+        Some("cache-create") => admin::cache_create(&args[1..]),
+        Some("cache-info") => admin::cache_info(&args[1..]),
+        Some("cache-discard") => admin::cache_discard(&args[1..]),
+        Some("image-release") => admin::image_release(&args[1..]),
+        Some("image-format") => admin::image_format(&args[1..]),
+        Some("image-info") => admin::image_info(&args[1..]),
+        Some("chap-create") => admin::chap_create(&args[1..]),
+        Some("list-disks") => admin::list_disks(&args[1..]),
+        // spike-target: its name in 0.1.0 and earlier.
+        Some("ram-target" | "spike-target") => ram_target(&args[1..]),
+        Some("probe-flush") => probe::probe_flush(&args[1..]),
+        Some("bench-read") => bench::bench_read(&args[1..]),
+        Some("read-tree") => readtree::read_tree(&args[1..]),
+        Some("-V") | Some("--version") => {
+            println!("nasdisk {}", env!("CARGO_PKG_VERSION"));
+            Ok(())
+        }
+        Some("-h") | Some("--help") | None => {
+            print!("{USAGE}");
+            Ok(())
+        }
+        Some(other) => Err(format!("unknown command {other:?}\n\n{USAGE}")),
+    };
+    match result {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(e) => {
+            eprintln!("nasdisk: {e}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+/// Parses sizes such as `4096`, `256K`, `16M`, `8G` or `2TiB` (powers of 2).
+pub(crate) fn parse_size(s: &str) -> Result<u64, String> {
+    let s = s.trim();
+    let split = s.find(|c: char| c.is_ascii_alphabetic()).unwrap_or(s.len());
+    let (num, unit) = s.split_at(split);
+    let mult: u64 = match unit.to_ascii_lowercase().as_str() {
+        "" | "b" => 1,
+        "k" | "kb" | "kib" => 1 << 10,
+        "m" | "mb" | "mib" => 1 << 20,
+        "g" | "gb" | "gib" => 1 << 30,
+        "t" | "tb" | "tib" => 1 << 40,
+        _ => return Err(format!("unknown size unit in {s:?}")),
+    };
+    let n: u64 = num.trim().parse().map_err(|_| format!("bad size {s:?}"))?;
+    n.checked_mul(mult).ok_or_else(|| format!("size {s:?} is too large"))
+}
+
+pub(crate) fn value<'a>(it: &mut std::slice::Iter<'a, String>, name: &str) -> Result<&'a str, String> {
+    it.next().map(String::as_str).ok_or_else(|| format!("{name} needs a value"))
+}
+
+fn segment_size(s: &str, name: &str) -> Result<u32, String> {
+    let n = parse_size(s)?;
+    if !(512..=16_777_215).contains(&n) {
+        return Err(format!("{name} must be between 512 and 16777215 bytes"));
+    }
+    Ok(n as u32)
+}
+
+fn ram_target(args: &[String]) -> Result<(), String> {
+    let mut listen = "127.0.0.1:3260".to_string();
+    let mut size: u64 = 8 << 30;
+    let mut iqn = "iqn.2026-12.local.nasdisk:ramdisk".to_string();
+    let mut prefs = Prefs::default();
+    let mut window: u32 = 128;
+    let mut workers: usize = 8;
+    let mut prefault = false;
+    let mut level = logging::INFO;
+
+    let mut it = args.iter();
+    while let Some(a) = it.next() {
+        match a.as_str() {
+            "--listen" => listen = value(&mut it, a)?.to_string(),
+            "--size" => size = parse_size(value(&mut it, a)?)?,
+            "--iqn" => iqn = value(&mut it, a)?.to_string(),
+            "--max-recv-data" => prefs.max_recv_data_segment_length = segment_size(value(&mut it, a)?, a)?,
+            "--first-burst" => prefs.first_burst_length = segment_size(value(&mut it, a)?, a)?,
+            "--max-burst" => prefs.max_burst_length = segment_size(value(&mut it, a)?, a)?,
+            "--queue-depth" => {
+                window = value(&mut it, a)?.parse().map_err(|_| "--queue-depth needs a number".to_string())?;
+                if !(1..=4096).contains(&window) {
+                    return Err("--queue-depth must be between 1 and 4096".into());
+                }
+            }
+            "--workers" => {
+                workers = value(&mut it, a)?.parse().map_err(|_| "--workers needs a number".to_string())?;
+                if workers > 256 {
+                    return Err("--workers must be between 0 and 256".into());
+                }
+            }
+            "--prefault" => prefault = true,
+            "-v" | "--verbose" => level = (level + 1).min(logging::TRACE),
+            "-vv" => level = logging::TRACE,
+            "-q" | "--quiet" => level = logging::WARN,
+            _ => return Err(format!("unknown option {a:?}\n\n{USAGE}")),
+        }
+    }
+    if size < 1 << 20 {
+        return Err("--size must be at least 1M".into());
+    }
+    logging::set_level(level);
+
+    let dev = Arc::new(RamDisk::new(size, 512, 3));
+    if prefault {
+        let t = std::time::Instant::now();
+        dev.prefault();
+        info!("allocated {} MiB of RAM disk memory in {:.1} s", size >> 20, t.elapsed().as_secs_f64());
+    }
+    let mut cfg = TargetConfig::new(iqn, "NASDISKRAM0001");
+    cfg.alias = Some("nasdisk ramdisk".into());
+    cfg.product = "nasdisk ramdisk".into();
+    cfg.prefs = prefs;
+    cfg.cmd_window = window;
+    cfg.workers = workers;
+    let target = Target::new(cfg, dev);
+
+    let listener = TcpListener::bind(&listen).map_err(|e| format!("cannot listen on {listen}: {e}"))?;
+    info!(
+        "nasdisk {} RAM disk target {} serving a {} MiB RAM disk on {}",
+        env!("CARGO_PKG_VERSION"),
+        target.config.iqn,
+        size >> 20,
+        listen
+    );
+    iscsi_target::serve(listener, target).map_err(|e| e.to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::parse_size;
+
+    #[test]
+    fn sizes() {
+        assert_eq!(parse_size("4096").unwrap(), 4096);
+        assert_eq!(parse_size("256K").unwrap(), 256 << 10);
+        assert_eq!(parse_size("8G").unwrap(), 8 << 30);
+        assert_eq!(parse_size("2TiB").unwrap(), 2 << 40);
+        assert!(parse_size("5X").is_err());
+    }
+}
