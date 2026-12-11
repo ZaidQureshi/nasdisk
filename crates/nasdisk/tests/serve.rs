@@ -47,6 +47,11 @@ struct Env {
 
 impl Env {
     fn new(name: &str) -> Env {
+        Self::with_log(name, 0)
+    }
+
+    /// With `log_mib` > 0, a write-back cache with a write log that size.
+    fn with_log(name: &str, log_mib: u64) -> Env {
         let dir = std::env::temp_dir().join(format!("nasdisk-e2e-{name}-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
@@ -55,6 +60,10 @@ impl Env {
         let addr: SocketAddr = format!("127.0.0.1:{}", free_port()).parse().unwrap();
         let conf = dir.join("nasdisk.conf");
         Self::write_conf(&conf, &dir, &nas, addr);
+        if log_mib > 0 {
+            let text = fs::read_to_string(&conf).unwrap().replace("cache_size = 64M", "cache_size = 160M");
+            fs::write(&conf, format!("{text}log_size = {log_mib}M\n")).unwrap();
+        }
         let c = conf.to_str().unwrap();
         nasdisk_ok(&["chap-create", "-c", c]);
         nasdisk_ok(&["cache-create", "-c", c]);
@@ -309,6 +318,76 @@ fn data_survives_clean_restarts_and_kills() {
     ini.logout().unwrap();
     server.stop();
     model.verify_nas_file(&env.nas);
+}
+
+/// Waits until a statistics line says the write log is empty.
+fn wait_written_back(server: &Server) {
+    let t = Instant::now();
+    loop {
+        let log = server.log();
+        if log.lines().rev().find(|l| l.contains(" used (")).is_some_and(|l| l.contains("; log 0.0 MiB of ")) {
+            return;
+        }
+        assert!(t.elapsed() < Duration::from_secs(30), "writeback did not finish:\n{log}");
+        std::thread::sleep(Duration::from_millis(100));
+    }
+}
+
+fn image_dirty(env: &Env) -> bool {
+    let out = nasdisk_ok(&["image-info", "-c", env.conf.to_str().unwrap()]);
+    out.lines().any(|l| l.starts_with("dirty:") && l.ends_with("true"))
+}
+
+#[test]
+fn write_back_data_survives_clean_restarts_and_kills() {
+    let env = Env::with_log("write-back", 64);
+    let info = nasdisk_ok(&["cache-info", "-c", env.conf.to_str().unwrap()]);
+    assert!(info.contains("write-back, 64.0 MiB write log"), "{info}");
+    let mut model = Model::new();
+    let mut rng = Rng(0x2545_f491_4f6c_dd1d);
+
+    // 1. Writes go to the log; writeback copies them to the NAS.
+    let server = env.start();
+    let log = server.log();
+    assert!(log.contains("write-back: 64.0 MiB write log; 0 records"), "{log}");
+    let mut ini = env.login();
+    random_io(&mut ini, &mut model, &mut rng, 600);
+    model.verify_all(&mut ini, "first run");
+    wait_written_back(&server);
+    ini.logout().unwrap();
+    let log = server.stop();
+    assert!(log.contains("closed: the cache map was saved"), "{log}");
+    assert!(!log.contains("ERRORS"), "{log}");
+    assert!(!log.contains("not yet on the NAS"), "{log}");
+    model.verify_nas_file(&env.nas);
+    assert!(!image_dirty(&env), "an empty log releases the volume at close");
+
+    // 2. Killed with data in the log: the next start replays it.
+    let server = env.start();
+    let mut ini = env.login();
+    random_io(&mut ini, &mut model, &mut rng, 400);
+    drop(ini);
+    server.kill();
+    assert!(image_dirty(&env), "the volume stays tied to the cache while its log holds data");
+    let server = env.start();
+    let log = server.log();
+    assert!(log.contains("cold start: the cache was not closed cleanly"), "{log}");
+    let mut ini = env.login();
+    model.verify_all(&mut ini, "after a kill");
+    random_io(&mut ini, &mut model, &mut rng, 200);
+    model.verify_all(&mut ini, "after more I/O");
+    wait_written_back(&server);
+    ini.logout().unwrap();
+    server.stop();
+    model.verify_nas_file(&env.nas);
+
+    // 3. Warm start: the saved map is loaded and reads hit the SSD.
+    let server = env.start();
+    assert!(server.log().contains("warm start: "), "{}", server.log());
+    let mut ini = env.login();
+    model.verify_all(&mut ini, "after a clean restart");
+    ini.logout().unwrap();
+    server.stop();
 }
 
 #[test]

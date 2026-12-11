@@ -5,7 +5,7 @@ use crate::config::{Config, NasSource};
 use crate::lock;
 use crate::{parse_size, value};
 use nasdisk_engine::format::{self, ImageState};
-use nasdisk_engine::{create_cache, format_image, FileStorage, ImageParams, Storage, Uuid};
+use nasdisk_engine::{create_cache_with_log, format_image, FileStorage, ImageParams, Storage, Uuid};
 use std::path::Path;
 use std::sync::Arc;
 
@@ -234,10 +234,11 @@ pub fn image_info(args: &[String]) -> Result<(), String> {
 }
 
 pub fn cache_create(args: &[String]) -> Result<(), String> {
-    let (mut size, mut replace) = (None, false);
+    let (mut size, mut log_size, mut replace) = (None, None, false);
     let cfg = parse_args(args, |a, it| {
         match a {
             "--size" => size = Some(parse_size(value(it, a)?)?),
+            "--log-size" => log_size = Some(parse_size(value(it, a)?)?),
             "--replace" => replace = true,
             _ => return Ok(false),
         }
@@ -247,6 +248,19 @@ pub fn cache_create(args: &[String]) -> Result<(), String> {
     let size = size / (1 << 20) * (1 << 20);
     if size < 64 << 20 {
         return Err("the cache must be at least 64 MiB".into());
+    }
+    let log_size = log_size.unwrap_or(cfg.log_size);
+    if log_size != 0 {
+        if log_size % (1 << 20) != 0 || log_size < format::SUGGESTED_MIN_LOG_SIZE {
+            return Err("the write log must be a whole number of MiB, at least 64M (or 0: write-through)".into());
+        }
+        if format::Layout::compute_with_log(size, log_size).map_or(true, |l| l.slots * format::LINE_SIZE < log_size) {
+            return Err(format!(
+                "a {} write log leaves too little of a {} cache for cached data",
+                fmt_size(log_size),
+                fmt_size(size)
+            ));
+        }
     }
     let path = &cfg.cache_path;
     if path.exists() {
@@ -286,12 +300,18 @@ pub fn cache_create(args: &[String]) -> Result<(), String> {
         println!("Created {} ({}).", path.display(), fmt_size(size));
     }
     let ssd = open_cache(&cfg)?;
-    let sb = create_cache(&*ssd, random_uuid()?).map_err(|e| format!("cannot initialize the cache: {e}"))?;
+    let sb = create_cache_with_log(&*ssd, random_uuid()?, log_size)
+        .map_err(|e| format!("cannot initialize the cache: {e}"))?;
     println!(
-        "Cache {}: {} slots of 256 KiB ({} of cached data).",
+        "Cache {}: {} slots of 256 KiB ({} of cached data), {}.",
         sb.cache_uuid,
         sb.layout.slots,
-        fmt_size(sb.layout.slots * format::LINE_SIZE)
+        fmt_size(sb.layout.slots * format::LINE_SIZE),
+        if log_size == 0 {
+            "write-through (no write log)".to_string()
+        } else {
+            format!("write-back with a {} write log", fmt_size(log_size))
+        }
     );
     Ok(())
 }
@@ -312,6 +332,22 @@ pub fn cache_info(args: &[String]) -> Result<(), String> {
     );
     println!("volume:        {}", if sb.image_uuid.is_nil() { "none yet".into() } else { sb.image_uuid.to_string() });
     println!("slots:         {} of 256 KiB ({})", l.slots, fmt_size(l.slots * format::LINE_SIZE));
+    if l.log_size == 0 {
+        println!("writes:        write-through (no write log)");
+    } else {
+        println!("writes:        write-back, {} write log", fmt_size(l.log_size));
+        println!(
+            "log:           written back up to {} (record {}); {}",
+            sb.log_tail,
+            sb.log_tail_seq,
+            if sb.state == format::STATE_CLEAN {
+                format!("{} not yet written back at the last close", fmt_size(sb.log_head - sb.log_tail))
+            } else {
+                "records after it are replayed at the next start".to_string()
+            }
+        );
+        println!("starts:        {}", sb.boot);
+    }
     println!(
         "saved map:     {}",
         if sb.checkpoint_copy == format::NO_CHECKPOINT {

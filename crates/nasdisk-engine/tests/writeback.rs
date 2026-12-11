@@ -1,0 +1,508 @@
+//! Write-back tests with writeback running in the background: concurrent
+//! I/O, a full log, restarts, power loss on the cache device, NAS and cache
+//! device errors, and who may attach a volume. The crash simulator in
+//! `src/sim.rs` covers crashes at every single I/O.
+
+use nasdisk_engine::format::{self, ImageState, IMAGE_DATA_OFFSET, IMAGE_DIRTY};
+use nasdisk_engine::storage::{MemStorage, Storage};
+use nasdisk_engine::{
+    create_cache, create_cache_with_log, format_image, Engine, ImageParams, OpenReport, Options, Step, Uuid,
+};
+use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
+use std::sync::Arc;
+use std::thread::{self, JoinHandle};
+use std::time::{Duration, Instant};
+
+const MIB: u64 = 1 << 20;
+
+/// xorshift64*.
+struct Rng(u64);
+
+impl Rng {
+    fn next(&mut self) -> u64 {
+        let mut x = self.0;
+        x ^= x >> 12;
+        x ^= x << 25;
+        x ^= x >> 27;
+        self.0 = x;
+        x.wrapping_mul(0x2545_f491_4f6c_dd1d)
+    }
+
+    fn below(&mut self, n: u64) -> u64 {
+        self.next() % n
+    }
+
+    fn fill(&mut self, b: &mut [u8]) {
+        for c in b.chunks_mut(8) {
+            let v = self.next().to_le_bytes();
+            c.copy_from_slice(&v[..c.len()]);
+        }
+    }
+}
+
+/// A formatted NAS volume of `virtual_mib` MiB and a cache device of
+/// `cache_mib` MiB with a write log of `log_mib` MiB.
+fn setup(virtual_mib: u64, cache_mib: u64, log_mib: u64, ssd: MemStorage) -> (Arc<MemStorage>, Arc<MemStorage>) {
+    let nas = Arc::new(MemStorage::new(IMAGE_DATA_OFFSET + virtual_mib * MIB, 4096));
+    let p =
+        ImageParams { image_uuid: Uuid::from_random([7; 16]), virtual_size: None, label: "wb".into(), discard: false };
+    format_image(&*nas, &p).unwrap();
+    assert_eq!(ssd.size(), cache_mib * MIB);
+    create_cache_with_log(&ssd, Uuid::from_random([9; 16]), log_mib * MIB).unwrap();
+    ssd.flush().unwrap();
+    (nas, Arc::new(ssd))
+}
+
+/// Writeback timers short enough for tests.
+fn fast() -> Options {
+    Options {
+        verify_interval: Duration::from_millis(20),
+        idle_verify: Duration::from_millis(2),
+        writeback_flush_interval: Duration::from_millis(1),
+        ..Options::default()
+    }
+}
+
+fn open_with(nas: &Arc<MemStorage>, ssd: &Arc<MemStorage>, opts: Options) -> (Arc<Engine>, OpenReport) {
+    let (e, rep) = Engine::open(nas.clone() as Arc<dyn Storage>, ssd.clone() as Arc<dyn Storage>, opts).unwrap();
+    assert!(rep.write_back && e.write_back());
+    (Arc::new(e), rep)
+}
+
+fn open(nas: &Arc<MemStorage>, ssd: &Arc<MemStorage>) -> (Arc<Engine>, OpenReport) {
+    open_with(nas, ssd, fast())
+}
+
+fn nas_contents(nas: &MemStorage, size: u64) -> Vec<u8> {
+    let mut b = vec![0u8; size as usize];
+    nas.read_at(IMAGE_DATA_OFFSET, &mut b).unwrap();
+    b
+}
+
+fn image_dirty(nas: &MemStorage) -> bool {
+    match format::read_image(nas).unwrap() {
+        ImageState::Formatted { header, .. } => header.flags & IMAGE_DIRTY != 0,
+        ImageState::Blank => panic!("blank volume"),
+    }
+}
+
+fn verify_all(e: &Engine, model: &[u8]) {
+    let mut off = 0usize;
+    let mut i = 0;
+    while off < model.len() {
+        let len = [512 * 3, 4096, 64 << 10, 300 * 512, 1 << 20][i % 5].min(model.len() - off);
+        let mut b = vec![0u8; len];
+        e.read(off as u64, &mut b).unwrap();
+        assert!(b == model[off..off + len], "mismatch in {len} bytes at {off}");
+        off += len;
+        i += 1;
+    }
+}
+
+fn random_range(rng: &mut Rng, size: u64) -> (u64, u64) {
+    let len = match rng.below(6) {
+        0 => 512,
+        1 => 4096,
+        2 => 64 << 10,
+        3 => 256 << 10,
+        4 => (1 + rng.below(2048)) * 512,
+        _ => (1 + rng.below(16)) * 4096,
+    };
+    let len = len.min(size);
+    let off = if rng.below(2) == 0 {
+        rng.below((size - len) / 4096 + 1) * 4096
+    } else {
+        rng.below((size - len) / 512 + 1) * 512
+    };
+    (off, len)
+}
+
+/// A test thread calling `writeback_step` until stopped, so that a test can
+/// stop writeback before simulating a crash.
+struct Driver {
+    stop: Arc<AtomicBool>,
+    handle: Option<JoinHandle<()>>,
+}
+
+impl Driver {
+    fn start(e: &Arc<Engine>) -> Driver {
+        let (e, stop) = (e.clone(), Arc::new(AtomicBool::new(false)));
+        let s = stop.clone();
+        let handle = thread::spawn(move || {
+            while !s.load(SeqCst) {
+                match e.writeback_step() {
+                    Ok(Step::Sent | Step::Flushed | Step::Verified) => {}
+                    _ => thread::sleep(Duration::from_millis(1)),
+                }
+            }
+        });
+        Driver { stop, handle: Some(handle) }
+    }
+
+    fn stop(mut self) {
+        self.stop.store(true, SeqCst);
+        self.handle.take().unwrap().join().unwrap();
+    }
+}
+
+/// Waits until writeback has sent and verified everything.
+fn wait_written_back(e: &Engine, limit: Duration) {
+    let t0 = Instant::now();
+    loop {
+        let log = e.stats().log;
+        if log.unsent == 0 && log.unverified == 0 && log.dirty_bytes == 0 {
+            return;
+        }
+        assert!(t0.elapsed() < limit, "writeback did not finish: {log:?}");
+        thread::sleep(Duration::from_millis(5));
+    }
+}
+
+#[test]
+fn random_operations_with_writeback_running_match_a_model_across_restarts() {
+    let size = 16 * MIB;
+    let (nas, ssd) = setup(16, 8, 2, MemStorage::new(8 * MIB, 4096));
+    let mut model = vec![0u8; size as usize];
+    let mut rng = Rng(0x5eed_0bad_cafe_f00d);
+    let (mut e, _) = open(&nas, &ssd);
+    e.start_writeback().unwrap();
+    for op in 1..=3000u32 {
+        let (off, len) = random_range(&mut rng, size);
+        let r = off as usize..(off + len) as usize;
+        match rng.below(10) {
+            0..=3 => {
+                let mut b = vec![0u8; len as usize];
+                e.read(off, &mut b).unwrap();
+                assert!(b == model[r], "read of {len} at {off} differs (op {op})");
+            }
+            4..=7 => {
+                let mut b = vec![0u8; len as usize];
+                rng.fill(&mut b);
+                e.write(off, &b, rng.below(10) == 0).unwrap();
+                model[r].copy_from_slice(&b);
+            }
+            // Write-back TRIMs read as zeros, to the byte.
+            8 => {
+                e.unmap(off, len).unwrap();
+                model[r].fill(0);
+            }
+            _ => e.flush().unwrap(),
+        }
+        if op % 600 == 0 && op < 3000 {
+            e.close().unwrap();
+            let (e2, rep) = open(&nas, &ssd);
+            assert!(rep.warm, "{}", rep.cold_reason);
+            e = e2;
+            verify_all(&e, &model);
+            e.start_writeback().unwrap();
+        }
+    }
+    verify_all(&e, &model);
+    e.drain().unwrap();
+    assert!(nas_contents(&nas, size) == model, "the NAS differs after writing everything back");
+    let st = e.stats();
+    assert!(st.wb_batches > 0 && st.wb_verifies > 0 && st.log_flushes > 0, "{st:?}");
+    assert_eq!((st.log.unsent, st.log.unverified, st.log.dirty_bytes), (0, 0, 0), "{:?}", st.log);
+    e.close().unwrap();
+    assert!(!image_dirty(&nas), "a close with an empty log releases the volume");
+}
+
+#[test]
+fn concurrent_io_with_a_tiny_log_survives_a_crash() {
+    const THREADS: usize = 8;
+    let size = 4 * MIB;
+    let (nas, ssd) = setup(4, 6, 1, MemStorage::new(6 * MIB, 4096));
+    nas.set_delay(Duration::from_micros(20));
+    let opts = Options { writeback_parallel: 8, ..fast() };
+    let (e, _) = open_with(&nas, &ssd, opts.clone());
+    let driver = Driver::start(&e);
+    let blocks = (size / 4096) as usize;
+    // Thread t owns the 4 KiB blocks whose index is t modulo THREADS, so
+    // neighbours share fetch units, lines, records and batches.
+    let handles: Vec<_> = (0..THREADS)
+        .map(|t| {
+            let e = e.clone();
+            thread::spawn(move || {
+                let mut rng = Rng(0x9e37_79b9_7f4a_7c15 ^ ((t as u64 + 1) * 0x1000_0001));
+                let mine: Vec<usize> = (0..blocks).filter(|b| b % THREADS == t).collect();
+                let mut model: Vec<u64> = vec![0; mine.len()];
+                let expect = |v: u64| -> Vec<u8> {
+                    let mut b = vec![0u8; 4096];
+                    if v != 0 {
+                        for c in b.chunks_mut(8) {
+                            c.copy_from_slice(&v.to_le_bytes());
+                        }
+                    }
+                    b
+                };
+                for i in 0..3000u64 {
+                    let k = rng.below(mine.len() as u64) as usize;
+                    let blk = mine[k] as u64;
+                    match rng.below(20) {
+                        0..=7 => {
+                            let v = ((t as u64) << 48) | (i + 1);
+                            e.write(blk * 4096, &expect(v), rng.below(50) == 0).unwrap();
+                            model[k] = v;
+                        }
+                        8 => {
+                            e.unmap(blk * 4096, 4096).unwrap();
+                            model[k] = 0;
+                        }
+                        9 => e.flush().unwrap(),
+                        10..=15 => {
+                            let mut b = vec![0u8; 4096];
+                            e.read(blk * 4096, &mut b).unwrap();
+                            assert!(b == expect(model[k]), "thread {t} block {blk} is stale");
+                        }
+                        _ => {
+                            let len = (1 + rng.below(64)) * 4096;
+                            let off = rng.below((size - len) / 4096 + 1) * 4096;
+                            let mut b = vec![0u8; len as usize];
+                            e.read(off, &mut b).unwrap();
+                            for (j, &mb) in mine.iter().enumerate() {
+                                let o = mb as u64 * 4096;
+                                if o >= off && o < off + len {
+                                    let s = (o - off) as usize;
+                                    assert!(b[s..s + 4096] == expect(model[j]), "thread {t} block {mb} is stale");
+                                }
+                            }
+                        }
+                    }
+                }
+                (mine, model)
+            })
+        })
+        .collect();
+    let mut model = vec![0u8; size as usize];
+    for h in handles {
+        let (mine, vals) = h.join().unwrap();
+        for (blk, v) in mine.into_iter().zip(vals) {
+            if v != 0 {
+                for c in model[blk * 4096..(blk + 1) * 4096].chunks_mut(8) {
+                    c.copy_from_slice(&v.to_le_bytes());
+                }
+            }
+        }
+    }
+    nas.set_delay(Duration::ZERO);
+    verify_all(&e, &model);
+    let st = e.stats();
+    assert!(st.log_waits > 0, "a 1 MiB log must have filled up: {st:?}");
+    // A crash: writeback stops, no close. The cache device keeps every
+    // write it acknowledged, so nothing is lost.
+    driver.stop();
+    drop(e);
+    let (e, rep) = open_with(&nas, &ssd, opts);
+    assert!(!rep.warm);
+    verify_all(&e, &model);
+    e.drain().unwrap();
+    assert!(nas_contents(&nas, size) == model);
+    e.close().unwrap();
+}
+
+#[test]
+fn writes_wait_for_log_space_and_all_reach_the_nas() {
+    let size = 8 * MIB;
+    let (nas, ssd) = setup(8, 6, 1, MemStorage::new(6 * MIB, 4096));
+    nas.set_delay(Duration::from_micros(50));
+    let (e, _) = open(&nas, &ssd);
+    e.start_writeback().unwrap();
+    let mut model = vec![0u8; size as usize];
+    let mut rng = Rng(77);
+    // 32 MiB through a 1 MiB log, in writes larger than a record may be.
+    for _ in 0..64 {
+        let len = 512 << 10;
+        let off = rng.below((size - len) / 4096 + 1) * 4096;
+        let mut b = vec![0u8; len as usize];
+        rng.fill(&mut b);
+        e.write(off, &b, false).unwrap();
+        model[off as usize..(off + len) as usize].copy_from_slice(&b);
+    }
+    e.flush().unwrap();
+    verify_all(&e, &model);
+    wait_written_back(&e, Duration::from_secs(20));
+    assert!(nas_contents(&nas, size) == model);
+    let st = e.stats();
+    assert!(st.log_waits > 0 && st.log_records >= 128, "{st:?}");
+    e.close().unwrap();
+    assert!(!image_dirty(&nas));
+}
+
+#[test]
+fn flushed_and_fua_writes_survive_losing_the_cache_devices_write_cache() {
+    for keep_unflushed in [false, true] {
+        let (nas, ssd) = setup(4, 8, 2, MemStorage::new(8 * MIB, 4096).with_volatile_cache());
+        let (e, _) = open(&nas, &ssd);
+        // No writeback: the data stays in the log.
+        e.write(0, &[1u8; 8192], false).unwrap();
+        e.flush().unwrap();
+        e.write(MIB, &[2u8; 4096], true).unwrap();
+        e.write(2 * MIB, &[3u8; 4096], false).unwrap();
+        assert!(ssd.unflushed_writes() > 0);
+        drop(e);
+        ssd.power_loss(|_, _, _| keep_unflushed);
+        let (e, rep) = open(&nas, &ssd);
+        assert_eq!(rep.log_records, if keep_unflushed { 3 } else { 2 }, "{rep:?}");
+        let mut b = vec![0u8; 8192];
+        e.read(0, &mut b).unwrap();
+        assert!(b.iter().all(|&x| x == 1), "a flushed write was lost");
+        e.read(MIB, &mut b[..4096]).unwrap();
+        assert!(b[..4096].iter().all(|&x| x == 2), "a FUA write was lost");
+        e.read(2 * MIB, &mut b[..4096]).unwrap();
+        let want = if keep_unflushed { 3 } else { 0 };
+        assert!(b[..4096].iter().all(|&x| x == want));
+        assert!(nas_contents(&nas, 4 * MIB).iter().all(|&x| x == 0), "nothing was written back");
+        e.drain().unwrap();
+        let n = nas_contents(&nas, 4 * MIB);
+        assert!(n[..8192].iter().all(|&x| x == 1) && n[MIB as usize..MIB as usize + 4096].iter().all(|&x| x == 2));
+        e.close().unwrap();
+    }
+}
+
+#[test]
+fn a_close_keeps_the_log_and_the_next_start_writes_it_back() {
+    let (nas, ssd) = setup(4, 8, 2, MemStorage::new(8 * MIB, 4096));
+    let (e, _) = open(&nas, &ssd);
+    e.write(4096, &[9u8; 65536], false).unwrap();
+    e.unmap(MIB, 4096).unwrap();
+    e.close().unwrap();
+    assert!(image_dirty(&nas), "data not yet on the NAS keeps the volume dirty");
+    let (e, rep) = open(&nas, &ssd);
+    assert!(rep.warm, "{}", rep.cold_reason);
+    assert_eq!((rep.log_records, rep.log_dirty_bytes), (2, 65536 + 4096));
+    let mut b = vec![0u8; 65536];
+    e.read(4096, &mut b).unwrap();
+    assert!(b.iter().all(|&x| x == 9));
+    e.start_writeback().unwrap();
+    wait_written_back(&e, Duration::from_secs(10));
+    assert!(nas_contents(&nas, 4 * MIB)[4096..4096 + 65536].iter().all(|&x| x == 9));
+    e.close().unwrap();
+    assert!(!image_dirty(&nas));
+}
+
+#[test]
+fn a_volume_with_data_in_a_log_is_refused_by_other_caches() {
+    let (nas, ssd) = setup(4, 8, 2, MemStorage::new(8 * MIB, 4096));
+    let (e, _) = open(&nas, &ssd);
+    e.write(0, &[5u8; 4096], false).unwrap();
+    drop(e); // a crash
+    let other = Arc::new(MemStorage::new(8 * MIB, 4096));
+    create_cache(&*other, Uuid::from_random([3; 16])).unwrap();
+    let err = Engine::open(nas.clone() as Arc<dyn Storage>, other.clone() as Arc<dyn Storage>, Options::default())
+        .err()
+        .expect("another cache must not attach a dirty volume");
+    assert!(err.to_string().contains("has not reached the NAS"), "{err}");
+    // The owner writes everything back and releases the volume.
+    let (e, rep) = open(&nas, &ssd);
+    assert_eq!(rep.log_records, 1);
+    e.drain().unwrap();
+    e.close().unwrap();
+    assert!(!image_dirty(&nas));
+    let (e, rep) =
+        Engine::open(nas.clone() as Arc<dyn Storage>, other as Arc<dyn Storage>, Options::default()).unwrap();
+    assert!(!rep.write_back);
+    let mut b = vec![0u8; 4096];
+    e.read(0, &mut b).unwrap();
+    assert!(b.iter().all(|&x| x == 5));
+    e.close().unwrap();
+    // The first cache's copy is stale now: its next start is cold, and its
+    // log is empty, so it may attach again.
+    let (_, rep) = open(&nas, &ssd);
+    assert!(!rep.warm);
+}
+
+#[test]
+fn writeback_retries_while_the_nas_fails() {
+    let (nas, ssd) = setup(4, 8, 2, MemStorage::new(8 * MIB, 4096));
+    let (e, _) = open(&nas, &ssd);
+    e.start_writeback().unwrap();
+    nas.faults.fail_writes.store(true, SeqCst);
+    e.write(0, &[7u8; 1 << 20], false).unwrap();
+    e.flush().unwrap();
+    let t0 = Instant::now();
+    while e.stats().wb_errors < 2 {
+        assert!(t0.elapsed() < Duration::from_secs(10), "writeback never tried");
+        thread::sleep(Duration::from_millis(5));
+    }
+    // Reads and writes carry on from the log meanwhile.
+    let mut b = vec![0u8; 1 << 20];
+    e.read(0, &mut b).unwrap();
+    assert!(b.iter().all(|&x| x == 7));
+    assert!(nas_contents(&nas, 4 * MIB).iter().all(|&x| x == 0));
+    nas.faults.fail_writes.store(false, SeqCst);
+    wait_written_back(&e, Duration::from_secs(30));
+    assert!(nas_contents(&nas, 4 * MIB)[..1 << 20].iter().all(|&x| x == 7));
+    e.close().unwrap();
+}
+
+#[test]
+fn a_failed_log_write_stops_the_log_but_keeps_what_was_logged() {
+    let (nas, ssd) = setup(4, 8, 2, MemStorage::new(8 * MIB, 4096));
+    let (e, _) = open(&nas, &ssd);
+    e.write(0, &[1u8; 4096], false).unwrap();
+    ssd.faults.fail_writes.store(true, SeqCst);
+    assert!(e.write(4096, &[2u8; 4096], false).is_err());
+    ssd.faults.fail_writes.store(false, SeqCst);
+    assert!(e.write(8192, &[3u8; 4096], false).is_err(), "no writes after a failed record");
+    assert!(e.flush().is_err());
+    let mut b = vec![0u8; 4096];
+    e.read(0, &mut b).unwrap();
+    assert!(b.iter().all(|&x| x == 1));
+    e.close().unwrap();
+    // The next start finds the record before the failed one.
+    let (e, rep) = open(&nas, &ssd);
+    assert_eq!(rep.log_records, 1);
+    let mut b = vec![0u8; 12288];
+    e.read(0, &mut b).unwrap();
+    assert!(b[..4096].iter().all(|&x| x == 1) && b[4096..].iter().all(|&x| x == 0));
+    e.write(4096, &[4u8; 4096], false).unwrap();
+    e.drain().unwrap();
+    let n = nas_contents(&nas, 12288);
+    assert!(n[..4096].iter().all(|&x| x == 1) && n[4096..8192].iter().all(|&x| x == 4));
+    e.close().unwrap();
+}
+
+#[test]
+fn small_writes_into_shared_nas_sectors_are_merged_by_writeback() {
+    const THREADS: u64 = 8;
+    let (nas, ssd) = setup(2, 8, 2, MemStorage::new(8 * MIB, 4096));
+    nas.set_delay(Duration::from_micros(20));
+    let (e, _) = open_with(&nas, &ssd, Options { writeback_parallel: 8, ..fast() });
+    e.start_writeback().unwrap();
+    // Thread t owns the 512-byte block t of each of 16 NAS sectors.
+    let handles: Vec<_> = (0..THREADS)
+        .map(|t| {
+            let e = e.clone();
+            thread::spawn(move || {
+                let mut rng = Rng(t * 77 + 5);
+                let mut last = [0u8; 16];
+                for i in 1..=300u64 {
+                    let sector = rng.below(16);
+                    let v = ((i % 255) + 1) as u8;
+                    e.write(sector * 4096 + t * 512, &[v; 512], false).unwrap();
+                    last[sector as usize] = v;
+                    if i % 10 == 0 {
+                        e.flush().unwrap();
+                    }
+                    let mut b = vec![0u8; 4096];
+                    e.read(sector * 4096, &mut b).unwrap();
+                    assert!(b[(t * 512) as usize..((t + 1) * 512) as usize].iter().all(|&x| x == v));
+                }
+                last
+            })
+        })
+        .collect();
+    let lasts: Vec<[u8; 16]> = handles.into_iter().map(|h| h.join().unwrap()).collect();
+    e.flush().unwrap();
+    nas.set_delay(Duration::ZERO);
+    wait_written_back(&e, Duration::from_secs(30));
+    let n = nas_contents(&nas, 16 * 4096);
+    for (t, last) in lasts.iter().enumerate() {
+        for (s, &v) in last.iter().enumerate() {
+            let at = s * 4096 + t * 512;
+            assert!(n[at..at + 512].iter().all(|&x| x == v), "thread {t} sector {s} on the NAS");
+        }
+    }
+    assert!(e.stats().wb_rmw_reads > 0);
+    e.close().unwrap();
+}

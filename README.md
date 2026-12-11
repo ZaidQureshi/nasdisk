@@ -22,6 +22,13 @@ Secure Boot, Memory Integrity (HVCI) and anti-cheat software are unaffected:
 **Phase 1: read cache, writes go straight through to the NAS.** The SSD
 never holds data the NAS lacks, so losing the SSD loses nothing.
 
+**Phase 2 (on this branch, not yet tried on Windows): write-back.** A cache
+created with a write log (`cache-create --log-size 8G`) completes writes
+once the SSD has them and copies them to the NAS in the background, in an
+order that keeps the NAS volume a valid crash state at all times. A crash
+simulator checks this across power cuts of the PC at any I/O, NAS crashes
+and loss of the SSD. See [docs/write-back.md](docs/write-back.md).
+
 - `crates/iscsi-target`: a small iSCSI target (RFC 7143) that serves one block
   device: discovery, one-way CHAP, immediate and unsolicited data, R2T,
   residuals, task management, and the SCSI block commands Windows uses
@@ -36,8 +43,8 @@ never holds data the NAS lacks, so losing the SSD loses nothing.
   cache starts empty.
 - `crates/nasdisk`: the command-line tool (below).
 
-Planned phases: (2) write-back through a crash-safe SSD log, with a crash
-simulator, (3) hardening (a Windows service, read-ahead), (4) daily use.
+Planned phases: (3) hardening (a Windows service, read-ahead, a NAS
+reboot check for write-back), (4) daily use.
 
 ## Using it
 

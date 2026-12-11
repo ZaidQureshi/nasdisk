@@ -3,9 +3,16 @@
 //! Reads go through the SSD read cache: blocks found there are read from the
 //! SSD, the rest are fetched from the NAS in whole aligned units (64 KiB by
 //! default, the zvol's block size), returned, and written to the SSD for next
-//! time. Writes go straight through to the NAS and drop the cached copies of
-//! the blocks they change; the SSD never holds data the NAS lacks, so losing
-//! the SSD loses nothing.
+//! time.
+//!
+//! Without a write log (a write-through cache), writes go straight through
+//! to the NAS and drop the cached copies of the blocks they change; the SSD
+//! never holds data the NAS lacks, so losing the SSD loses nothing.
+//!
+//! With a write log (write-back), a write completes once its record is on
+//! the SSD, and a flush costs one SSD flush. A background task copies the
+//! log to the NAS epoch by epoch. Reads see logged data through the dirty
+//! map until the NAS has it durably. See `docs/write-back.md`.
 //!
 //! # Concurrency
 //!
@@ -25,16 +32,25 @@
 
 use crate::align::{AlignedBuf, BufPool};
 use crate::crc32c;
+use crate::dirty::{DirtyMap, Extent, Src};
 use crate::format::{
     self, ImageHeader, ImageState, MapEntry, Superblock, Uuid, ENTRY_SIZE, FORMAT_VERSION, HEADER_SIZE,
     IMAGE_DATA_OFFSET, IMAGE_DIRTY, IMAGE_HEADER_OFFSETS, NO_CHECKPOINT, STATE_CLEAN, STATE_OPEN,
 };
-use crate::index::{Index, IndexStats};
+use crate::index::{Busy, Index, IndexStats};
+use crate::log::{self, Entry, Header, Kind, Ring, LOG_ALIGN, MAX_RECORD_DATA, RECORD_HEADER};
 use crate::storage::Storage;
+use std::collections::BTreeMap;
 use std::io;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock, RwLock, RwLockReadGuard, RwLockWriteGuard};
-use std::time::{Instant, SystemTime, UNIX_EPOCH};
+use std::thread::JoinHandle;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+mod writeback;
+#[cfg(test)]
+pub(crate) use writeback::SimAction;
+pub use writeback::Step;
 
 const LINE_SHIFT: u32 = 18;
 const LINE: u64 = 1 << LINE_SHIFT;
@@ -58,13 +74,38 @@ pub struct Options {
     /// Load the saved cache map at start when it is safe to.
     pub warm_start: bool,
     /// Let a cache that holds another volume's data be reused for this one
-    /// (its contents are discarded).
+    /// (its contents are discarded). Never when its write log still holds
+    /// data for the other volume.
     pub allow_rebind: bool,
+    /// Write-back: how often writeback flushes the NAS while data flows, to
+    /// free log space.
+    pub verify_interval: Duration,
+    /// Write-back: how long writeback waits after its last batch before it
+    /// flushes the NAS.
+    pub idle_verify: Duration,
+    /// Write-back: the shortest time between two SSD flushes that writeback
+    /// makes so that logged data becomes durable and can be sent.
+    pub writeback_flush_interval: Duration,
+    /// Write-back: NAS writes writeback keeps in flight at once.
+    pub writeback_parallel: u32,
+    /// Write-back: most log bytes writeback reads and sends as one batch.
+    pub writeback_batch: u64,
 }
 
 impl Default for Options {
     fn default() -> Self {
-        Options { fetch_unit: 64 << 10, small_percent: 10, promote_min_freq: 1, warm_start: true, allow_rebind: false }
+        Options {
+            fetch_unit: 64 << 10,
+            small_percent: 10,
+            promote_min_freq: 1,
+            warm_start: true,
+            allow_rebind: false,
+            verify_interval: Duration::from_secs(5),
+            idle_verify: Duration::from_secs(1),
+            writeback_flush_interval: Duration::from_millis(10),
+            writeback_parallel: 8,
+            writeback_batch: 32 << 20,
+        }
     }
 }
 
@@ -82,6 +123,14 @@ pub struct OpenReport {
     pub cache_uuid: Uuid,
     /// The cache that had attached the volume before, if it was another one.
     pub previous_cache: Option<Uuid>,
+    /// The cache has a write log: writes are written back.
+    pub write_back: bool,
+    /// Size of the write log.
+    pub log_size: u64,
+    /// Records found in the write log and not yet verified on the NAS.
+    pub log_records: u64,
+    /// Bytes of the virtual disk whose newest data is in the log.
+    pub log_dirty_bytes: u64,
 }
 
 static WARN_SINK: OnceLock<fn(&str)> = OnceLock::new();
@@ -102,19 +151,20 @@ macro_rules! counters {
         pub struct Stats {
             $($(#[$m])* pub $name: u64,)*
             pub index: IndexStats,
+            pub log: LogStats,
         }
 
         impl Counters {
-            fn snapshot(&self, index: IndexStats) -> Stats {
-                Stats { $($name: self.$name.load(Relaxed),)* index }
+            fn snapshot(&self, index: IndexStats, log: LogStats) -> Stats {
+                Stats { $($name: self.$name.load(Relaxed),)* index, log }
             }
         }
 
         impl Stats {
-            /// The counters' growth since `earlier`; the index figures are
-            /// this snapshot's.
+            /// The counters' growth since `earlier`; the index and log
+            /// figures are this snapshot's.
             pub fn since(&self, earlier: &Stats) -> Stats {
-                Stats { $($name: self.$name.wrapping_sub(earlier.$name),)* index: self.index }
+                Stats { $($name: self.$name.wrapping_sub(earlier.$name),)* index: self.index, log: self.log }
             }
         }
     };
@@ -160,6 +210,47 @@ counters! {
     ssd_write_errors,
     trim_errors,
     warnings,
+    /// Write-back: records appended to the log and the data bytes they hold.
+    log_records,
+    log_bytes,
+    /// Write-back: FUA writes.
+    log_fua,
+    /// Write-back: SSD flushes that made log records durable.
+    log_flushes,
+    /// Write-back: writes that waited for log space.
+    log_waits,
+    /// Writeback: batches, bytes and NAS writes sent, NAS TRIMs, and NAS
+    /// sectors read to merge 512-byte writes.
+    wb_batches,
+    wb_bytes,
+    wb_writes,
+    wb_trims,
+    wb_rmw_reads,
+    /// Writeback: NAS flushes that freed log space, and those of them that
+    /// the overlap rule forced.
+    wb_verifies,
+    wb_overlap_verifies,
+    /// Writeback: errors; each restarts writeback from the verified point.
+    wb_errors,
+}
+
+/// The write log's state (all zero for a write-through cache).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct LogStats {
+    /// Size of the log.
+    pub size: u64,
+    /// Log bytes in use, from the tail to the head.
+    pub used: u64,
+    /// Log bytes not yet sent to the NAS.
+    pub unsent: u64,
+    /// Log bytes sent to the NAS but not yet verified there.
+    pub unverified: u64,
+    /// Ranges of the virtual disk whose newest data is in the log, and the
+    /// bytes they cover.
+    pub dirty_extents: u64,
+    pub dirty_bytes: u64,
+    /// The epoch new writes join.
+    pub epoch: u64,
 }
 
 /// Blocks of `line` that overlap the byte range `[start, end)`.
@@ -253,7 +344,83 @@ enum Order<'a> {
     Exclusive(#[allow(dead_code)] RwLockWriteGuard<'a, ()>),
 }
 
-/// An SSD read cache in front of a NAS volume.
+/// The write log's fixed parameters.
+struct LogCfg {
+    ring: Ring,
+    cache_uuid: Uuid,
+    boot: u64,
+    /// Largest data part of a record: writes are split into records of at
+    /// most this size, so that one always fits in the log.
+    max_data: u64,
+    /// End of the records found at open: those after it are this boot's.
+    recovered_head: u64,
+}
+
+/// The write log's moving parts. All positions are LSNs.
+#[derive(Default)]
+struct LogState {
+    /// Where the next record goes.
+    head: u64,
+    next_seq: u64,
+    /// The epoch new records join.
+    epoch: u64,
+    /// A record joined `epoch` since it began.
+    epoch_used: bool,
+    /// Records being written to the SSD: start -> end.
+    in_flight: BTreeMap<u64, u64>,
+    /// Every record before it is written.
+    complete: u64,
+    /// Every record before it is written and covered by an SSD flush.
+    durable: u64,
+    /// An SSD flush for the log is in progress.
+    flushing: bool,
+    /// A record write or SSD flush failed here: nothing at or after it can
+    /// become durable.
+    broken: Option<u64>,
+    /// Every record before it is durable on the NAS; and the sequence number
+    /// of the record there.
+    verified: u64,
+    verified_seq: u64,
+    /// Writeback's progress (a copy, for statistics).
+    sent: u64,
+    /// The oldest position still needed: `verified`, or earlier while a read
+    /// uses a record before it. Space before it is free.
+    tail: u64,
+    /// Records reads are using: start -> count.
+    pins: BTreeMap<u64, u32>,
+    /// `close` has begun: writes waiting for space give up.
+    closing: bool,
+    /// The writeback thread should exit.
+    stop: bool,
+}
+
+impl LogState {
+    fn advance_complete(&mut self) {
+        let first_busy = self.in_flight.keys().next().copied().unwrap_or(self.head);
+        self.complete = first_busy.min(self.broken.unwrap_or(u64::MAX));
+    }
+
+    /// Moves the tail up to the verified point, as far as pinned records
+    /// allow. True if it moved.
+    fn update_tail(&mut self) -> bool {
+        let t = self.pins.keys().next().map_or(self.verified, |&p| p.min(self.verified));
+        if t > self.tail {
+            self.tail = t;
+            true
+        } else {
+            false
+        }
+    }
+}
+
+/// Everything the engine lock guards.
+struct State {
+    index: Index,
+    dirty: DirtyMap,
+    log: LogState,
+}
+
+/// An SSD cache in front of a NAS volume.
 pub struct Engine {
     nas: Arc<dyn Storage>,
     ssd: Arc<dyn Storage>,
@@ -264,20 +431,82 @@ pub struct Engine {
     unit_blocks: u32,
     image: ImageHeader,
     sb: Mutex<Superblock>,
-    index: Mutex<Index>,
+    state: Mutex<State>,
+    /// A fill finished.
     filled: Condvar,
+    /// Log space was freed, or `close` began.
+    space: Condvar,
+    /// Log records completed, an SSD flush finished, or writeback should
+    /// look for work.
+    progress: Condvar,
     /// Writes that read-modify-write NAS sectors run alone.
     order: RwLock<()>,
     /// Held shared by every request; `close` takes it exclusively.
     gate: RwLock<bool>,
     bufs: BufPool,
     st: Counters,
+    /// The write log; `None` for a write-through cache.
+    wlog: Option<LogCfg>,
+    wb: Mutex<writeback::Writeback>,
+    wb_thread: Mutex<Option<JoinHandle<()>>>,
+    opts: Options,
+}
+
+fn closed_error() -> io::Error {
+    io::Error::new(io::ErrorKind::NotConnected, "the cache engine is closed")
+}
+
+fn broken_error() -> io::Error {
+    io::Error::other("the write log is unusable after a cache device error")
+}
+
+/// Registers a write on its lines and drops their cached blocks, so that
+/// fills racing it are not published.
+fn begin_write(idx: &mut Index, start: u64, end: u64) {
+    for line in start >> LINE_SHIFT..=(end - 1) >> LINE_SHIFT {
+        let b = idx.busy_mut(line);
+        b.writes += 1;
+        b.gen += 1;
+        idx.invalidate(line, block_mask(line, start, end));
+    }
+}
+
+fn end_write(idx: &mut Index, start: u64, end: u64) {
+    for line in start >> LINE_SHIFT..=(end - 1) >> LINE_SHIFT {
+        let b: &mut Busy = idx.busy_mut(line);
+        b.writes -= 1;
+        b.gen += 1;
+        idx.busy_done(line);
+    }
+}
+
+/// Blocks of `line` fully inside dirty extents, and blocks touched by them.
+fn dirty_masks(line: u64, dirty: &[Extent]) -> (u64, u64) {
+    let base = line << LINE_SHIFT;
+    let (mut full, mut any) = (0, 0);
+    for e in dirty {
+        if e.end <= base || e.start >= base + LINE {
+            continue;
+        }
+        any |= block_mask(line, e.start, e.end);
+        let s = e.start.max(base) - base;
+        let t = e.end.min(base + LINE) - base;
+        let (b0, b1) = (s.div_ceil(1 << BLOCK_SHIFT), t >> BLOCK_SHIFT);
+        if b0 < b1 {
+            full |= bits(b0, b1);
+        }
+    }
+    (full, any)
 }
 
 impl Engine {
     /// Attaches a formatted NAS volume and a cache device. Loads the saved
     /// cache map when the cache was closed cleanly and the volume was not
-    /// attached anywhere else since.
+    /// attached anywhere else since. With a write log, replays it: data not
+    /// yet verified on the NAS is served from the log and written back.
+    ///
+    /// Writeback runs only once [`Engine::start_writeback`] is called (or
+    /// when the caller drives [`Engine::writeback_step`]).
     pub fn open(nas: Arc<dyn Storage>, ssd: Arc<dyn Storage>, opts: Options) -> io::Result<(Engine, OpenReport)> {
         let nas_sector = nas.sector_size() as u64;
         if !nas_sector.is_power_of_two() || !(512..=4096).contains(&nas_sector) {
@@ -308,15 +537,17 @@ impl Engine {
         {
             return Err(invalid(format!("the volume header does not fit this {} byte volume: {image:?}", nas.size())));
         }
-        if image.flags & IMAGE_DIRTY != 0 {
+
+        let mut sb = format::read_superblock(&*ssd)?;
+        sb.layout.validate(ssd.size())?;
+        let write_back = sb.layout.log_size > 0;
+        let bound_here = image.cache_uuid == sb.cache_uuid && sb.image_uuid == image.image_uuid;
+        if image.flags & IMAGE_DIRTY != 0 && !(write_back && bound_here) {
             return Err(invalid(format!(
                 "cache {} still holds data for this volume that has not reached the NAS; attach that cache",
                 image.cache_uuid
             )));
         }
-
-        let mut sb = format::read_superblock(&*ssd)?;
-        sb.layout.validate(ssd.size())?;
         if !sb.image_uuid.is_nil() && sb.image_uuid != image.image_uuid && !opts.allow_rebind {
             return Err(invalid(format!(
                 "this cache holds data of volume {}, not {}; create the cache again to reuse it",
@@ -325,6 +556,70 @@ impl Engine {
         }
         let previous_cache =
             (!image.cache_uuid.is_nil() && image.cache_uuid != sb.cache_uuid).then_some(image.cache_uuid);
+
+        // Replay the write log: rebuild the dirty map from every intact
+        // record after the verified point.
+        let ring = Ring { offset: sb.layout.log_offset, size: sb.layout.log_size };
+        let boot = sb.boot + 1;
+        let mut dirty = DirtyMap::new();
+        let mut logst = LogState::default();
+        let mut log_records = 0;
+        if write_back {
+            let tail = log::Tail { lsn: sb.log_tail, seq: sb.log_tail_seq, boot: sb.log_tail_boot };
+            let scan = log::scan(&*ssd, ring, sb.cache_uuid, tail, boot, |h| {
+                for (e, pos) in h.placed() {
+                    let src = if e.kind == Kind::Write { Src::Log { pos } } else { Src::Zero };
+                    dirty.insert(e.off, e.off + e.len, h.lsn, src);
+                }
+            })?;
+            if scan.records > 0 && sb.image_uuid != image.image_uuid {
+                return Err(invalid(format!(
+                    "this cache's write log holds data of volume {} that has not reached it; attach that volume",
+                    sb.image_uuid
+                )));
+            }
+            if scan.records > 0 && image.flags & IMAGE_DIRTY == 0 {
+                // Only a close with an empty log releases the volume, so it
+                // was released by something else: the log may be older than
+                // what the volume holds now.
+                return Err(invalid(format!(
+                    "this cache's write log holds {} records for the volume, but the volume was released since; \
+                     they are not replayed over what it holds now",
+                    scan.records
+                )));
+            }
+            if sb.state == STATE_CLEAN && scan.head < sb.log_head {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!(
+                        "the write log is damaged: it was closed with records up to {} but they end at {} ({})",
+                        sb.log_head, scan.head, scan.reason
+                    ),
+                ));
+            }
+            if dirty.extents().any(|e| e.end > image.virtual_size) {
+                return Err(invalid("the write log holds data beyond the end of the volume"));
+            }
+            log_records = scan.records;
+            logst = LogState {
+                head: scan.head,
+                next_seq: scan.next_seq,
+                epoch: sb.log_epoch.max(scan.last_epoch.map_or(0, |e| e + 1)),
+                complete: scan.head,
+                durable: scan.head,
+                verified: sb.log_tail,
+                verified_seq: sb.log_tail_seq,
+                sent: sb.log_tail,
+                tail: sb.log_tail,
+                ..LogState::default()
+            };
+            if scan.records > 0 {
+                // A record found after a process crash may still sit in the
+                // SSD's volatile cache; it must be durable before records
+                // are written after it.
+                ssd.flush()?;
+            }
+        }
 
         let lines = image.virtual_size / LINE;
         let new_index = || Index::new(sb.layout.slots as u32, opts.small_percent, opts.promote_min_freq);
@@ -355,11 +650,15 @@ impl Engine {
         let loaded = index.stats().used;
 
         // Claim the volume. The new generation tells any other cache that
-        // its copy of the volume may be stale.
+        // its copy of the volume may be stale; the dirty flag keeps every
+        // other cache away while this one may hold data the NAS lacks.
         let mut img = image;
         img.generation += 1;
         img.cache_uuid = sb.cache_uuid;
         img.attached = unix_now();
+        if write_back {
+            img.flags |= IMAGE_DIRTY;
+        }
         format::write_image(&*nas, &img)?;
         nas.flush()?;
 
@@ -371,6 +670,8 @@ impl Engine {
         sb.checkpoint_copy = NO_CHECKPOINT;
         sb.checkpoint_entries = 0;
         sb.checkpoint_crc = 0;
+        sb.boot = boot;
+        sb.log_head = 0;
         format::write_superblock(&*ssd, &sb)?;
         ssd.flush()?;
 
@@ -381,7 +682,15 @@ impl Engine {
             image: img.clone(),
             cache_uuid: sb.cache_uuid,
             previous_cache,
+            write_back,
+            log_size: ring.size,
+            log_records,
+            log_dirty_bytes: dirty.bytes(),
         };
+        let wb = writeback::Writeback::new(logst.verified, logst.verified_seq);
+        let max_data = MAX_RECORD_DATA.min(ring.size / 4 / LOG_ALIGN * LOG_ALIGN);
+        let recovered_head = logst.head;
+        let wlog = write_back.then_some(LogCfg { ring, cache_uuid: sb.cache_uuid, boot, max_data, recovered_head });
         let engine = Engine {
             nas,
             ssd,
@@ -392,12 +701,18 @@ impl Engine {
             unit_blocks: (unit >> BLOCK_SHIFT) as u32,
             image: img,
             sb: Mutex::new(sb),
-            index: Mutex::new(index),
+            state: Mutex::new(State { index, dirty, log: logst }),
             filled: Condvar::new(),
+            space: Condvar::new(),
+            progress: Condvar::new(),
             order: RwLock::new(()),
             gate: RwLock::new(false),
             bufs: BufPool::new(64, 16 * MIB as usize),
             st: Counters::default(),
+            wlog,
+            wb: Mutex::new(wb),
+            wb_thread: Mutex::new(None),
+            opts,
         };
         Ok((engine, report))
     }
@@ -412,19 +727,71 @@ impl Engine {
         &self.image
     }
 
-    pub fn stats(&self) -> Stats {
-        let index = self.lock_index().stats();
-        self.st.snapshot(index)
+    /// Whether writes go to a write log (write-back) or to the NAS.
+    pub fn write_back(&self) -> bool {
+        self.wlog.is_some()
     }
 
-    fn lock_index(&self) -> MutexGuard<'_, Index> {
-        self.index.lock().expect("cache index lock poisoned")
+    pub fn stats(&self) -> Stats {
+        let st = self.lock();
+        let index = st.index.stats();
+        let log = match &self.wlog {
+            None => LogStats::default(),
+            Some(cfg) => LogStats {
+                size: cfg.ring.size,
+                used: st.log.head - st.log.tail,
+                unsent: st.log.head - st.log.sent,
+                unverified: st.log.sent - st.log.verified,
+                dirty_extents: st.dirty.len() as u64,
+                dirty_bytes: st.dirty.bytes(),
+                epoch: st.log.epoch,
+            },
+        };
+        drop(st);
+        self.st.snapshot(index, log)
+    }
+
+    /// Checks that no block with data in the log is valid in the read
+    /// cache (tests).
+    #[cfg(test)]
+    pub(crate) fn check_invariants(&self) {
+        let st = self.lock();
+        for x in st.dirty.extents() {
+            for line in x.start >> LINE_SHIFT..=(x.end - 1) >> LINE_SHIFT {
+                if let Some(s) = st.index.lookup(line) {
+                    let both = st.index.slot(s).valid & block_mask(line, x.start, x.end);
+                    assert_eq!(both, 0, "line {line} caches blocks {both:#x} that have data in the log: {x:?}");
+                }
+            }
+        }
+        assert!(st.log.tail <= st.log.verified && st.log.verified <= st.log.durable);
+        assert!(st.log.durable <= st.log.complete && st.log.complete <= st.log.head);
+        assert!(st.log.head - st.log.tail <= self.wlog.as_ref().map_or(0, |c| c.ring.size));
+    }
+
+    /// Where the engine thinks a byte of the virtual disk lives (tests).
+    #[cfg(test)]
+    pub(crate) fn debug_where(&self, off: u64) -> String {
+        let st = self.lock();
+        let dirty = st.dirty.overlapping(off, off + 512);
+        let line = off >> LINE_SHIFT;
+        let block = (off >> BLOCK_SHIFT) & 63;
+        let slot = st.index.lookup(line);
+        let valid = slot.map(|s| st.index.slot(s).valid >> block & 1);
+        format!(
+            "dirty {dirty:?}, line {line} slot {slot:?} block {block} valid {valid:?}, log head {} durable {} verified {} tail {}",
+            st.log.head, st.log.durable, st.log.verified, st.log.tail
+        )
+    }
+
+    fn lock(&self) -> MutexGuard<'_, State> {
+        self.state.lock().expect("cache engine lock poisoned")
     }
 
     fn enter(&self) -> io::Result<RwLockReadGuard<'_, bool>> {
         let g = self.gate.read().expect("gate lock poisoned");
         if *g {
-            return Err(io::Error::new(io::ErrorKind::NotConnected, "the cache engine is closed"));
+            return Err(closed_error());
         }
         Ok(g)
     }
@@ -463,13 +830,44 @@ impl Engine {
         let t0 = Instant::now();
         self.st.read_ops.fetch_add(1, Relaxed);
         self.st.read_bytes.fetch_add(buf.len() as u64, Relaxed);
-        let plan = self.plan_read(off, off + buf.len() as u64);
+        let (plan, dirty) = self.plan_read(off, off + buf.len() as u64);
         let mut moved = Moved { filled: vec![0; plan.len()], failed: vec![0; plan.len()] };
-        let r =
-            self.read_hits(off, buf, &plan, &mut moved).and_then(|()| self.read_misses(off, buf, &plan, &mut moved));
-        self.finish_read(&plan, &moved);
+        let r = self
+            .read_hits(off, buf, &plan, &mut moved)
+            .and_then(|()| self.read_misses(off, buf, &plan, &mut moved))
+            .and_then(|()| self.read_dirty(off, buf, &dirty));
+        self.finish_read(&plan, &moved, &dirty);
         self.st.read_ns.fetch_add(nanos(t0), Relaxed);
         r
+    }
+
+    /// Copies the dirty ranges of a read from the log (or zeros for TRIMs)
+    /// over what the cache and the NAS returned.
+    fn read_dirty(&self, start: u64, buf: &mut [u8], dirty: &[Extent]) -> io::Result<()> {
+        for e in dirty {
+            let dst = &mut buf[(e.start - start) as usize..(e.end - start) as usize];
+            let Src::Log { pos } = e.src else {
+                dst.fill(0);
+                continue;
+            };
+            let cfg = self.wlog.as_ref().expect("dirty data without a write log");
+            let a0 = pos / LOG_ALIGN * LOG_ALIGN;
+            let a1 = (pos + dst.len() as u64).next_multiple_of(LOG_ALIGN);
+            let mut t = self.bufs.get((a1 - a0) as usize);
+            let t0 = Instant::now();
+            let r = cfg.ring.read(&*self.ssd, a0, &mut t);
+            self.st.ssd_reads.fetch_add(1, Relaxed);
+            self.st.ssd_read_ns.fetch_add(nanos(t0), Relaxed);
+            if let Err(e) = r {
+                self.st.ssd_read_errors.fetch_add(1, Relaxed);
+                return Err(e);
+            }
+            self.st.ssd_read_bytes.fetch_add(a1 - a0, Relaxed);
+            self.st.hit_bytes.fetch_add(dst.len() as u64, Relaxed);
+            let at = (pos - a0) as usize;
+            dst.copy_from_slice(&t[at..at + dst.len()]);
+        }
+        Ok(())
     }
 
     /// Reads the SSD, counting the request and its time.
@@ -491,25 +889,48 @@ impl Engine {
         r
     }
 
-    /// Decides, under the index lock, where each block of a read comes from:
-    /// pins the slots used, allocates slots for misses, and claims the
-    /// blocks this read will fill.
-    fn plan_read(&self, start: u64, end: u64) -> Vec<PlanLine> {
+    /// Decides, under the engine lock, where each block of a read comes
+    /// from: finds the dirty ranges and pins the log records they are in,
+    /// pins the cache slots used, allocates slots for misses, and claims the
+    /// blocks this read will fill. Blocks with dirty data are never filled:
+    /// the NAS copy of them is stale.
+    fn plan_read(&self, start: u64, end: u64) -> (Vec<PlanLine>, Vec<Extent>) {
         let first = start >> LINE_SHIFT;
         let last = (end - 1) >> LINE_SHIFT;
-        let mut idx = self.lock_index();
+        let mut st = self.lock();
         loop {
             let blocked = (first..=last)
-                .any(|line| idx.busy(line).is_some_and(|b| b.filling & block_mask(line, start, end) != 0));
+                .any(|line| st.index.busy(line).is_some_and(|b| b.filling & block_mask(line, start, end) != 0));
             if !blocked {
                 break;
             }
             self.st.waits.fetch_add(1, Relaxed);
-            idx = self.filled.wait(idx).expect("cache index lock poisoned");
+            st = self.filled.wait(st).expect("cache engine lock poisoned");
         }
+        let st = &mut *st;
+        // Dirty data inside the read is served from the log; dirty blocks
+        // anywhere in the units fetched from the NAS must not be cached.
+        let (dirty, near) = if self.wlog.is_some() && st.dirty.len() > 0 {
+            let unit = self.unit_blocks as u64 * (1 << BLOCK_SHIFT);
+            (st.dirty.overlapping(start, end), st.dirty.overlapping(start / unit * unit, end.div_ceil(unit) * unit))
+        } else {
+            (Vec::new(), Vec::new())
+        };
+        for e in &dirty {
+            if let Src::Log { .. } = e.src {
+                *st.log.pins.entry(e.lsn).or_default() += 1;
+            }
+        }
+        let idx = &mut st.index;
         let mut plan = Vec::with_capacity((last - first + 1) as usize);
         for line in first..=last {
-            let need = block_mask(line, start, end);
+            let (full, _) = dirty_masks(line, &dirty);
+            let (_, any) = dirty_masks(line, &near);
+            let need = block_mask(line, start, end) & !full;
+            if need == 0 {
+                plan.push(PlanLine { line, slot: None, need: 0, hits: 0, fetch: 0, fill: 0, gen: 0 });
+                continue;
+            }
             let mut slot = idx.lookup(line);
             let valid = slot.map_or(0, |s| idx.slot(s).valid);
             let hits = need & valid;
@@ -521,11 +942,15 @@ impl Engine {
                 }
                 if slot.is_some() {
                     let b = idx.busy_mut(line);
-                    fill = fetch & !valid & !b.filling;
-                    debug_assert!(fill & need == need & !valid);
-                    b.fills += 1;
-                    b.filling |= fill;
-                    gen = b.gen;
+                    fill = fetch & !valid & !b.filling & !any;
+                    debug_assert!(fill & need == need & !valid & !any);
+                    if fill != 0 {
+                        b.fills += 1;
+                        b.filling |= fill;
+                        gen = b.gen;
+                    } else {
+                        idx.busy_done(line);
+                    }
                 }
             }
             if let Some(s) = slot {
@@ -536,7 +961,7 @@ impl Engine {
             }
             plan.push(PlanLine { line, slot, need, hits, fetch, fill, gen });
         }
-        plan
+        (plan, dirty)
     }
 
     /// Copies the blocks found in the cache from the SSD. Blocks the SSD
@@ -632,8 +1057,10 @@ impl Engine {
 
     /// Publishes the fills that are still current, releases the claims and
     /// pins, and wakes reads waiting for these fills.
-    fn finish_read(&self, plan: &[PlanLine], moved: &Moved) {
-        let mut idx = self.lock_index();
+    fn finish_read(&self, plan: &[PlanLine], moved: &Moved, dirty: &[Extent]) {
+        let mut st = self.lock();
+        let st = &mut *st;
+        let idx = &mut st.index;
         let mut wake = false;
         for (i, pl) in plan.iter().enumerate() {
             let Some(s) = pl.slot else { continue };
@@ -655,9 +1082,23 @@ impl Engine {
             }
             idx.unpin(s);
         }
-        drop(idx);
+        let mut freed = false;
+        for e in dirty {
+            if let Src::Log { .. } = e.src {
+                let n = st.log.pins.get_mut(&e.lsn).expect("pinned record");
+                *n -= 1;
+                if *n == 0 {
+                    st.log.pins.remove(&e.lsn);
+                    freed = true;
+                }
+            }
+        }
+        let tail_moved = freed && st.log.update_tail();
         if wake {
             self.filled.notify_all();
+        }
+        if tail_moved {
+            self.space.notify_all();
         }
     }
 
@@ -697,29 +1138,9 @@ impl Engine {
         self.nas.write_at(self.nas_base + a0, &t)
     }
 
-    /// Registers a write on its lines and drops their cached blocks.
-    fn begin_write(&self, start: u64, end: u64) {
-        let mut idx = self.lock_index();
-        for line in start >> LINE_SHIFT..=(end - 1) >> LINE_SHIFT {
-            let b = idx.busy_mut(line);
-            b.writes += 1;
-            b.gen += 1;
-            idx.invalidate(line, block_mask(line, start, end));
-        }
-    }
-
-    fn end_write(&self, start: u64, end: u64) {
-        let mut idx = self.lock_index();
-        for line in start >> LINE_SHIFT..=(end - 1) >> LINE_SHIFT {
-            let b = idx.busy_mut(line);
-            b.writes -= 1;
-            b.gen += 1;
-            idx.busy_done(line);
-        }
-    }
-
-    /// Writes `data` to the virtual disk at `off`, straight through to the
-    /// NAS. With `fua` the data is durable on the NAS on return.
+    /// Writes `data` to the virtual disk at `off`. With `fua` the data is
+    /// durable on return. Write-through: straight to the NAS. Write-back:
+    /// into the log; the write completes when the SSD has it.
     pub fn write(&self, off: u64, data: &[u8], fua: bool) -> io::Result<()> {
         self.check_io(off, data.len() as u64)?;
         let _gate = self.enter()?;
@@ -727,6 +1148,17 @@ impl Engine {
         if !data.is_empty() {
             self.st.write_ops.fetch_add(1, Relaxed);
             self.st.write_bytes.fetch_add(data.len() as u64, Relaxed);
+        }
+        let r = match &self.wlog {
+            Some(cfg) => self.log_write(cfg, off, data, fua),
+            None => self.write_through(off, data, fua),
+        };
+        self.st.write_ns.fetch_add(nanos(t0), Relaxed);
+        r
+    }
+
+    fn write_through(&self, off: u64, data: &[u8], fua: bool) -> io::Result<()> {
+        if !data.is_empty() {
             let end = off + data.len() as u64;
             let _order = if off % self.nas_sector == 0 && end % self.nas_sector == 0 {
                 Order::Shared(self.order.read().expect("order lock poisoned"))
@@ -734,28 +1166,190 @@ impl Engine {
                 self.st.rmw_ops.fetch_add(1, Relaxed);
                 Order::Exclusive(self.order.write().expect("order lock poisoned"))
             };
-            self.begin_write(off, end);
+            begin_write(&mut self.lock().index, off, end);
             let r = self.nas_write(off, data);
-            self.end_write(off, end);
+            end_write(&mut self.lock().index, off, end);
             r?;
         }
         if fua {
             self.nas.flush()?;
         }
-        self.st.write_ns.fetch_add(nanos(t0), Relaxed);
         Ok(())
     }
 
-    /// Makes every completed write durable on the NAS.
+    fn log_write(&self, cfg: &LogCfg, off: u64, data: &[u8], fua: bool) -> io::Result<()> {
+        let mut end = None;
+        for (i, chunk) in data.chunks(cfg.max_data as usize).enumerate() {
+            let at = off + (i as u64) * cfg.max_data;
+            let last = at + chunk.len() as u64 == off + data.len() as u64;
+            end = Some(self.append(cfg, at, chunk.len() as u64, Some(chunk), fua && last)?);
+        }
+        if fua {
+            self.st.log_fua.fetch_add(1, Relaxed);
+            match end {
+                Some(e) => self.make_durable(e)?,
+                None => self.log_flush()?,
+            }
+        }
+        Ok(())
+    }
+
+    /// Appends one record (a write of `data`, or a TRIM of `len` bytes when
+    /// `data` is `None`) to the log; returns the end of the record once the
+    /// SSD has it. With `close_epoch`, records reserved after this one join
+    /// the next epoch.
+    fn append(&self, cfg: &LogCfg, off: u64, len: u64, data: Option<&[u8]>, close_epoch: bool) -> io::Result<u64> {
+        let data_len = log::data_len_for(data.map_or(0, |d| d.len() as u64));
+        let rec_len = RECORD_HEADER + data_len;
+        let mut buf = self.bufs.get(rec_len as usize);
+        if let Some(d) = data {
+            let body = &mut buf[RECORD_HEADER as usize..];
+            body[..d.len()].copy_from_slice(d);
+            body[d.len()..].fill(0);
+        }
+        let data_crc = crc32c::crc32c(&buf[RECORD_HEADER as usize..]);
+        let end = off + len;
+        let (lsn, seq, epoch) = {
+            let mut st = self.lock();
+            loop {
+                if st.log.closing {
+                    return Err(closed_error());
+                }
+                if st.log.broken.is_some() {
+                    return Err(broken_error());
+                }
+                if st.log.head + rec_len - st.log.tail <= cfg.ring.size {
+                    break;
+                }
+                self.st.log_waits.fetch_add(1, Relaxed);
+                self.progress.notify_all();
+                st = self.space.wait(st).expect("cache engine lock poisoned");
+            }
+            let st = &mut *st;
+            let lsn = st.log.head;
+            st.log.head += rec_len;
+            let seq = st.log.next_seq;
+            st.log.next_seq += 1;
+            let epoch = st.log.epoch;
+            st.log.epoch_used = true;
+            if close_epoch {
+                st.log.epoch += 1;
+                st.log.epoch_used = false;
+            }
+            st.log.in_flight.insert(lsn, lsn + rec_len);
+            begin_write(&mut st.index, off, end);
+            (lsn, seq, epoch)
+        };
+        let kind = if data.is_some() { Kind::Write } else { Kind::Trim };
+        let h = Header {
+            cache_uuid: cfg.cache_uuid,
+            seq,
+            lsn,
+            epoch,
+            boot: cfg.boot,
+            data_len,
+            data_crc,
+            entries: vec![Entry { off, len, kind }],
+        };
+        h.encode(&mut buf);
+        let r = cfg.ring.write(&*self.ssd, lsn, &buf);
+        drop(buf);
+        {
+            let mut st = self.lock();
+            let st = &mut *st;
+            st.log.in_flight.remove(&lsn);
+            match &r {
+                Ok(()) => {
+                    let src = if data.is_some() { Src::Log { pos: lsn + RECORD_HEADER } } else { Src::Zero };
+                    st.dirty.insert(off, end, lsn, src);
+                }
+                Err(_) => {
+                    st.log.broken = Some(st.log.broken.map_or(lsn, |b| b.min(lsn)));
+                }
+            }
+            st.log.advance_complete();
+            end_write(&mut st.index, off, end);
+        }
+        self.progress.notify_all();
+        match r {
+            Ok(()) => {
+                self.st.log_records.fetch_add(1, Relaxed);
+                self.st.log_bytes.fetch_add(data.map_or(0, |d| d.len() as u64), Relaxed);
+                Ok(lsn + rec_len)
+            }
+            Err(e) => {
+                self.st.ssd_write_errors.fetch_add(1, Relaxed);
+                self.warn(|| format!("write log record at {lsn} failed; the log takes no more writes: {e}"));
+                Err(e)
+            }
+        }
+    }
+
+    /// Closes the epoch and makes every record reserved so far durable.
+    fn log_flush(&self) -> io::Result<()> {
+        let target = {
+            let mut st = self.lock();
+            if st.log.epoch_used {
+                st.log.epoch += 1;
+                st.log.epoch_used = false;
+            }
+            st.log.head
+        };
+        self.make_durable(target)
+    }
+
+    /// Waits until every record before `target` is written, then makes them
+    /// durable with an SSD flush, shared with concurrent callers.
+    fn make_durable(&self, target: u64) -> io::Result<()> {
+        let mut st = self.lock();
+        loop {
+            if st.log.durable >= target {
+                return Ok(());
+            }
+            if st.log.broken.is_some_and(|b| b < target) {
+                return Err(broken_error());
+            }
+            if st.log.complete < target || st.log.flushing {
+                st = self.progress.wait(st).expect("cache engine lock poisoned");
+                continue;
+            }
+            st.log.flushing = true;
+            let covered = st.log.complete;
+            drop(st);
+            let r = self.ssd.flush();
+            self.st.log_flushes.fetch_add(1, Relaxed);
+            st = self.lock();
+            st.log.flushing = false;
+            match r {
+                Ok(()) => st.log.durable = st.log.durable.max(covered),
+                Err(e) => {
+                    let d = st.log.durable;
+                    st.log.broken = Some(st.log.broken.map_or(d, |b| b.min(d)));
+                    drop(st);
+                    self.progress.notify_all();
+                    self.warn(|| format!("cache flush failed; the log takes no more writes: {e}"));
+                    return Err(e);
+                }
+            }
+            self.progress.notify_all();
+        }
+    }
+
+    /// Makes every completed write durable: on the NAS (write-through) or
+    /// in the log (write-back).
     pub fn flush(&self) -> io::Result<()> {
         let _gate = self.enter()?;
         self.st.flush_ops.fetch_add(1, Relaxed);
+        if self.wlog.is_some() {
+            return self.log_flush();
+        }
         self.nas.flush()
     }
 
     /// Deallocates a range (TRIM). Cached copies are dropped and the whole
-    /// NAS sectors inside the range are trimmed; afterwards the range reads
-    /// as zeros or as its old contents.
+    /// NAS sectors inside the range are trimmed (write-back: when the TRIM
+    /// is written back); afterwards the range reads as zeros or as its old
+    /// contents.
     pub fn unmap(&self, off: u64, len: u64) -> io::Result<()> {
         self.check_io(off, len)?;
         let _gate = self.enter()?;
@@ -764,12 +1358,21 @@ impl Engine {
         }
         self.st.unmap_ops.fetch_add(1, Relaxed);
         let end = off + len;
+        if let Some(cfg) = &self.wlog {
+            let mut at = off;
+            while at < end {
+                let n = (end - at).min(log::MAX_TRIM / MIB * MIB);
+                self.append(cfg, at, n, None, false)?;
+                at += n;
+            }
+            return Ok(());
+        }
         let _order = self.order.read().expect("order lock poisoned");
-        self.begin_write(off, end);
+        begin_write(&mut self.lock().index, off, end);
         let s = self.nas_sector;
         let (a0, a1) = (off.div_ceil(s) * s, end / s * s);
         let r = if a1 > a0 { self.nas.trim(self.nas_base + a0, a1 - a0) } else { Ok(()) };
-        self.end_write(off, end);
+        end_write(&mut self.lock().index, off, end);
         if let Err(e) = r {
             self.st.trim_errors.fetch_add(1, Relaxed);
             self.warn(|| format!("NAS trim of {} bytes at {} failed: {e}", a1 - a0, a0));
@@ -777,19 +1380,53 @@ impl Engine {
         Ok(())
     }
 
-    /// Waits for requests in flight, flushes the NAS, and saves the cache
-    /// map so the next start is warm. Later requests fail.
+    /// Waits for requests in flight, saves the cache map so the next start
+    /// is warm, and (write-through) flushes the NAS. Later requests fail.
+    ///
+    /// Write-back: stops writeback, makes the whole log durable on the SSD
+    /// and verifies what was already sent. The log is kept; the next open
+    /// continues it. If nothing is left in it, the volume's dirty flag is
+    /// cleared.
     pub fn close(&self) -> io::Result<()> {
+        self.lock().log.closing = true;
+        self.space.notify_all();
         let mut closed = self.gate.write().expect("gate lock poisoned");
         if *closed {
             return Ok(());
         }
         *closed = true;
-        let nas_flushed = self.nas.flush();
-        let entries = {
-            let idx = self.lock_index();
-            debug_assert!(idx.idle());
-            idx.export()
+        self.stop_writeback();
+        let mut clean_generation = None;
+        let mut log_failed = None;
+        if self.wlog.is_some() {
+            let complete = self.lock().log.complete;
+            if let Err(e) = self.make_durable(complete) {
+                log_failed = Some(e);
+            }
+            let mut wb = self.wb.lock().unwrap_or_else(|e| e.into_inner());
+            if let Err(e) = self.verify(&mut wb) {
+                self.warn(|| format!("could not flush the NAS at close (writeback continues at the next start): {e}"));
+            }
+            drop(wb);
+            let (verified, head) = {
+                let st = self.lock();
+                (st.log.verified, st.log.head)
+            };
+            if verified == head && log_failed.is_none() {
+                // Nothing is left for the NAS: release the volume.
+                let mut img = self.image.clone();
+                img.flags &= !IMAGE_DIRTY;
+                img.generation += 1;
+                if format::write_image(&*self.nas, &img).and_then(|()| self.nas.flush()).is_ok() {
+                    clean_generation = Some(img.generation);
+                }
+            }
+        }
+        let nas_flushed = if self.wlog.is_some() { Ok(()) } else { self.nas.flush() };
+        let (entries, epoch, durable) = {
+            let st = self.lock();
+            debug_assert!(st.index.idle());
+            (st.index.export(), st.log.epoch, st.log.durable)
         };
         let mut sb = self.sb.lock().expect("superblock lock poisoned");
         // The cached data must be durable before the map that describes it.
@@ -804,9 +1441,20 @@ impl Engine {
         sb.checkpoint_entries = entries.len() as u64;
         sb.checkpoint_crc = crc;
         sb.closed = unix_now();
+        if let Some(g) = clean_generation {
+            sb.image_generation = g;
+        }
+        if self.wlog.is_some() {
+            // Every record before it must be found again at the next open.
+            sb.log_epoch = epoch;
+            sb.log_head = durable;
+        }
         format::write_superblock(&*self.ssd, &sb)?;
         self.ssd.flush()?;
-        nas_flushed
+        match log_failed {
+            Some(e) => Err(e),
+            None => nas_flushed,
+        }
     }
 }
 
@@ -938,11 +1586,19 @@ pub fn format_image(nas: &dyn Storage, p: &ImageParams) -> io::Result<ImageHeade
     Ok(h)
 }
 
-/// Initializes a cache device (a partition or a preallocated file). Any
-/// cached data on it is forgotten.
+/// Initializes a write-through cache device (a partition or a preallocated
+/// file). Any cached data on it is forgotten.
 pub fn create_cache(ssd: &dyn Storage, cache_uuid: Uuid) -> io::Result<Superblock> {
-    let layout = format::Layout::compute(ssd.size())
-        .ok_or_else(|| invalid(format!("a cache device of {} bytes is too small", ssd.size())))?;
+    create_cache_with_log(ssd, cache_uuid, 0)
+}
+
+/// Initializes a cache device with a write log of `log_size` bytes (0 for
+/// write-through; otherwise a multiple of 1 MiB of at least 64 MiB). Any
+/// cached data on it is forgotten.
+pub fn create_cache_with_log(ssd: &dyn Storage, cache_uuid: Uuid, log_size: u64) -> io::Result<Superblock> {
+    let layout = format::Layout::compute_with_log(ssd.size(), log_size).ok_or_else(|| {
+        invalid(format!("a cache device of {} bytes is too small for a write log of {log_size} bytes", ssd.size()))
+    })?;
     if ssd.sector_size() as u64 > 4096 {
         return Err(invalid("the cache device's sectors are larger than 4 KiB"));
     }
@@ -959,8 +1615,18 @@ pub fn create_cache(ssd: &dyn Storage, cache_uuid: Uuid) -> io::Result<Superbloc
         checkpoint_crc: 0,
         created: unix_now(),
         closed: 0,
+        log_tail: 0,
+        log_tail_seq: 1,
+        log_epoch: 1,
+        log_head: 0,
+        boot: 0,
+        log_tail_boot: 0,
     };
     ssd.write_at(0, &AlignedBuf::zeroed(MIB as usize))?;
+    if log_size > 0 {
+        // A fresh log must not start on a valid-looking record.
+        ssd.write_at(layout.log_offset, &AlignedBuf::zeroed(log::RECORD_HEADER as usize))?;
+    }
     let mut block = AlignedBuf::zeroed(HEADER_SIZE);
     block.copy_from_slice(&sb.encode());
     for off in format::SUPERBLOCK_OFFSETS {

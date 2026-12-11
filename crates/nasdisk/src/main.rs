@@ -61,7 +61,9 @@ allowed_services (default MSiSCSI on Windows: the initiator's service,
 whose process opens its connections), workers (8), io (handles, or
 overlapped: how the NAS disk and the cache file are read and written on
 Windows), handles (16, with io = handles), fetch_unit (64K),
-stats_interval (60 seconds), warm_start (yes).
+stats_interval (60 seconds), warm_start (yes), log_size (0: the size of
+the write log cache-create makes; 0 makes a write-through cache, where
+writes go straight to the NAS).
 
 serve options:
   -v, --verbose         More logging (repeat for protocol traces)
@@ -69,6 +71,10 @@ serve options:
 
 cache-create options:
   --size SIZE           Cache size (default: cache_size)
+  --log-size SIZE       Write log size, at least 64M, or 0 for a
+                        write-through cache (default: log_size). With a
+                        log, writes complete once the cache file has them
+                        and reach the NAS in the background.
   --replace             Replace an existing cache file (its data is lost)
 
 image-format options:

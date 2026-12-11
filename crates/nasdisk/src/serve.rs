@@ -65,6 +65,17 @@ pub fn serve(args: &[String]) -> Result<(), String> {
     } else {
         info!("cold start: {}", report.cold_reason);
     }
+    if report.write_back {
+        info!(
+            "write-back: {} write log; {} records ({}) from earlier runs still to be written back",
+            fmt_size(report.log_size),
+            report.log_records,
+            fmt_size(report.log_dirty_bytes)
+        );
+        engine.start_writeback().map_err(|e| format!("cannot start writeback: {e}"))?;
+    } else {
+        info!("write-through: writes go straight to the NAS");
+    }
 
     let started = Instant::now();
     let result = run(&cfg, &engine, chap);
@@ -79,6 +90,13 @@ pub fn serve(args: &[String]) -> Result<(), String> {
         (Ok(()), Err(e)) => Err(format!("cannot close the cache cleanly (the next start will be cold): {e}")),
         (Ok(()), Ok(())) => {
             info!("closed: the cache map was saved");
+            if total.log.used > 0 {
+                info!(
+                    "{} of the write log is not yet on the NAS; writeback continues at the next start, and the \
+                     volume stays tied to this cache until then",
+                    fmt_size(total.log.used)
+                );
+            }
             Ok(())
         }
     }
@@ -132,7 +150,7 @@ fn run(
         if !interval.is_zero() && at >= next {
             let (now, now_target) = (engine.stats(), target.stats());
             let d = now.since(&last);
-            if d.read_ops + d.write_ops + d.flush_ops + d.unmap_ops > 0 {
+            if d.read_ops + d.write_ops + d.flush_ops + d.unmap_ops + d.wb_batches + d.wb_verifies > 0 {
                 info!(
                     "last {} s: {}",
                     interval.as_secs(),
@@ -272,11 +290,33 @@ fn activity(d: &Stats, evictions: u64, t: &TargetStats, secs: f64) -> String {
     if d.fills_dropped > 0 {
         s += &format!(", fills dropped {}", d.fills_dropped);
     }
-    let errors = d.ssd_read_errors + d.ssd_write_errors + d.trim_errors;
+    if d.log.size > 0 {
+        s += &format!(
+            "; log {} of {} used ({} unsent, {} unverified, {} dirty), {} records, cache flushes {}, waits for \
+             space {}; written back {} in {} writes ({} batches, {} trims, {} partial-sector reads), NAS flushes \
+             {} ({} for overlaps)",
+            mib(d.log.used),
+            mib(d.log.size),
+            mib(d.log.unsent),
+            mib(d.log.unverified),
+            mib(d.log.dirty_bytes),
+            d.log_records,
+            d.log_flushes,
+            d.log_waits,
+            mib(d.wb_bytes),
+            d.wb_writes,
+            d.wb_batches,
+            d.wb_trims,
+            d.wb_rmw_reads,
+            d.wb_verifies,
+            d.wb_overlap_verifies
+        );
+    }
+    let errors = d.ssd_read_errors + d.ssd_write_errors + d.trim_errors + d.wb_errors;
     if errors > 0 {
         s += &format!(
-            "; ERRORS: SSD reads {}, SSD writes {}, NAS trims {}",
-            d.ssd_read_errors, d.ssd_write_errors, d.trim_errors
+            "; ERRORS: SSD reads {}, SSD writes {}, NAS trims {}, writeback {}",
+            d.ssd_read_errors, d.ssd_write_errors, d.trim_errors, d.wb_errors
         );
     }
     let tm = timing(d, t, secs);

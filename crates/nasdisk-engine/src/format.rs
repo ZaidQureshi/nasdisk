@@ -269,7 +269,8 @@ pub const NO_CHECKPOINT: u32 = u32::MAX;
 /// size 84, slot count 88, data offset 96, checkpoint offsets 104 and 112,
 /// checkpoint area size 120, checkpoint copy 128, checkpoint entries 136,
 /// checkpoint CRC 144, log offset 152, log size 160, created 168, closed
-/// 176, CRC 4092.
+/// 176, log tail 184, log tail sequence 192, log epoch 200, log head 208,
+/// boot 216, log tail boot 224, CRC 4092.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Superblock {
     pub version: u32,
@@ -288,6 +289,19 @@ pub struct Superblock {
     pub checkpoint_crc: u32,
     pub created: u64,
     pub closed: u64,
+    /// The write log's tail: every record before it is durable on the NAS.
+    pub log_tail: u64,
+    /// Sequence number of the record expected at the tail.
+    pub log_tail_seq: u64,
+    /// Epoch number for the next records, at the last update.
+    pub log_epoch: u64,
+    /// End of the last record, written at a clean close (0 otherwise).
+    pub log_head: u64,
+    /// Counts opens; stamped on log records (see [`crate::log`]).
+    pub boot: u64,
+    /// The lowest boot number the record at the log's tail can have: a
+    /// record there from an earlier boot is stale.
+    pub log_tail_boot: u64,
 }
 
 /// Where everything lives on the cache device.
@@ -304,23 +318,42 @@ pub struct Layout {
     /// The two areas that hold saved cache maps.
     pub checkpoint_offsets: [u64; 2],
     pub checkpoint_size: u64,
-    /// The write log (later phases; empty in this version).
+    /// The write log; empty for a write-through cache.
     pub log_offset: u64,
     pub log_size: u64,
 }
 
+/// Smallest write log the format accepts. Records are split to at most a
+/// quarter of the log, so any size works; tools should suggest far more
+/// (see [`SUGGESTED_MIN_LOG_SIZE`]).
+pub const MIN_LOG_SIZE: u64 = 1 << 20;
+
+/// Smallest write log worth using on a real disk: room for several records
+/// of the largest size.
+pub const SUGGESTED_MIN_LOG_SIZE: u64 = 64 << 20;
+
 impl Layout {
-    /// Lays out a cache device of `size` bytes: superblocks in the first MiB,
-    /// then two checkpoint areas, then the line slots.
+    /// Lays out a write-through cache device of `size` bytes.
     pub fn compute(size: u64) -> Option<Layout> {
+        Self::compute_with_log(size, 0)
+    }
+
+    /// Lays out a cache device of `size` bytes: superblocks in the first MiB,
+    /// two checkpoint areas, a write log of `log_size` bytes (0, or a
+    /// multiple of 1 MiB of at least [`MIN_LOG_SIZE`]), then the line slots.
+    pub fn compute_with_log(size: u64, log_size: u64) -> Option<Layout> {
         let total = size / MIB * MIB;
-        if total < 4 * MIB {
+        if log_size != 0 && (log_size % MIB != 0 || log_size < MIN_LOG_SIZE) {
             return None;
         }
-        let avail = total - MIB;
+        if total < 4 * MIB + log_size {
+            return None;
+        }
+        let avail = total - MIB - log_size;
         let est = avail / (LINE_SIZE + 2 * ENTRY_SIZE as u64);
         let checkpoint_size = (HEADER_SIZE as u64 + est * ENTRY_SIZE as u64).next_multiple_of(MIB);
-        let data_offset = MIB + 2 * checkpoint_size;
+        let log_offset = MIB + 2 * checkpoint_size;
+        let data_offset = log_offset + log_size;
         if data_offset >= total {
             return None;
         }
@@ -339,8 +372,8 @@ impl Layout {
             data_offset,
             checkpoint_offsets: [MIB, MIB + checkpoint_size],
             checkpoint_size,
-            log_offset: data_offset,
-            log_size: 0,
+            log_offset,
+            log_size,
         })
     }
 
@@ -352,11 +385,13 @@ impl Layout {
             && self.total <= device_size
             && self.slots >= 2
             && self.slots <= u32::MAX as u64
-            && self.log_size == 0
+            && (self.log_size == 0 || (self.log_size % MIB == 0 && self.log_size >= MIN_LOG_SIZE))
+            && self.log_offset % MIB == 0
             && self.data_offset % MIB == 0
             && self.checkpoint_offsets[0] >= MIB
             && self.checkpoint_offsets[1] >= self.checkpoint_offsets[0] + self.checkpoint_size
-            && self.checkpoint_offsets[1] + self.checkpoint_size <= self.data_offset
+            && self.checkpoint_offsets[1] + self.checkpoint_size <= self.log_offset
+            && self.log_offset.checked_add(self.log_size).is_some_and(|e| e <= self.data_offset)
             && HEADER_SIZE as u64 + self.slots * ENTRY_SIZE as u64 <= self.checkpoint_size
             && self
                 .slots
@@ -399,6 +434,12 @@ impl Superblock {
         put_u64(&mut b, 160, l.log_size);
         put_u64(&mut b, 168, self.created);
         put_u64(&mut b, 176, self.closed);
+        put_u64(&mut b, 184, self.log_tail);
+        put_u64(&mut b, 192, self.log_tail_seq);
+        put_u64(&mut b, 200, self.log_epoch);
+        put_u64(&mut b, 208, self.log_head);
+        put_u64(&mut b, 216, self.boot);
+        put_u64(&mut b, 224, self.log_tail_boot);
         seal(&mut b);
         b
     }
@@ -433,6 +474,12 @@ impl Superblock {
             checkpoint_crc: get_u32(b, 144),
             created: get_u64(b, 168),
             closed: get_u64(b, 176),
+            log_tail: get_u64(b, 184),
+            log_tail_seq: get_u64(b, 192),
+            log_epoch: get_u64(b, 200),
+            log_head: get_u64(b, 208),
+            boot: get_u64(b, 216),
+            log_tail_boot: get_u64(b, 224),
         };
         if s.version != FORMAT_VERSION {
             return Err(bad(format!("cache version {} is not supported; create the cache again", s.version)));
@@ -605,6 +652,27 @@ mod tests {
     }
 
     #[test]
+    fn layouts_with_a_log() {
+        assert!(Layout::compute_with_log(1 << 30, 1 << 19).is_none(), "too small a log");
+        assert!(Layout::compute_with_log(1 << 30, MIN_LOG_SIZE + 4096).is_none(), "not whole MiB");
+        assert!(Layout::compute_with_log(MIN_LOG_SIZE + 2 * MIB, MIN_LOG_SIZE).is_none(), "no room for slots");
+        for (size, log) in
+            [(16u64 << 20, MIN_LOG_SIZE), (256 << 20, 64 << 20), (48 << 30, 8 << 30), ((1 << 40) + 12345, 32 << 30)]
+        {
+            let l = Layout::compute_with_log(size, log).unwrap();
+            l.validate(size).unwrap();
+            assert_eq!(l.log_size, log);
+            assert_eq!(l.log_offset, l.checkpoint_offsets[1] + l.checkpoint_size);
+            assert_eq!(l.data_offset, l.log_offset + log);
+            assert!(l.data_offset + l.slots * LINE_SIZE <= l.total);
+        }
+        // Without a log the layout is what earlier versions made.
+        let a = Layout::compute(48 << 30).unwrap();
+        assert_eq!(a.log_offset, a.data_offset);
+        assert_eq!(a, Layout::compute_with_log(48 << 30, 0).unwrap());
+    }
+
+    #[test]
     fn superblock_roundtrip_and_alternation() {
         let ssd = MemStorage::new(64 << 20, 4096);
         let mut s = Superblock {
@@ -620,6 +688,12 @@ mod tests {
             checkpoint_crc: 0,
             created: 1,
             closed: 0,
+            log_tail: 5 << 20,
+            log_tail_seq: 9,
+            log_epoch: 3,
+            log_head: 0,
+            boot: 2,
+            log_tail_boot: 2,
         };
         assert_eq!(Superblock::decode(&s.encode()).unwrap(), s);
         write_superblock(&ssd, &s).unwrap();

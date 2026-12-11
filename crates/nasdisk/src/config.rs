@@ -31,6 +31,8 @@ pub struct Config {
     pub cache_path: PathBuf,
     /// Size for `cache-create`.
     pub cache_size: Option<u64>,
+    /// Write log size for `cache-create`: 0 makes a write-through cache.
+    pub log_size: u64,
     pub listen: SocketAddr,
     /// Short name of the disk: the target alias and the end of its IQN.
     pub name: String,
@@ -78,6 +80,7 @@ impl Config {
         let mut nas_sector = 4096u32;
         let mut cache_path = None;
         let mut cache_size = None;
+        let mut log_size = 0u64;
         let mut listen: SocketAddr = "127.0.0.1:3260".parse().unwrap();
         let mut name = "nasdisk".to_string();
         let mut iqn = None;
@@ -112,6 +115,7 @@ impl Config {
                 }
                 "cache_path" => cache_path = Some(PathBuf::from(v)),
                 "cache_size" => cache_size = Some(parse_size(v).map_err(at)?),
+                "log_size" => log_size = parse_size(v).map_err(at)?,
                 "listen" => listen = v.parse().map_err(|_| at(format!("{v:?} is not an address:port")))?,
                 "listen_anywhere" => listen_anywhere = yes_no(k, v).map_err(at)?,
                 "name" => {
@@ -184,6 +188,7 @@ impl Config {
             nas,
             cache_path: cache_path.ok_or("set cache_path")?,
             cache_size,
+            log_size,
             listen,
             name,
             iqn,
