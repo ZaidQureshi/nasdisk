@@ -966,10 +966,7 @@ impl Engine {
     fn run_job(&self, job: &Job) -> io::Result<()> {
         match &job.work {
             Work::Write(u) => self.send_unit(u, &job.data, job.batch, job.link_epoch),
-            &Work::Trim(a0, a1) => {
-                self.send_trim(a0, a1, job.link_epoch);
-                Ok(())
-            }
+            &Work::Trim(a0, a1) => self.send_trim(a0, a1, job.link_epoch),
         }
     }
 
@@ -1016,21 +1013,36 @@ impl Engine {
         Ok(())
     }
 
-    /// TRIMs are advisory: a failure is only counted and reported (not
-    /// when the NAS is unreachable; the verify that follows fails then, and
-    /// writeback sends the TRIM again).
-    fn send_trim(&self, a0: u64, a1: u64, epoch: u64) {
-        match self.link.trim(self.nas_base + a0, a1 - a0, self.link.due(Class::Advisory).in_epoch(epoch)) {
+    /// Trims whole NAS sectors `[a0, a1)` of the virtual disk. A trim is
+    /// never skipped: the range read as zeros from the log, and must on the
+    /// NAS too, or the NAS image would not be a state the disk was in (a
+    /// trim that replaced earlier writes of its batch would bring back data
+    /// older than them, next to later epochs). So a NAS that refuses the
+    /// trim gets zeros written there instead (ZFS keeps compressed zero
+    /// blocks as holes, which frees the space as well), and an unreachable
+    /// NAS fails the job like a failed write.
+    fn send_trim(&self, a0: u64, a1: u64, epoch: u64) -> io::Result<()> {
+        let e = match self.link.trim(self.nas_base + a0, a1 - a0, self.link.due(Class::Advisory).in_epoch(epoch)) {
             Ok(()) => {
                 self.st.wb_trims.fetch_add(1, Relaxed);
+                return Ok(());
             }
-            Err(e) => {
-                self.st.trim_errors.fetch_add(1, Relaxed);
-                if crate::link::fault_of(&e).is_none() {
-                    self.warn(|| format!("NAS trim of {} bytes at {} failed: {e}", a1 - a0, a0));
-                }
-            }
+            Err(e) if crate::link::fault_of(&e).is_some() => return Err(e),
+            Err(e) => e,
+        };
+        self.st.trim_errors.fetch_add(1, Relaxed);
+        self.warn(|| format!("NAS trim of {} bytes at {a0} failed ({e}); writing zeros there instead", a1 - a0));
+        let zeros = AlignedBuf::zeroed((a1 - a0).min(MAX_UNIT) as usize);
+        let mut at = a0;
+        while at < a1 {
+            let n = (a1 - at).min(MAX_UNIT);
+            let due = self.link.due(Class::Writeback).in_epoch(epoch);
+            self.link.write(self.nas_base + at, &zeros[..n as usize], due)?;
+            self.st.wb_writes.fetch_add(1, Relaxed);
+            self.st.wb_bytes.fetch_add(n, Relaxed);
+            at += n;
         }
+        Ok(())
     }
 
     /// Copies the whole 4 KiB blocks of a NAS write into the read cache, as

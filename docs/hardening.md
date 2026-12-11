@@ -350,6 +350,16 @@ size, so Windows aligns its trims with blocks ZFS can free. Windows'
 retrim logs "slab size is too small" (Defrag event 264) for this disk but
 still trims; that stays.
 
+Writeback never skips a TRIM (found by the crash simulator once it sent
+the writes of a batch one at a time). A trimmed range reads as zeros from
+the log, and a TRIM that writeback merged over earlier writes of its batch
+replaces them; a NAS that kept its old data there would hold data older
+than those writes, next to later epochs. So a TRIM the NAS refuses is
+written back as zeros (ZFS keeps compressed zero blocks as holes, so the
+space is freed too), and one that fails because the NAS is unreachable
+fails its batch like a write: writeback sends it again from the verified
+point. Until Step 2 such TRIMs were only counted.
+
 ## Testing
 
 - The crash simulator gains NAS hangs (requests block until released),

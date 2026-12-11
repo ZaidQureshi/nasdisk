@@ -171,7 +171,8 @@ crash could take out of the log.
 
 A NAS write or flush error makes writeback start again from the verified
 LSN after a pause (100 ms, doubling up to 30 s): the NAS may have lost
-writes it had acknowledged.
+writes it had acknowledged. A TRIM the NAS refuses is written back as zeros
+instead; see `docs/hardening.md`, section 10.
 
 **Reads first.** While a foreground read waits for the NAS, writeback
 keeps at most 2 writes in flight instead of 8, unless the log is more than

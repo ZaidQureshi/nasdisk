@@ -883,3 +883,27 @@ fn written_back_data_is_read_from_the_cache() {
         e.close().unwrap();
     }
 }
+
+#[test]
+fn a_trim_the_nas_refuses_is_written_back_as_zeros() {
+    let (nas, ssd) = setup(4, 8, 2, MemStorage::new(8 * MIB, 4096));
+    let (e, _) = open(&nas, &ssd);
+    e.write(0, &[7u8; 256 << 10], false).unwrap();
+    e.drain().unwrap();
+    nas.faults.fail_trims.store(true, SeqCst);
+    // A write and then a trim over it: writeback sends only the trim. If
+    // the NAS kept its old data there, it would hold data older than the
+    // write, which the disk never held after it.
+    e.write(64 << 10, &[8u8; 64 << 10], false).unwrap();
+    e.unmap(0, 192 << 10).unwrap();
+    e.drain().unwrap();
+    let n = nas_contents(&nas, 256 << 10);
+    assert!(n[..192 << 10].iter().all(|&x| x == 0), "the NAS kept data the trim covered");
+    assert!(n[192 << 10..].iter().all(|&x| x == 7));
+    let st = e.stats();
+    assert!(st.trim_errors > 0 && st.wb_trims == 0 && st.wb_errors == 0, "{st:?}");
+    let mut b = vec![1u8; 256 << 10];
+    e.read(0, &mut b).unwrap();
+    assert!(b == n);
+    e.close().unwrap();
+}
