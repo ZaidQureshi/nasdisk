@@ -24,8 +24,8 @@ pub mod storage;
 pub mod win;
 
 pub use engine::{
-    create_cache, create_cache_with_log, discard_cache, format_image, pending_log, set_warning_sink, DiscardReport,
-    Engine, ImageParams, LogStats, OpenReport, Options, PendingLog, Stats, Step,
+    create_cache, create_cache_with_log, discard_cache, format_image, pending_log, release_image, set_warning_sink,
+    DiscardReport, Engine, ImageParams, LogStats, OpenReport, Options, PendingLog, Stats, Step,
 };
 pub use format::Uuid;
 pub use index::IndexStats;

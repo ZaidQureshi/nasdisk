@@ -74,6 +74,24 @@ verified point, since the NAS may have lost what was sent after it. An
 error on a request that a probe then finds harmless (a bad block, say) only
 fails that request.
 
+**Probes.** A probe reads both header copies through the current handle
+first. Only if that read fails with an error (a dead handle) does it find
+the disk again by serial number and open it; a probe that times out keeps
+the handle, since a new one would reach the NAS the same way. A new handle,
+or a new connection identity (section 2), makes a new incarnation of the
+link: a foreground request that failed is tried once more if the link
+comes back as a new incarnation, and fails with its own error if it comes
+back as it was.
+
+**Writeback across an outage.** Every writeback request carries the
+link's up epoch from when writeback last started from the verified point.
+Once the link has been down and up again, those requests fail at once, so
+nothing is sent on the far side of an outage until writeback has started
+again from the verified point.
+
+**Settings.** `nas_wait` (15 s, at most 20) and `nas_fail_fast` (120 s) in
+the configuration; writeback's own deadline is 60 s.
+
 **Fenced.** If the header is not the one this process wrote (the volume
 was rolled back, reformatted or attached elsewhere), the link is fenced:
 nothing is written to the NAS until restart, reads that need it fail, and an
@@ -123,6 +141,16 @@ In write-through mode there is no log to send again from, so a hidden NAS
 reboot can lose unflushed writes, as with any iSCSI disk; nasdisk logs a
 warning when the identity changes.
 
+**Limit.** Between the hidden restart and the next check, writeback may
+send writes of later epochs to a NAS that lost unflushed writes of earlier
+ones, so the NAS image alone is briefly not a crash state (the crash
+simulator found this window). The resend from the verified point repairs
+it; the log keeps everything meanwhile. It matters only if the cache
+device is lost, or a NAS snapshot is taken and later restored, inside that
+window, which lasts until the next verify (at most 5 s today). Step 2 can
+shorten it to one batch by checking the identity before each batch, once
+the check's cost is measured on beast (serve's totals print it).
+
 ## 3. The volume header and rollbacks
 
 The header's generation changes when a cache attaches and, in write-back
@@ -139,9 +167,11 @@ rollback to it goes unnoticed:
 **New header fields** (format version 1 still; old headers read them as
 zero):
 
-- `sequence` (offset 104) counts every header write and picks the copy, A
-  or B, so a torn header write always leaves the previous one. The newest
-  copy is the one with the higher sequence (generation for old headers).
+- `sequence` (offset 104) counts every header write. Each write goes to
+  the copy, A or B, that does not hold the newest header, so a torn header
+  write always leaves the previous one. The newest copy is the one with the
+  higher (generation, sequence). After a header write fails, the next one
+  first reads both copies to learn which is newest.
 - `marker` (offset 112): in write-back mode, the verified log position the
   cache has recorded. Every verify writes it, just before the NAS flush
   that covers the data, so the marker on the NAS is never behind the
@@ -176,9 +206,14 @@ to the newest snapshot and start again. The message names both.
   when its cache is lost for good. The volume is then a crash state (see
   `docs/write-back.md`, guarantee 3), so Windows treats it like a disk after
   a power cut.
-- `nasdisk detach`: the running service logs the drive out (if Windows
-  refuses, it names the program holding the drive), writes everything
-  back, releases the volume and stops. `nasdisk status` shows the progress.
+- `nasdisk detach` (step 3): the running service logs the drive out (if
+  Windows refuses, it names the program holding the drive), writes
+  everything back, releases the volume and stops. `nasdisk status` shows
+  the progress.
+
+Open also says which command fits: a volume tied to another cache's log
+points to `image-release --force` for a lost cache, and a rolled-back
+volume to `cache-discard`.
 
 ## 5. Starting and stopping with Windows
 
@@ -287,6 +322,9 @@ still trims; that stays.
   the header copies, and the new commands.
 - Target tests for aborts that do not stall the connection and for the new
   sense codes.
+- End-to-end tests of the commands against `serve`: a refused rollback,
+  `cache-discard`, `cache-create --replace` with and without
+  `--discard-unwritten`, and `image-release --force` after a lost cache.
 - Beast trials, one per step below.
 
 ## Steps

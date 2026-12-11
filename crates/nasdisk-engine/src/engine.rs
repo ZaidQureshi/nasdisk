@@ -640,7 +640,8 @@ impl Engine {
         let bound_here = image.cache_uuid == sb.cache_uuid && sb.image_uuid == image.image_uuid;
         if image.flags & IMAGE_DIRTY != 0 && !(write_back && bound_here) {
             return Err(invalid(format!(
-                "cache {} still holds data for this volume that has not reached the NAS; attach that cache",
+                "cache {} still holds data for this volume that has not reached the NAS; attach that cache (if it \
+                 is lost, nasdisk image-release --force unties the volume from it)",
                 image.cache_uuid
             )));
         }
@@ -674,13 +675,22 @@ impl Engine {
                     sb.image_uuid
                 )));
             }
+            if let (Some(why), true) = (older_than_cache(&image, &sb, bound_here), scan.records > 0) {
+                return Err(invalid(format!(
+                    "the NAS volume is older than this cache's record of it ({why}): it was rolled back to a \
+                     snapshot or restored. The {} records in the write log cannot be written back over it. Either \
+                     keep the volume as it is and drop what the cache holds for it (nasdisk cache-discard), or roll \
+                     the zvol forward to its newest snapshot and start again",
+                    scan.records
+                )));
+            }
             if scan.records > 0 && image.flags & IMAGE_DIRTY == 0 {
                 // Only a close with an empty log releases the volume, so it
                 // was released by something else: the log may be older than
                 // what the volume holds now.
                 return Err(invalid(format!(
                     "this cache's write log holds {} records for the volume, but the volume was released since; \
-                     they are not replayed over what it holds now",
+                     they are not replayed over what it holds now (nasdisk cache-discard drops them)",
                     scan.records
                 )));
             }
@@ -695,15 +705,6 @@ impl Engine {
             }
             if dirty.extents().any(|e| e.end > image.virtual_size) {
                 return Err(invalid("the write log holds data beyond the end of the volume"));
-            }
-            if let (Some(why), true) = (older_than_cache(&image, &sb, bound_here), scan.records > 0) {
-                return Err(invalid(format!(
-                    "the NAS volume is older than this cache's record of it ({why}): it was rolled back to a \
-                     snapshot or restored. The {} records in the write log cannot be written back over it. Either \
-                     keep the volume as it is and drop what the cache holds for it (nasdisk cache-discard), or roll \
-                     the zvol forward to its newest snapshot and start again",
-                    scan.records
-                )));
             }
             log_records = scan.records;
             logst = LogState {
@@ -1858,21 +1859,30 @@ pub struct DiscardReport {
 /// for a record of the new one.
 pub fn discard_cache(nas: &dyn Storage, ssd: &dyn Storage, new_uuid: Uuid) -> io::Result<DiscardReport> {
     let (sb, pending) = pending_log(ssd)?;
-    let mut report = DiscardReport { pending, released: false };
-    if let ImageState::Formatted { header, copy } = format::read_image(nas)? {
-        let bound = header.cache_uuid == sb.cache_uuid && header.image_uuid == sb.image_uuid;
-        if bound && header.flags & IMAGE_DIRTY != 0 {
-            format::write_next_image(nas, &header, copy, |h| {
-                h.flags &= !IMAGE_DIRTY;
-                h.generation += 1;
-            })?;
-            nas.flush()?;
-            report.released = true;
-        }
-    }
+    let released = release_image(nas, Some(&sb))?.is_some();
     create_cache_with_log(ssd, new_uuid, sb.layout.log_size)?;
     ssd.flush()?;
-    Ok(report)
+    Ok(DiscardReport { pending, released })
+}
+
+/// Releases a volume marked as having data in a cache's write log, so that
+/// any cache may attach it as it is: clears the mark and moves the
+/// generation on (caches that knew the volume start cold). With `cache`,
+/// only if that cache is the one it is marked for. Returns the header as it
+/// was, if it was released. Whatever the log held for the volume is then
+/// lost to it.
+pub fn release_image(nas: &dyn Storage, cache: Option<&Superblock>) -> io::Result<Option<ImageHeader>> {
+    let ImageState::Formatted { header, copy } = format::read_image(nas)? else { return Ok(None) };
+    let ours = cache.map_or(true, |sb| header.cache_uuid == sb.cache_uuid && header.image_uuid == sb.image_uuid);
+    if !ours || header.flags & IMAGE_DIRTY == 0 {
+        return Ok(None);
+    }
+    format::write_next_image(nas, &header, copy, |h| {
+        h.flags &= !IMAGE_DIRTY;
+        h.generation += 1;
+    })?;
+    nas.flush()?;
+    Ok(Some(header))
 }
 
 /// Initializes a write-through cache device (a partition or a preallocated

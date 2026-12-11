@@ -54,6 +54,12 @@ pub struct Config {
     /// Seconds between statistics lines; 0 turns them off.
     pub stats_interval: u64,
     pub warm_start: bool,
+    /// How long a request that needs the NAS may wait for it before
+    /// Windows is told to try again (seconds; kept under Windows' 25 s
+    /// command timeout).
+    pub nas_wait: u64,
+    /// After this many seconds without the NAS, such requests fail at once.
+    pub nas_fail_fast: u64,
 }
 
 fn yes_no(key: &str, v: &str) -> Result<bool, String> {
@@ -95,6 +101,8 @@ impl Config {
         let mut stats_interval = 60u64;
         let mut warm_start = true;
         let mut listen_anywhere = false;
+        let mut nas_wait = 15u64;
+        let mut nas_fail_fast = 120u64;
 
         for (n, raw) in text.lines().enumerate() {
             let line = raw.split('#').next().unwrap_or("").trim();
@@ -160,6 +168,15 @@ impl Config {
                 }
                 "stats_interval" => stats_interval = number(k, v).map_err(at)?,
                 "warm_start" => warm_start = yes_no(k, v).map_err(at)?,
+                "nas_wait" => {
+                    nas_wait = number(k, v).map_err(at)?;
+                    if !(1..=20).contains(&nas_wait) {
+                        return Err(at(
+                            "nas_wait must be 1 to 20 seconds (Windows gives up on a command after 25)".into()
+                        ));
+                    }
+                }
+                "nas_fail_fast" => nas_fail_fast = number(k, v).map_err(at)?,
                 _ => return Err(at(format!("unknown setting {k:?}"))),
             }
         }
@@ -208,6 +225,8 @@ impl Config {
             fetch_unit,
             stats_interval,
             warm_start,
+            nas_wait,
+            nas_fail_fast,
         })
     }
 }
@@ -270,5 +289,9 @@ mod tests {
         assert!(parse("nas_serial = a\ncache_path = x\nhandles = 4").unwrap_err().contains("only with io = handles"));
         assert!(parse("nas_serial = a\ncache_path = x\nio = handles\nhandles = 65").is_err());
         assert!(parse("nas_serial = a\ncache_path = x\nio = async").unwrap_err().contains("io must be"));
+        let c = parse("nas_serial = a\ncache_path = x\nnas_wait = 10\nnas_fail_fast = 300").unwrap();
+        assert_eq!((c.nas_wait, c.nas_fail_fast), (10, 300));
+        assert!(parse("nas_serial = a\ncache_path = x\nnas_wait = 30").unwrap_err().contains("25"));
+        assert!(parse("nas_serial = a\ncache_path = x\nnas_wait = 0").is_err());
     }
 }

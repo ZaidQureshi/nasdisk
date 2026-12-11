@@ -13,6 +13,7 @@ mod bench;
 mod config;
 mod device;
 mod lock;
+mod nas;
 mod probe;
 mod ramdisk;
 mod readtree;
@@ -36,8 +37,11 @@ Commands:
                  (Windows)
   cache-create   Create the cache file and initialize it
   cache-info     Show the cache's state
+  cache-discard  Empty the cache, dropping writes its write log has not yet
+                 written back (for a volume rolled back on the NAS)
   image-format   Format the NAS volume for nasdisk (DESTROYS ITS DATA)
   image-info     Show the NAS volume's header
+  image-release  Untie the volume from a lost cache's write log
   chap-create    Write a new random CHAP secret for the loopback login
   list-disks     List the disks Windows sees, with their serial numbers
   spike-target   Serve a RAM disk over iSCSI (Phase 0 loopback benchmark)
@@ -67,7 +71,10 @@ handles: how the NAS disk and the cache file are read and written on
 Windows), handles (16, only with io = handles), fetch_unit (64K),
 stats_interval (60 seconds), warm_start (yes), log_size (0: the size of
 the write log cache-create makes; 0 makes a write-through cache, where
-writes go straight to the NAS).
+writes go straight to the NAS), nas_wait (15: seconds a request that
+needs the NAS waits for it before Windows is told to retry, at most 20),
+nas_fail_fast (120: seconds without the NAS after which such requests
+fail at once).
 
 serve options:
   -v, --verbose         More logging (repeat for protocol traces)
@@ -79,7 +86,18 @@ cache-create options:
                         write-through cache (default: log_size). With a
                         log, writes complete once the cache file has them
                         and reach the NAS in the background.
-  --replace             Replace an existing cache file (its data is lost)
+  --replace             Replace an existing cache file (its cached data is
+                        lost; refused while its write log holds writes the
+                        NAS lacks)
+  --discard-unwritten   With --replace: drop those writes too
+
+cache-discard options:
+  --yes                 Required: confirms that the cache's contents, and
+                        writes not yet written back, may be dropped
+
+image-release options:
+  --force               Required: confirms that writes only the cache's
+                        write log holds may be lost
 
 image-format options:
   --yes-destroy-data    Required: confirms that the volume may be wiped
@@ -144,6 +162,8 @@ fn main() -> ExitCode {
         Some("stop") => serve::stop(&args[1..]),
         Some("cache-create") => admin::cache_create(&args[1..]),
         Some("cache-info") => admin::cache_info(&args[1..]),
+        Some("cache-discard") => admin::cache_discard(&args[1..]),
+        Some("image-release") => admin::image_release(&args[1..]),
         Some("image-format") => admin::image_format(&args[1..]),
         Some("image-info") => admin::image_info(&args[1..]),
         Some("chap-create") => admin::chap_create(&args[1..]),

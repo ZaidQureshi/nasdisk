@@ -182,6 +182,9 @@ pub struct LinkStatus {
     pub abandoned: u64,
     /// Requests that outlived their deadline, in all.
     pub timeouts: u64,
+    /// Times the connection identity was read, and the time that took.
+    pub connection_checks: u64,
+    pub connection_check_time: Duration,
 }
 
 struct State {
@@ -371,6 +374,8 @@ struct Inner {
     bufs: BufPool,
     timeouts: AtomicU64,
     probes: AtomicU64,
+    conn_checks: AtomicU64,
+    conn_ns: AtomicU64,
 }
 
 impl Drop for Inner {
@@ -441,6 +446,8 @@ impl NasLink {
             bufs: BufPool::new(32, 16 << 20),
             timeouts: AtomicU64::new(0),
             probes: AtomicU64::new(0),
+            conn_checks: AtomicU64::new(0),
+            conn_ns: AtomicU64::new(0),
         };
         let conn = inner.connection();
         lock(&inner.st).conn = conn;
@@ -486,6 +493,8 @@ impl NasLink {
             outages: st.outages,
             abandoned: st.abandoned,
             timeouts: self.inner.timeouts.load(Relaxed),
+            connection_checks: self.inner.conn_checks.load(Relaxed),
+            connection_check_time: Duration::from_nanos(self.inner.conn_ns.load(Relaxed)),
         }
     }
 
@@ -1003,8 +1012,12 @@ impl Inner {
 
     fn connection(&self) -> Option<String> {
         let device = self.device.clone();
-        let deadline = Instant::now() + self.opts.wait.min(Duration::from_secs(5));
-        self.run_plain(move || device.connection(), deadline).flatten()
+        let t = Instant::now();
+        let deadline = t + self.opts.wait.min(Duration::from_secs(5));
+        let c = self.run_plain(move || device.connection(), deadline).flatten();
+        self.conn_checks.fetch_add(1, Relaxed);
+        self.conn_ns.fetch_add(t.elapsed().as_nanos() as u64, Relaxed);
+        c
     }
 
     /// Reads both header copies through the link and picks the newest.

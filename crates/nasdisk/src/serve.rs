@@ -1,14 +1,15 @@
 //! `nasdisk serve`: attaches the NAS volume and the cache, and serves the
 //! virtual disk over iSCSI on the loopback address until stopped.
 
-use crate::admin::{fmt_size, open_cache, open_nas, parse_args};
-use crate::config::read_chap_secret;
+use crate::admin::{fmt_size, open_cache, parse_args};
+use crate::config::{read_chap_secret, NasSource};
 use crate::device::EngineDevice;
 use crate::lock;
+use crate::nas::nas_device;
 use crate::shutdown;
 use iscsi_target::chap::ChapCredentials;
 use iscsi_target::{error, info, logging, warn, Target, TargetConfig, TargetStats};
-use nasdisk_engine::{Engine, Options, Stats};
+use nasdisk_engine::{Engine, LinkState, LinkStatus, Options, Stats};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, TcpListener, TcpStream};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
@@ -40,14 +41,28 @@ pub fn serve(args: &[String]) -> Result<(), String> {
         }
     };
     let _locks = (lock::lock_nas(&cfg)?, lock::lock_cache(&cfg)?);
-    let (nas, desc) = open_nas(&cfg, false)?;
+    let (nas, desc) = nas_device(&cfg)?;
     info!("NAS volume: {}", desc);
+    match nas.connection() {
+        Some(c) => info!("NAS login: {c}"),
+        None if matches!(cfg.nas, NasSource::Serial(_)) => warn!(
+            "cannot find the NAS disk's iSCSI session: a NAS restart that the initiator rides out will not be \
+             noticed"
+        ),
+        None => {}
+    }
     let ssd = open_cache(&cfg)?;
     info!("cache: {} ({})", cfg.cache_path.display(), fmt_size(ssd.size()));
     #[cfg(windows)]
     info!("I/O to the NAS disk and the cache file: {}", cfg.io);
-    let opts = Options { fetch_unit: cfg.fetch_unit, warm_start: cfg.warm_start, ..Options::default() };
-    let (engine, report) = Engine::open(nas, ssd, opts).map_err(|e| format!("cannot attach the volume: {e}"))?;
+    let opts = Options {
+        fetch_unit: cfg.fetch_unit,
+        warm_start: cfg.warm_start,
+        nas_wait: Duration::from_secs(cfg.nas_wait),
+        nas_fail_fast: Duration::from_secs(cfg.nas_fail_fast),
+        ..Options::default()
+    };
+    let (engine, report) = Engine::open_device(nas, ssd, opts).map_err(|e| format!("cannot attach the volume: {e}"))?;
     let engine = Arc::new(engine);
     let img = engine.image();
     info!(
@@ -72,10 +87,10 @@ pub fn serve(args: &[String]) -> Result<(), String> {
             report.log_records,
             fmt_size(report.log_dirty_bytes)
         );
-        engine.start_writeback().map_err(|e| format!("cannot start writeback: {e}"))?;
     } else {
         info!("write-through: writes go straight to the NAS");
     }
+    engine.start().map_err(|e| format!("cannot start the background threads: {e}"))?;
 
     let started = Instant::now();
     let result = run(&cfg, &engine, chap);
@@ -83,7 +98,14 @@ pub fn serve(args: &[String]) -> Result<(), String> {
     let total = engine.stats();
     let target_total = result.as_ref().map_or(TargetStats::default(), |t| *t);
     let result = result.map(|_| ());
-    info!("totals: {}", activity(&total, total.index.evictions, &target_total, started.elapsed().as_secs_f64()));
+    let link = engine.link_status();
+    info!(
+        "totals: {}{}; NAS login checks {} (avg {})",
+        activity(&total, total.index.evictions, &target_total, started.elapsed().as_secs_f64()),
+        link_note(&link, 0),
+        link.connection_checks,
+        ms_each(link.connection_check_time.as_nanos() as u64, link.connection_checks)
+    );
     shutdown::finished();
     match (result, closed) {
         (Err(e), _) => Err(e),
@@ -138,6 +160,7 @@ fn run(
 
     let interval = Duration::from_secs(cfg.stats_interval);
     let (mut last, mut last_target, mut last_at) = (engine.stats(), target.stats(), Instant::now());
+    let mut last_outages = 0;
     let mut next = last_at + interval;
     while !shutdown::requested() && !server.is_finished() {
         let wait = if interval.is_zero() {
@@ -148,20 +171,25 @@ fn run(
         shutdown::sleep(wait.min(Duration::from_millis(500)));
         let at = Instant::now();
         if !interval.is_zero() && at >= next {
-            let (now, now_target) = (engine.stats(), target.stats());
+            let (now, now_target, link) = (engine.stats(), target.stats(), engine.link_status());
             let d = now.since(&last);
-            if d.read_ops + d.write_ops + d.flush_ops + d.unmap_ops + d.wb_batches + d.wb_verifies > 0 {
+            let note = link_note(&link, last_outages);
+            if d.read_ops + d.write_ops + d.flush_ops + d.unmap_ops + d.wb_batches + d.wb_verifies > 0
+                || !note.is_empty()
+            {
                 info!(
-                    "last {} s: {}",
+                    "last {} s: {}{}",
                     interval.as_secs(),
                     activity(
                         &d,
                         now.index.evictions.saturating_sub(last.index.evictions),
                         &now_target.since(&last_target),
                         (at - last_at).as_secs_f64()
-                    )
+                    ),
+                    note
                 );
             }
+            last_outages = link.outages;
             (last, last_target, last_at) = (now, now_target, at);
             // Skip intervals missed while the machine slept.
             while next <= at {
@@ -283,6 +311,21 @@ fn timing(d: &Stats, t: &TargetStats, secs: f64) -> String {
     s
 }
 
+/// The NAS link's state for a statistics line: empty while it is up and
+/// has not gone down since `outages_before` outages.
+fn link_note(l: &LinkStatus, outages_before: u64) -> String {
+    let state = match l.state {
+        LinkState::Up if l.outages == outages_before => return String::new(),
+        LinkState::Up => format!("up for {:.0} s", l.duration.as_secs_f64()),
+        LinkState::Down => format!("DOWN for {:.0} s ({})", l.duration.as_secs_f64(), l.reason),
+        LinkState::Fenced => format!("FENCED ({})", l.reason),
+    };
+    format!(
+        "; NAS link {state}, {} outage(s) in all, {} request(s) past their deadline ({} still running)",
+        l.outages, l.timeouts, l.abandoned
+    )
+}
+
 /// One line about the counters in `d`, gathered over `secs` seconds.
 fn activity(d: &Stats, evictions: u64, t: &TargetStats, secs: f64) -> String {
     let mut s = format!("reads {} ({}", d.read_ops, mib(d.read_bytes));
@@ -310,6 +353,9 @@ fn activity(d: &Stats, evictions: u64, t: &TargetStats, secs: f64) -> String {
     }
     if d.fills_dropped > 0 {
         s += &format!(", fills dropped {}", d.fills_dropped);
+    }
+    if d.wb_reconnects > 0 {
+        s += &format!(", NAS reconnects noticed by writeback {}", d.wb_reconnects);
     }
     if d.log.size > 0 {
         s += &format!(

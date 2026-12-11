@@ -26,7 +26,7 @@ use std::net::{Shutdown, TcpListener, TcpStream};
 use std::sync::atomic::{AtomicBool, AtomicU16, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
-pub use device::BlockDevice;
+pub use device::{BlockDevice, DeviceFailure};
 
 /// Static configuration of a target.
 #[derive(Clone, Debug)]

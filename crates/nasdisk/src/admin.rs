@@ -5,7 +5,10 @@ use crate::config::{Config, NasSource};
 use crate::lock;
 use crate::{parse_size, value};
 use nasdisk_engine::format::{self, ImageState};
-use nasdisk_engine::{create_cache_with_log, format_image, FileStorage, ImageParams, Storage, Uuid};
+use nasdisk_engine::{
+    create_cache_with_log, discard_cache, format_image, pending_log, release_image, FileStorage, ImageParams,
+    PendingLog, Storage, Uuid,
+};
 use std::path::Path;
 use std::sync::Arc;
 
@@ -77,24 +80,7 @@ pub(crate) fn open_nas(cfg: &Config, any_bus: bool) -> Result<(Arc<dyn Storage>,
         }
         #[cfg(windows)]
         NasSource::Serial(serial) => {
-            use nasdisk_engine::win;
-            let d = win::find_disk_by_serial(serial).map_err(|e| e.to_string())?;
-            if d.bus_type != win::BUS_TYPE_ISCSI && !any_bus {
-                return Err(format!(
-                    "disk {} with serial {serial:?} is not an iSCSI disk (bus type {}); refusing to use it",
-                    d.number, d.bus_type
-                ));
-            }
-            if d.read_only {
-                return Err(format!("disk {} is marked read-only in Windows", d.number));
-            }
-            if !d.offline {
-                iscsi_target::info!("taking disk {} offline so that Windows leaves it alone", d.number);
-                win::set_disk_offline(d.number, true)
-                    .map_err(|e| format!("cannot take disk {} offline (run as administrator): {e}", d.number))?;
-            }
-            let f = win::open_disk(d.number, cfg.io)
-                .map_err(|e| format!("cannot open disk {} (run as administrator): {e}", d.number))?;
+            let (f, d) = open_serial_disk(serial, cfg.io, any_bus)?;
             let desc = format!(
                 "disk {} ({} {}, serial {}, {}, {}-byte sectors)",
                 d.number,
@@ -112,6 +98,35 @@ pub(crate) fn open_nas(cfg: &Config, any_bus: bool) -> Result<(Arc<dyn Storage>,
             Err("nas_serial works on Windows only; use nas_path here".into())
         }
     }
+}
+
+/// Finds the iSCSI disk with this serial number, takes it offline if it is
+/// not, and opens it.
+#[cfg(windows)]
+pub(crate) fn open_serial_disk(
+    serial: &str,
+    io: nasdisk_engine::IoMode,
+    any_bus: bool,
+) -> Result<(FileStorage, nasdisk_engine::win::DiskInfo), String> {
+    use nasdisk_engine::win;
+    let d = win::find_disk_by_serial(serial).map_err(|e| e.to_string())?;
+    if d.bus_type != win::BUS_TYPE_ISCSI && !any_bus {
+        return Err(format!(
+            "disk {} with serial {serial:?} is not an iSCSI disk (bus type {}); refusing to use it",
+            d.number, d.bus_type
+        ));
+    }
+    if d.read_only {
+        return Err(format!("disk {} is marked read-only in Windows", d.number));
+    }
+    if !d.offline {
+        iscsi_target::info!("taking disk {} offline so that Windows leaves it alone", d.number);
+        win::set_disk_offline(d.number, true)
+            .map_err(|e| format!("cannot take disk {} offline (run as administrator): {e}", d.number))?;
+    }
+    let f = win::open_disk(d.number, io)
+        .map_err(|e| format!("cannot open disk {} (run as administrator): {e}", d.number))?;
+    Ok((f, d))
 }
 
 pub(crate) fn open_cache(cfg: &Config) -> Result<Arc<dyn Storage>, String> {
@@ -233,13 +248,19 @@ pub fn image_info(args: &[String]) -> Result<(), String> {
     Ok(())
 }
 
+/// "N records (SIZE of data)".
+fn fmt_pending(p: &PendingLog) -> String {
+    format!("{} record(s) ({} of the disk's data)", p.records, fmt_size(p.dirty_bytes))
+}
+
 pub fn cache_create(args: &[String]) -> Result<(), String> {
-    let (mut size, mut log_size, mut replace) = (None, None, false);
+    let (mut size, mut log_size, mut replace, mut discard_unwritten) = (None, None, false, false);
     let cfg = parse_args(args, |a, it| {
         match a {
             "--size" => size = Some(parse_size(value(it, a)?)?),
             "--log-size" => log_size = Some(parse_size(value(it, a)?)?),
             "--replace" => replace = true,
+            "--discard-unwritten" => discard_unwritten = true,
             _ => return Ok(false),
         }
         Ok(true)
@@ -271,7 +292,40 @@ pub fn cache_create(args: &[String]) -> Result<(), String> {
             ));
         }
         // Fails while a running nasdisk uses the cache.
-        drop(lock::lock_cache(&cfg)?);
+        let lock = lock::lock_cache(&cfg)?;
+        if let Some((sb, pending)) = open_cache(&cfg).ok().and_then(|ssd| pending_log(&*ssd).ok()) {
+            if pending.records > 0 && !discard_unwritten {
+                return Err(format!(
+                    "the write log of {} holds writes that have not reached the NAS yet ({}); run serve until \
+                     they are written back (cache-info shows how far it got), or add --discard-unwritten to drop \
+                     them",
+                    path.display(),
+                    fmt_pending(&pending)
+                ));
+            }
+            if sb.layout.log_size > 0 {
+                // The volume may be tied to the old cache's log; then no other
+                // cache could attach it.
+                let release = || -> Result<_, String> {
+                    let _nas_lock = lock::lock_nas(&cfg)?;
+                    let (nas, _) = open_nas(&cfg, false)?;
+                    release_image(&*nas, Some(&sb)).map_err(|e| e.to_string())
+                };
+                let released = release();
+                match released {
+                    Ok(Some(_)) => println!("Released the NAS volume from the old cache."),
+                    Ok(None) => {}
+                    Err(e) => println!(
+                        "Could not check whether the NAS volume is tied to the old cache ({e}). If serve refuses \
+                         the volume later, run image-release --force."
+                    ),
+                }
+            }
+            if pending.records > 0 {
+                println!("Dropped writes that had not reached the NAS: {}.", fmt_pending(&pending));
+            }
+        }
+        drop(lock);
         std::fs::remove_file(path).map_err(|e| format!("cannot remove {}: {e}", path.display()))?;
     }
     if let Some(dir) = path.parent() {
@@ -313,6 +367,77 @@ pub fn cache_create(args: &[String]) -> Result<(), String> {
             format!("write-back with a {} write log", fmt_size(log_size))
         }
     );
+    Ok(())
+}
+
+/// `cache-discard`: drops everything a cache holds, including data its
+/// write log has not yet written back, and releases the volume from it. For
+/// a volume that was rolled back or restored on the NAS, which the cache
+/// refuses because its log no longer fits the volume.
+pub fn cache_discard(args: &[String]) -> Result<(), String> {
+    let mut yes = false;
+    let cfg = parse_args(args, |a, _| {
+        if a == "--yes" {
+            yes = true;
+            return Ok(true);
+        }
+        Ok(false)
+    })?;
+    let _locks = (lock::lock_nas(&cfg)?, lock::lock_cache(&cfg)?);
+    let ssd = open_cache(&cfg)?;
+    let (_, pending) = pending_log(&*ssd).map_err(|e| format!("no valid cache: {e}"))?;
+    if pending.records > 0 {
+        println!("The cache's write log holds writes that have not reached the NAS: {}.", fmt_pending(&pending));
+    } else {
+        println!("The cache's write log holds nothing the NAS lacks.");
+    }
+    if !yes {
+        return Err("nothing was changed; add --yes to drop the cache's contents (and the data above)".into());
+    }
+    let (nas, desc) = open_nas(&cfg, false)?;
+    println!("NAS volume: {desc}");
+    let r = discard_cache(&*nas, &*ssd, random_uuid()?).map_err(|e| format!("cannot discard the cache: {e}"))?;
+    println!(
+        "Discarded the cache's contents{}. The next serve starts with an empty cache.",
+        if r.released { " and released the volume, which was tied to it" } else { "" }
+    );
+    Ok(())
+}
+
+/// `image-release`: unties a volume from the cache whose write log it is
+/// marked as depending on, for when that cache is lost.
+pub fn image_release(args: &[String]) -> Result<(), String> {
+    let (mut force, mut any_bus) = (false, false);
+    let cfg = parse_args(args, |a, _| {
+        match a {
+            "--force" => force = true,
+            "--any-bus" => any_bus = true,
+            _ => return Ok(false),
+        }
+        Ok(true)
+    })?;
+    let _lock = lock::lock_nas(&cfg)?;
+    let (nas, desc) = open_nas(&cfg, any_bus)?;
+    println!("NAS volume: {desc}");
+    match format::read_image(&*nas).map_err(|e| format!("no valid nasdisk header: {e}"))? {
+        ImageState::Blank => return Err("the volume is blank (not formatted)".into()),
+        ImageState::Formatted { header, .. } if header.flags & format::IMAGE_DIRTY == 0 => {
+            println!("The volume is not tied to any cache's write log; nothing to do.");
+            return Ok(());
+        }
+        ImageState::Formatted { header, .. } => println!(
+            "The volume is tied to cache {} (generation {}): that cache's write log may hold writes the volume \
+             lacks.",
+            header.cache_uuid, header.generation
+        ),
+    }
+    if !force {
+        return Err("nothing was changed; add --force to release it. Writes only that cache's log holds are lost, \
+                    and the file system on the volume may need a repair"
+            .into());
+    }
+    release_image(&*nas, None).map_err(|e| format!("cannot release the volume: {e}"))?;
+    println!("Released: any cache may attach the volume; caches that knew it start empty.");
     Ok(())
 }
 

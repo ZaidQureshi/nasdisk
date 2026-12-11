@@ -429,3 +429,101 @@ fn a_second_process_cannot_use_the_same_cache_or_volume() {
     let log = server.stop();
     assert!(log.contains("closed: the cache map was saved"), "{log}");
 }
+
+/// Runs serve and expects it to refuse to start; returns its log.
+fn serve_refuses(env: &Env) -> String {
+    let log = env.dir.join("refused.log");
+    let mut child = Command::new(env!("CARGO_BIN_EXE_nasdisk"))
+        .args(["serve", "-c", env.conf.to_str().unwrap()])
+        .stdout(Stdio::null())
+        .stderr(File::create(&log).unwrap())
+        .spawn()
+        .unwrap();
+    let t = Instant::now();
+    loop {
+        if let Some(status) = child.try_wait().unwrap() {
+            let text = fs::read_to_string(&log).unwrap_or_default();
+            assert!(!status.success(), "serve started:\n{text}");
+            return text;
+        }
+        if t.elapsed() > Duration::from_secs(20) {
+            let _ = child.kill();
+            panic!("serve neither started nor refused:\n{}", fs::read_to_string(&log).unwrap_or_default());
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+/// Writes `data` at `lba` and kills serve at once, before writeback has
+/// verified it, so the write log holds it.
+fn write_and_kill(env: &Env, lba: u64, data: &[u8]) {
+    let server = env.start();
+    let mut ini = env.login();
+    ini.write(lba, data).unwrap();
+    drop(ini);
+    server.kill();
+}
+
+#[test]
+fn cache_commands_keep_unwritten_writes_and_recover_from_a_rolled_back_volume() {
+    let env = Env::with_log("cache-commands", 64);
+    let c = env.conf.to_str().unwrap();
+    // A clean run, then a snapshot of the volume.
+    let server = env.start();
+    let mut ini = env.login();
+    ini.write(0, &[1u8; 4096]).unwrap();
+    wait_written_back(&server);
+    ini.logout().unwrap();
+    server.stop();
+    let snapshot = fs::read(&env.nas).unwrap();
+    // More writes, the last one still in the log when serve dies; then the
+    // volume is rolled back to the snapshot.
+    write_and_kill(&env, 0, &[2u8; 4096]);
+    write_and_kill(&env, 8, &[3u8; 4096]);
+    fs::write(&env.nas, &snapshot).unwrap();
+    let log = serve_refuses(&env);
+    assert!(log.contains("older than this cache"), "{log}");
+    // The log's writes are not dropped without being told to.
+    let out = nasdisk(&["cache-create", "-c", c, "--replace"]);
+    assert!(String::from_utf8_lossy(&out.stderr).contains("have not reached the NAS"), "{out:?}");
+    let out = nasdisk(&["cache-discard", "-c", c]);
+    assert!(!out.status.success());
+    assert!(String::from_utf8_lossy(&out.stdout).contains("have not reached the NAS: "), "{out:?}");
+    let out = nasdisk_ok(&["cache-discard", "-c", c, "--yes"]);
+    // The snapshot was taken after a clean close, so no cache held it.
+    assert!(out.contains("Discarded") && !out.contains("released"), "{out}");
+    // The volume is used as the snapshot left it.
+    let server = env.start();
+    assert!(server.log().contains("cold start"), "{}", server.log());
+    let mut ini = env.login();
+    assert_eq!(ini.read(0, 8).unwrap(), vec![1u8; 4096]);
+    assert_eq!(ini.read(8, 8).unwrap(), vec![0u8; 4096]);
+    ini.logout().unwrap();
+    server.stop();
+
+    // A cache replaced with writes in its log: only when told to, and the
+    // volume is released from it.
+    write_and_kill(&env, 16, &[4u8; 4096]);
+    assert!(image_dirty(&env));
+    let out = nasdisk(&["cache-create", "-c", c, "--replace"]);
+    assert!(!out.status.success(), "{out:?}");
+    let out = nasdisk_ok(&["cache-create", "-c", c, "--replace", "--discard-unwritten"]);
+    assert!(out.contains("Released the NAS volume") && out.contains("NAS: 1 record(s)"), "{out}");
+    assert!(!image_dirty(&env));
+
+    // A lost cache: the volume stays tied to it until released by force.
+    write_and_kill(&env, 24, &[5u8; 4096]);
+    fs::remove_file(env.dir.join("cache.bin")).unwrap();
+    nasdisk_ok(&["cache-create", "-c", c]);
+    let log = serve_refuses(&env);
+    assert!(log.contains("has not reached the NAS"), "{log}");
+    let out = nasdisk(&["image-release", "-c", c]);
+    assert!(!out.status.success() && String::from_utf8_lossy(&out.stdout).contains("tied to cache"), "{out:?}");
+    nasdisk_ok(&["image-release", "-c", c, "--force"]);
+    assert!(!image_dirty(&env));
+    let server = env.start();
+    let mut ini = env.login();
+    assert_eq!(ini.read(0, 8).unwrap(), vec![1u8; 4096]);
+    ini.logout().unwrap();
+    server.stop();
+}

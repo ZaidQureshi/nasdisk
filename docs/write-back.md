@@ -24,7 +24,9 @@ leaves a usable disk.
    at any time have the same property. This relies on the NAS keeping the
    order of acknowledged writes across its own crash, which ZFS does (it
    rolls back to a transaction group); a NAS crash alone loses nothing,
-   since writeback sends everything after the verified point again.
+   since writeback sends everything after the verified point again. One
+   exception: a NAS restart that Windows hides, until writeback notices it
+   (see `docs/hardening.md`, section 2).
 4. **The log is the durability point.** A flush costs one SSD flush, never
    a network round trip.
 

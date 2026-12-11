@@ -146,6 +146,24 @@ extern "system" {
     ) -> i32;
 }
 
+/// ISCSI_UNIQUE_SESSION_ID (also the connection id).
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct IscsiUniqueId {
+    adapter_unique: u64,
+    adapter_specific: u64,
+}
+
+#[link(name = "iscsidsc")]
+extern "system" {
+    fn GetIScsiSessionListW(buffer_size: *mut u32, session_count: *mut u32, sessions: *mut c_void) -> u32;
+    fn GetDevicesForIScsiSessionW(session: *const IscsiUniqueId, count: *mut u32, devices: *mut c_void) -> u32;
+}
+
+const ERROR_INSUFFICIENT_BUFFER: u32 = 122;
+const ERROR_MORE_DATA: u32 = 234;
+const FILE_DEVICE_DISK: u32 = 7;
+
 fn wide(s: &OsStr) -> Vec<u16> {
     s.encode_wide().chain(Some(0)).collect()
 }
@@ -451,6 +469,137 @@ pub fn find_disk_by_serial(serial: &str) -> io::Result<DiskInfo> {
         n => Err(io::Error::other(format!(
             "{n} disks have serial number {serial:?}; is the NAS target logged in twice without MPIO?"
         ))),
+    }
+}
+
+/// Sizes and offsets of the iscsidsc.h structures on 64-bit Windows.
+/// ISCSI_SESSION_INFOW: SessionId (16 bytes), InitiatorName,
+/// TargetNodeName and TargetName (pointers), ISID[6] at 40, TSID[2] at 46,
+/// ConnectionCount at 48, Connections (pointer) at 56.
+const SESSION_INFO_SIZE: usize = 64;
+/// ISCSI_CONNECTION_INFOW: ConnectionId (16 bytes), InitiatorAddress and
+/// TargetAddress (pointers), InitiatorSocket at 32, TargetSocket at 34,
+/// CID[2] at 36.
+const CONNECTION_INFO_SIZE: usize = 40;
+/// ISCSI_DEVICE_ON_SESSIONW: InitiatorName[256] and TargetName[224]
+/// (UTF-16), SCSI_ADDRESS at 960, the interface GUID at 968,
+/// DeviceInterfaceName[260] at 984, LegacyName[260] at 1504,
+/// STORAGE_DEVICE_NUMBER (type, number, partition) at 2024 and
+/// DeviceInstance at 2036.
+const DEVICE_ON_SESSION_SIZE: usize = 2040;
+const DEVICE_LEGACY_NAME: usize = 1504;
+const DEVICE_NUMBER: usize = 2024;
+
+/// A buffer the iSCSI API fills, aligned for the structures it writes.
+struct ApiBuf(Vec<u64>);
+
+impl ApiBuf {
+    fn new(bytes: usize) -> ApiBuf {
+        ApiBuf(vec![0u64; bytes.div_ceil(8)])
+    }
+    fn len(&self) -> usize {
+        self.0.len() * 8
+    }
+    fn ptr(&mut self) -> *mut c_void {
+        self.0.as_mut_ptr().cast()
+    }
+    fn bytes(&self) -> &[u8] {
+        // SAFETY: a u64 slice viewed as the bytes it holds.
+        unsafe { std::slice::from_raw_parts(self.0.as_ptr().cast::<u8>(), self.len()) }
+    }
+    /// The offset in the buffer of a pointer the API stored in it.
+    fn offset_of(&self, ptr: u64) -> Option<usize> {
+        let base = self.0.as_ptr() as u64;
+        (ptr >= base && ptr < base + self.len() as u64).then(|| (ptr - base) as usize)
+    }
+    /// The NUL-terminated UTF-16 string at a pointer stored in the buffer.
+    fn string_at(&self, ptr: u64) -> String {
+        let Some(off) = self.offset_of(ptr) else { return String::new() };
+        utf16_until_nul(&self.bytes()[off..])
+    }
+}
+
+fn utf16_until_nul(b: &[u8]) -> String {
+    let units: Vec<u16> = b.chunks_exact(2).map(|c| u16::from_le_bytes([c[0], c[1]])).take_while(|&u| u != 0).collect();
+    String::from_utf16_lossy(&units)
+}
+
+/// What identifies the iSCSI login that reaches physical disk `number`:
+/// the session's id and TSIH, and each connection's id, CID and local
+/// port. After the target restarts, the initiator logs in again, and the
+/// new login differs in at least one of them. `None` if the disk is not on
+/// an iSCSI session of the Microsoft initiator.
+pub fn iscsi_connection(number: u32) -> io::Result<Option<String>> {
+    let mut size = 16u32 << 10;
+    let (buf, count) = loop {
+        if size > 16 << 20 {
+            return Err(io::Error::other("GetIScsiSessionListW wants more than 16 MiB"));
+        }
+        let mut buf = ApiBuf::new(size as usize);
+        let (mut want, mut count) = (size, 0u32);
+        // SAFETY: the buffer holds `size` bytes, aligned for the structures.
+        let r = unsafe { GetIScsiSessionListW(&mut want, &mut count, buf.ptr()) };
+        match r {
+            0 => break (buf, count),
+            ERROR_INSUFFICIENT_BUFFER | ERROR_MORE_DATA => size = want.max(size.saturating_mul(2)),
+            e => return Err(io::Error::other(format!("GetIScsiSessionListW failed: error {e}"))),
+        }
+    };
+    let b = buf.bytes();
+    let path = disk_path(number);
+    for i in 0..count as usize {
+        let at = i * SESSION_INFO_SIZE;
+        if at + SESSION_INFO_SIZE > b.len() {
+            break;
+        }
+        let id = IscsiUniqueId { adapter_unique: le64(b, at), adapter_specific: le64(b, at + 8) };
+        if !session_has_disk(&id, number, &path)? {
+            continue;
+        }
+        let tsih = u16::from_be_bytes([b[at + 46], b[at + 47]]);
+        let mut s = format!("session {:x}-{:x} TSIH {tsih}", id.adapter_unique, id.adapter_specific);
+        let conns = le32(b, at + 48) as usize;
+        let Some(first) = buf.offset_of(le64(b, at + 56)) else { return Ok(Some(s)) };
+        for c in 0..conns {
+            let ca = first + c * CONNECTION_INFO_SIZE;
+            if ca + CONNECTION_INFO_SIZE > b.len() {
+                break;
+            }
+            let local = buf.string_at(le64(b, ca + 16));
+            let port = u16::from_le_bytes([b[ca + 32], b[ca + 33]]);
+            let cid = u16::from_be_bytes([b[ca + 36], b[ca + 37]]);
+            s += &format!(", connection {:x}-{:x} CID {cid} from {local}:{port}", le64(b, ca), le64(b, ca + 8));
+        }
+        return Ok(Some(s));
+    }
+    Ok(None)
+}
+
+/// Whether physical disk `number` (path `path`) is one of a session's
+/// devices.
+fn session_has_disk(id: &IscsiUniqueId, number: u32, path: &str) -> io::Result<bool> {
+    let mut count = 4u32;
+    loop {
+        let mut buf = ApiBuf::new(count as usize * DEVICE_ON_SESSION_SIZE);
+        let mut n = count;
+        // SAFETY: the buffer holds `n` device entries.
+        let r = unsafe { GetDevicesForIScsiSessionW(id, &mut n, buf.ptr()) };
+        match r {
+            0 => {
+                let b = buf.bytes();
+                return Ok((0..n as usize).any(|i| {
+                    let at = i * DEVICE_ON_SESSION_SIZE;
+                    if at + DEVICE_ON_SESSION_SIZE > b.len() {
+                        return false;
+                    }
+                    let legacy = utf16_until_nul(&b[at + DEVICE_LEGACY_NAME..at + DEVICE_NUMBER]);
+                    let (kind, num) = (le32(b, at + DEVICE_NUMBER), le32(b, at + DEVICE_NUMBER + 4));
+                    legacy.eq_ignore_ascii_case(path) || (kind == FILE_DEVICE_DISK && num == number)
+                }));
+            }
+            ERROR_INSUFFICIENT_BUFFER | ERROR_MORE_DATA if n > count && n < 4096 => count = n,
+            e => return Err(io::Error::other(format!("GetDevicesForIScsiSessionW failed: error {e}"))),
+        }
     }
 }
 
