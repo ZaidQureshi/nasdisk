@@ -31,6 +31,16 @@ requests for 45 seconds, lets a dead-connection timeout expire and measures
 speed with `fio`. The served disk lives in `/dev/shm`; nothing else on the
 machine is touched.
 
+On a machine where nothing should be installed, `scripts/nbd-proof-docker.sh`
+runs the same proof in a throwaway privileged Docker container that brings
+Rust, `fio` and e2fsprogs. The machine needs only Docker and an nbd module
+for its running kernel; the container loads the module if needed and
+unloads it again at the end:
+
+```sh
+proofs/scripts/nbd-proof-docker.sh ../nbd-results
+```
+
 ## nfs-proof
 
 `nfs-proof serve` is a minimal NFSv3 server (with MOUNT v3 and a port mapper
