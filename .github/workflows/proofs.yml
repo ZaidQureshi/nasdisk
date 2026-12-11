@@ -83,7 +83,7 @@ jobs:
       matrix:
         os: [macos-15, macos-26, xcode-27]
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 30
+    timeout-minutes: 35
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
@@ -100,12 +100,13 @@ jobs:
         working-directory: proofs
         run: cargo test --release && cargo build --release
       - name: Proof
+        timeout-minutes: 25
         run: sudo proofs/scripts/nfs-proof-macos.sh proofs/target/release/nfs-proof "$RUNNER_TEMP/nfs-proof"
       - name: Logs
         if: always()
         run: |
           cd "$RUNNER_TEMP/nfs-proof" 2>/dev/null || exit 0
-          for f in log.txt tools.txt fsync-*.txt kernel-nfs.txt daemon.log daemon.out server-*.out; do
+          for f in log.txt tools.txt fsync-*.txt kernel-nfs.txt daemon.log daemon.out server-*.out watchdog.txt; do
             [ -f "$f" ] && { echo "===== $f"; cat "$f"; }
           done
           echo "===== events.log (last 60 lines)"; tail -n 60 events.log 2>/dev/null || true

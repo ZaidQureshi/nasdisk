@@ -140,6 +140,7 @@ delta() { # delta BEFORE AFTER KEY
 }
 
 cleanup() {
+  [ -n "${WATCHDOG:-}" ] && kill "$WATCHDOG" 2>/dev/null
   launchctl bootout system/$LABEL > /dev/null 2>&1
   rm -f "$PLIST"
   [ -n "$DISK" ] && hdiutil detach -force "$DISK" > /dev/null 2>&1
@@ -147,6 +148,21 @@ cleanup() {
   [ -n "$SERVER_PID" ] && kill -9 "$SERVER_PID" 2>/dev/null
 }
 trap cleanup EXIT
+
+# If a step hangs, record what the machine is doing before CI gives up.
+(
+  sleep "${WATCHDOG_SECS:-1080}"
+  {
+    echo "== watchdog after ${WATCHDOG_SECS:-1080} s, $(date)"
+    echo "== last log lines"; tail -n 15 "$LOG"
+    echo "== processes"; ps -axww -o pid,ppid,stat,etime,command | grep -vE 'ps -axww|grep' | grep -E 'nfs|mount|disk|hdi|cp |sync|dd |launchctl|bash' | head -n 60
+    echo "== mounts"; mount
+    echo "== nfsstat -m"; nfsstat -m 2>&1
+    echo "== diskutil list"; diskutil list 2>&1 | head -n 60
+    echo "== kernel log"; log show --last 5m --style compact --predicate 'eventMessage CONTAINS[c] "nfs" OR sender CONTAINS[c] "diskimage"' 2>&1 | tail -n 60
+  } > "$OUT/watchdog.txt" 2>&1
+) &
+WATCHDOG=$!
 
 log "binary $BIN, results $OUT"
 log "$(uname -a)"
