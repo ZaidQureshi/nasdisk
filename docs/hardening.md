@@ -254,55 +254,94 @@ volume to `cache-discard`.
 
 ## 7. Faster writeback
 
-**Why it is slow.** Once the log is half full, Phase 2 verifies after every
-32 MiB batch. A verify flushes the NAS, and on a pool without a separate
-log device a flush makes ZFS write everything since the last flush
-synchronously, while writeback sends nothing. 32 MiB takes about 115 ms to
-send at 280 MiB/s and the flush roughly as long again, which matches the
-135 MiB/s the Phase 2 trial measured.
+**What limits it.** The statistics `serve` printed every second in the
+Phase 2 and Phase 3 trials:
+
+| Situation | Written back | Batches per second | NAS flushes per second |
+| --- | --- | --- | --- |
+| Log under half full | 222 to 265 MiB/s | 8 to 10 | 0 |
+| Log over half full | about 94 MiB/s | 3 | 3 |
+| Random 4 KiB rewrites | about 32 MiB/s | 2 | 2, forced by overlaps |
+
+Once the log is half full, Phase 2 verifies after every 32 MiB batch and
+sends nothing while the NAS flushes. A NAS flush makes ZFS write all it
+has not synced yet, so it takes longer the more was sent since the last
+one: about 0.2 s after 32 MiB, 2 to 5 s after 1.3 GiB. Verifying less
+often therefore saves little by itself; what helps is to keep sending
+while the NAS flushes. The 7 GiB copies in both trials forced no overlap
+verifies, so the overlap rule is not what slows copies down. Random 4 KiB
+rewrites are bound by the NAS, which takes about 8,000 random 4 KiB writes
+a second into 64 KiB zvol blocks.
 
 **Changes.**
 
-- Verify by amount: when 1 GiB, or a quarter of the log, has been sent
-  since the last verify, when the log is 90% full, and on the existing
-  timers (every 5 s, and 1 s after writeback runs out of work).
-- Overlap verify with sending. A verify (header marker, NAS flush,
-  connection check, superblock, SSD flush) runs on its own thread while
-  writeback sends the next batches. The overlap rule becomes: a batch that
-  touches a sector sent before the running verify began waits until that
-  verify is durable; one that touches a sector sent since then waits for it
-  and verifies again. So every sector is still sent at most once since the
-  verified point that is on the SSD, and sending again after a crash still
-  writes the same values in the same epoch order.
-- Read the next batch from the log while the current one is being sent,
-  and keep the send threads instead of starting them for every batch.
-- Counters for time spent in NAS flushes, batch sizes, epochs per batch
-  and overlap verifies, printed with serve's statistics.
+- **Verify in the background.** A verify thread runs the verify (header
+  marker, NAS flush, connection check, superblock, SSD flush) while
+  writeback keeps sending. Its target is the point up to which every
+  write was acknowledged when it began; what is sent meanwhile waits for
+  the next verify. One verify runs at a time.
+- **When to verify**: once a quarter of the log or 1 GiB (whichever is
+  less) was sent since the last verify; back to back while the log is
+  more than half full; every 5 s while data flows; 1 s after writeback
+  runs out of work.
+- **The overlap rule while a verify runs.** A batch still may not touch a
+  sector sent since the verified point on the SSD. If that earlier send
+  is covered by the running verify, the batch waits for it; otherwise it
+  waits until a verify that covers the earlier send has finished. So
+  every sector is still sent at most once since the verified point, and
+  sending again after a crash writes the same values in the same epoch
+  order.
+- **Pipelined sending.** Eight sender threads, started once, take a
+  batch's NAS writes from a queue. Batches of one epoch may be in flight
+  together (the overlap rule keeps their sectors apart). The first batch
+  of a new epoch goes out only once every earlier write is acknowledged,
+  so the NAS still sees epochs in order. The next batch is read from the
+  SSD and planned while the current one is in flight. A batch counts as
+  sent once all its writes and all earlier batches are acknowledged.
+- **Counters**: time in NAS flushes and in verifies, waits at epoch
+  boundaries and for a running verify, writes in flight on average, and
+  the read-cache copies of section 9, printed with serve's statistics.
 
-Goal: writeback within 10% of the NAS's own sequential write speed (283
-MiB/s over today's 2.5 GbE link).
+Goal: writeback at the speed of the link (about 265 MiB/s over today's
+2.5 GbE) also while the log is more than half full, as far as the NAS's
+flushes keep up (it flushed 1.3 GiB in 2 to 5 s in the trials).
+
+**Considered and left out: NAS markers instead of overlap verifies.**
+Writing the header marker after each batch, one small write instead of a
+NAS flush, would let writeback send again from the marker and drop the
+overlap verifies. But a marker written after a NAS crash that Windows hid
+could claim writes the NAS had lost, and a beast crash before the next
+check would then lose them for good. The copies forced no overlap
+verifies anyway.
 
 ## 8. Writeback yields to reads
 
-While foreground reads are waiting on the NAS, writeback keeps at most 2
-writes in flight instead of 8, unless the log is over 75% full.
+While foreground reads wait on the NAS, writeback keeps at most 2 writes
+in flight instead of 8, unless the log is over 75% full. A read command
+queues behind the writes already sent on the same connection: 8 writes of
+1 MiB hold the link for about 30 ms, 2 for about 8 ms.
 
 ## 9. Written data in the read cache
 
-When writeback sends a NAS write, it also writes the whole 4 KiB blocks of
-it into read cache lines (allocated like a new fill, in the S3-FIFO small
-queue), with the lines pinned while the SSD writes run. When the verify
-that covers the batch is durable, those blocks become valid if
+Before a sender writes a unit to the NAS, it copies the unit's whole
+4 KiB blocks into read-cache lines (allocated like a new fill, in the
+S3-FIFO small queue) and marks them pending, tagged with the end of the
+batch. Pending blocks are not valid: reads still take that data from the
+log. The first verify that covers the batch makes them valid if
 
-- no write to their line started or finished since (the write generation
-  check fills use),
-- no dirty extent still covers them (a newer version is still in the log),
-- and the slot still holds the line.
+- the slot still holds the line and no write to those blocks started
+  since (a write clears pending blocks as it clears valid ones),
+- no write to the line is in flight,
+- and no dirty extent covers them (a newer version is in the log).
 
-So the read cache still only holds data the NAS has durably, a freshly
-installed game is already on the SSD, and random reads after heavy writes
-hit the cache. It costs one SSD write per byte written back.
-`cache_writes = no` turns it off.
+Otherwise they are dropped, as are all pending blocks when writeback
+starts again from the verified point. A slot holds the pending blocks of
+one batch only; older ones are dropped. A batch counts as sent only after
+its copies are pending, so no verify can cover it before. The read cache
+still only holds data the NAS has durably, a freshly installed game is
+already on the SSD, and random reads after heavy writes hit the cache. It
+costs one SSD write per byte written back; `cache_writes = no` turns it
+off.
 
 ## 10. TRIM
 
@@ -317,7 +356,9 @@ still trims; that stays.
   NAS disk removal and return under a new handle, hidden NAS reboots (lose
   unflushed writes, keep the link up, change the connection identity), and
   rollbacks (while beast is down, the NAS volume is replaced by an earlier
-  state of itself). Its checks stay, plus: open refuses exactly when the log
+  state of itself). It also interleaves, in random order, the NAS writes
+  of the batches in flight, the steps of a running verify, and crashes.
+  Its checks stay, plus: open refuses exactly when the log
   or the read cache would mix states; written-back blocks in the read cache
   equal the NAS.
 - Engine tests for deadlines, abandoned writes, NOT READY errors, fencing,
@@ -339,7 +380,10 @@ still trims; that stays.
    write past the snapshot, kill serve and roll the zvol back. The script
    changes the NAS with `midclt` over SSH and refuses if another computer
    is logged in to the NAS's iSCSI service.
-2. **Speed**: sections 7 to 10. Trial: the Phase 2 benchmarks again, with
-   writeback timing.
+2. **Speed**: sections 7 to 10. Trial: the Phase 2 copy and benchmarks
+   again, with writeback timing: a copy larger than the log must write
+   back at 200 MiB/s or more, reads of uncached data are timed while
+   writeback runs, and the copy must read back from the SSD after it was
+   written back.
 3. **Service**: sections 5 and 6 and `detach`. Trial: install the service,
    kill it during a copy, stop it with a file open, and restart beast once.
