@@ -390,6 +390,88 @@ fn write_back_data_survives_clean_restarts_and_kills() {
     server.stop();
 }
 
+fn status_of(env: &Env) -> std::collections::BTreeMap<String, String> {
+    let text = fs::read_to_string(env.dir.join("e2e.status")).unwrap();
+    text.lines().filter_map(|l| l.split_once(" = ")).map(|(k, v)| (k.to_string(), v.to_string())).collect()
+}
+
+fn signal(server: &Server, sig: i32) {
+    extern "C" {
+        fn kill(pid: i32, sig: i32) -> i32;
+    }
+    // SAFETY: signals our own child.
+    unsafe { kill(server.child.id() as i32, sig) };
+}
+
+#[test]
+fn the_status_file_follows_serve() {
+    let env = Env::with_log("status", 64);
+    let c = env.conf.to_str().unwrap();
+    let server = env.start();
+    let st = status_of(&env);
+    assert_eq!(st["state"], "serving");
+    assert_eq!(st["nas"], "up");
+    assert_eq!(st["pid"], server.child.id().to_string());
+    let mut ini = env.login();
+    let mut model = Model::new();
+    let mut rng = Rng(7);
+    random_io(&mut ini, &mut model, &mut rng, 200);
+    wait_written_back(&server);
+    std::thread::sleep(Duration::from_millis(1200));
+    let st = status_of(&env);
+    assert!(st["written_back_bytes"].parse::<u64>().unwrap() > 0, "{st:?}");
+    assert_eq!(st["log_size_bytes"], (64u64 << 20).to_string());
+    let shown = nasdisk_ok(&["status", "-c", c]);
+    assert!(shown.contains("state = serving") && shown.contains("log = ") && !shown.contains("_bytes"), "{shown}");
+    ini.logout().unwrap();
+    server.stop();
+    let st = status_of(&env);
+    assert_eq!(st["state"], "stopped");
+    assert!(!st.contains_key("error"), "{st:?}");
+
+    // A serve that cannot attach says why.
+    fs::rename(&env.nas, env.dir.join("nas.moved")).unwrap();
+    let out = nasdisk(&["serve", "-c", c]);
+    assert!(!out.status.success());
+    let st = status_of(&env);
+    assert_eq!(st["state"], "stopped");
+    assert!(st["error"].contains("nas.img"), "{st:?}");
+    fs::rename(env.dir.join("nas.moved"), &env.nas).unwrap();
+}
+
+#[test]
+fn detach_writes_everything_back_and_releases_the_volume() {
+    let env = Env::with_log("detach", 64);
+    let server = env.start();
+    let mut ini = env.login();
+    let mut model = Model::new();
+    let mut rng = Rng(11);
+    random_io(&mut ini, &mut model, &mut rng, 400);
+    ini.logout().unwrap();
+    assert!(image_dirty(&env));
+    signal(&server, 10);
+    // serve stops by itself once the log is empty.
+    let t = Instant::now();
+    let mut server = server;
+    let status = loop {
+        if let Some(s) = server.child.try_wait().unwrap() {
+            break s;
+        }
+        assert!(t.elapsed() < Duration::from_secs(30), "serve did not finish detaching:\n{}", server.log());
+        std::thread::sleep(Duration::from_millis(50));
+    };
+    let log = server.log();
+    assert!(status.success(), "{log}");
+    assert!(log.contains("detaching: the drive is logged out"), "{log}");
+    assert!(log.contains("detached: everything is on the NAS, and the volume is released"), "{log}");
+    assert!(!image_dirty(&env), "{log}");
+    model.verify_nas_file(&env.nas);
+    let st = status_of(&env);
+    assert_eq!(st["state"], "stopped");
+    assert!(st["detached"].ends_with("everything is on the NAS, and the volume is released"), "{st:?}");
+    assert!(st["detached_unix_ms"].parse::<u64>().is_ok(), "{st:?}");
+}
+
 #[test]
 fn logins_need_the_right_secret_and_target_name() {
     let env = Env::new("login");

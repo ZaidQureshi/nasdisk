@@ -1,17 +1,49 @@
-//! Ctrl+C, console close and SIGTERM handling: they set a flag that the
-//! main thread polls, and wait (on Windows, briefly) for it to finish
-//! shutting down. On Windows `nasdisk stop` sets a named event that does the
-//! same.
+//! Stop requests: Ctrl+C, console close and SIGTERM, `nasdisk stop` (a
+//! named event on Windows) and the Service Control Manager. They record a
+//! request that the main thread polls; the console handlers wait (on
+//! Windows, briefly) for it to finish shutting down.
 
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::time::Duration;
 
-static STOP: AtomicBool = AtomicBool::new(false);
+/// What was asked for. A stronger request replaces a weaker one.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Reason {
+    /// Write everything back, release the volume, then stop.
+    Detach = 1,
+    Stop = 2,
+    /// Windows is shutting down: stop now, whatever holds the drive.
+    Shutdown = 3,
+}
+
+/// The pending request (a `Reason`), or 0.
+static STOP: AtomicU8 = AtomicU8::new(0);
 static DONE: AtomicBool = AtomicBool::new(false);
 
-/// Whether a stop was requested.
+/// Asks the main thread to stop, detach or shut down.
+pub fn request(r: Reason) {
+    STOP.fetch_max(r as u8, Ordering::SeqCst);
+}
+
+/// The pending request, if any.
+pub fn reason() -> Option<Reason> {
+    match STOP.load(Ordering::SeqCst) {
+        0 => None,
+        1 => Some(Reason::Detach),
+        2 => Some(Reason::Stop),
+        _ => Some(Reason::Shutdown),
+    }
+}
+
+/// Forgets a request that was refused or taken up, unless a stronger one
+/// came meanwhile.
+pub fn clear(r: Reason) {
+    let _ = STOP.compare_exchange(r as u8, 0, Ordering::SeqCst, Ordering::SeqCst);
+}
+
+/// Whether a request is pending.
 pub fn requested() -> bool {
-    STOP.load(Ordering::SeqCst)
+    STOP.load(Ordering::SeqCst) != 0
 }
 
 /// Tells a waiting console handler that shutdown has finished.
@@ -30,22 +62,32 @@ pub fn sleep(d: Duration) {
     }
 }
 
+/// SIGINT and SIGTERM stop; SIGUSR1 detaches, which only the Windows
+/// service otherwise offers (for the tests of that path).
 #[cfg(unix)]
 pub fn install() {
     extern "C" fn on_signal(_: i32) {
-        STOP.store(true, Ordering::SeqCst);
+        request(Reason::Stop);
+    }
+    extern "C" fn on_detach(_: i32) {
+        request(Reason::Detach);
     }
     extern "C" {
         fn signal(signum: i32, handler: usize) -> usize;
     }
     const SIGINT: i32 = 2;
+    #[cfg(any(target_os = "macos", target_os = "freebsd", target_os = "openbsd", target_os = "netbsd"))]
+    const SIGUSR1: i32 = 30;
+    #[cfg(not(any(target_os = "macos", target_os = "freebsd", target_os = "openbsd", target_os = "netbsd")))]
+    const SIGUSR1: i32 = 10;
     const SIGTERM: i32 = 15;
     let handler = on_signal as extern "C" fn(i32) as usize;
-    // SAFETY: the handler only stores to an atomic, which is
+    // SAFETY: the handlers only store to an atomic, which is
     // async-signal-safe.
     unsafe {
         signal(SIGINT, handler);
         signal(SIGTERM, handler);
+        signal(SIGUSR1, on_detach as extern "C" fn(i32) as usize);
     }
 }
 
@@ -56,7 +98,7 @@ pub fn install() {
     const CTRL_SHUTDOWN_EVENT: u32 = 6;
 
     extern "system" fn on_ctrl(kind: u32) -> i32 {
-        STOP.store(true, Ordering::SeqCst);
+        request(Reason::Stop);
         if matches!(kind, CTRL_CLOSE_EVENT | CTRL_LOGOFF_EVENT | CTRL_SHUTDOWN_EVENT) {
             // Windows ends the process when this returns: give the main
             // thread time to save the cache map first.
@@ -95,6 +137,7 @@ mod event {
         pub fn CreateEventW(attributes: *const c_void, manual_reset: i32, initial: i32, name: *const u16) -> Handle;
         pub fn OpenEventW(access: u32, inherit: i32, name: *const u16) -> Handle;
         pub fn SetEvent(event: Handle) -> i32;
+        pub fn ResetEvent(event: Handle) -> i32;
         pub fn WaitForSingleObject(handle: Handle, ms: u32) -> u32;
         pub fn CloseHandle(handle: Handle) -> i32;
         pub fn GetLastError() -> u32;
@@ -124,10 +167,15 @@ pub fn listen_for_stop(disk: &str) -> Result<(), String> {
     let h = h as usize;
     std::thread::Builder::new()
         .name("stop-event".into())
-        .spawn(move || {
+        .spawn(move || loop {
             // SAFETY: the handle stays open for the life of the process.
-            unsafe { event::WaitForSingleObject(h as event::Handle, event::INFINITE) };
-            STOP.store(true, Ordering::SeqCst);
+            // Reset after each request, so that a stop that was refused
+            // (the drive was in use) can be asked for again.
+            unsafe {
+                event::WaitForSingleObject(h as event::Handle, event::INFINITE);
+                event::ResetEvent(h as event::Handle);
+            }
+            request(Reason::Stop);
         })
         .map_err(|e| e.to_string())?;
     Ok(())
@@ -152,4 +200,28 @@ pub fn request_stop(disk: &str) -> Result<bool, String> {
         event::CloseHandle(h);
     }
     Ok(true)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn stronger_requests_win_and_clear_only_their_own() {
+        assert_eq!(reason(), None);
+        request(Reason::Detach);
+        assert_eq!(reason(), Some(Reason::Detach));
+        request(Reason::Stop);
+        request(Reason::Detach);
+        assert_eq!(reason(), Some(Reason::Stop));
+        clear(Reason::Detach);
+        assert_eq!(reason(), Some(Reason::Stop));
+        clear(Reason::Stop);
+        assert!(!requested());
+        request(Reason::Shutdown);
+        request(Reason::Stop);
+        assert_eq!(reason(), Some(Reason::Shutdown));
+        clear(Reason::Shutdown);
+        assert_eq!(reason(), None);
+    }
 }

@@ -46,8 +46,12 @@ design; `docs/write-back.md` has the log and writeback it builds on.
 - A service gets a preshutdown notification before Windows shuts down. The
   default allowance is 10 s; a service can ask for more.
 - The Service Control Manager waits for a service's control handler to
-  return before it sends controls to other services (30 s at most), and the
-  handler's return value for a stop is not passed back to the caller.
+  return before it sends controls to other services (30 s at most).
+- Once the Service Control Manager has sent a service
+  `SERVICE_CONTROL_STOP`, it sends that service no other control, whatever
+  the service does next (so since Windows XP SP2). A service that refused a
+  stop and kept running would get no preshutdown notification. Controls
+  128-255 are the service's own and carry no such rule.
 - When a program holds the disk or one of its volumes open, the initiator
   refuses a logout (`ISDSC_DEVICE_BUSY_ON_SESSION`, 0xEFFF0040) and
   Kernel-PnP logs event 225 in the System log, naming the program and its
@@ -240,8 +244,8 @@ volume to `cache-discard`.
   event log source. Installing again updates the registration.
 - `nasdisk service start` starts it and waits until the drive is logged
   in; `nasdisk service uninstall` stops it (as `stop` below) and removes it.
-- `nasdisk stop` stops the service through the Service Control Manager, or
-  a console `serve` through its stop event, and waits.
+- `nasdisk stop` stops the service (its own control, 130; see Stop), or a
+  console `serve` through its stop event, and waits.
 - `nasdisk detach` asks the service to log the drive out, write everything
   back, release the volume and stop (a service control, 128). `nasdisk
   status` shows the progress. The service stays installed and starts again
@@ -284,26 +288,38 @@ the target serves meanwhile, and writeback goes on.
 
 ### Stop
 
-A stop request (Services console, `nasdisk stop`, the stop event) is never
-handled inside the control handler: the Service Control Manager waits for
-a handler before it sends controls to any other service, and its return
-value for a stop is not passed back to the caller. The handler records the
-request and returns; the service's main loop then logs the drive out with
+The service does not accept Windows' own stop (`SERVICE_CONTROL_STOP`):
+after sending it the Service Control Manager sends the service nothing
+else, so a stop refused because the drive is in use would leave a running
+service that never hears of the shutdown. The Services console's Stop is
+therefore greyed out and `sc stop` answers that the control is not valid;
+stopping MSiSCSI, which the drive needs, fails too while the service runs,
+since the service depends on it. `nasdisk stop` sends the service's own
+control 130 instead.
+
+The handler only records the request and returns (the Service Control
+Manager waits for a handler before it sends controls to any other
+service); the service's main loop then logs the drive out with
 `LogoutIScsiTarget`, without forcing anything. Windows asks every program
 with a handle on the disk or its volume; if one refuses, the logout fails
 with `ISDSC_DEVICE_BUSY_ON_SESSION` and Windows logs Kernel-PnP event 225
 in the System log, naming the program and its process id. The service then
-stays running, reports "stop refused: <program> (process N) has the drive
-open" in the status file and the event log, and `nasdisk stop` prints it
-and fails. Only once the logout succeeded does the service report stop
-pending, stop the target and close the cache.
+stays running, still taking controls, reports "stop refused: <program>
+(process N) has the drive open" in the status file (with the time in
+milliseconds, so `nasdisk stop` matches it to its own request) and the
+event log, and `nasdisk stop` prints it and fails. Only once the logout
+succeeded does the service report stop pending, stop the target and close
+the cache. While the service waits for the NAS volume a stop ends it at
+once (nothing is served yet), and a detach is refused (the log can only be
+written back to the NAS).
 
 ### Preshutdown
 
 At shutdown the drive must be dismounted while nasdisk still serves it:
 after the service has stopped, Windows' final flush of the volume would
-fail and leave it dirty. On `SERVICE_CONTROL_PRESHUTDOWN` the service, with
-stop-pending checkpoints every second:
+fail and leave it dirty. On `SERVICE_CONTROL_PRESHUTDOWN` the service reports stop
+pending from the handler itself, then, with stop-pending checkpoints every
+second:
 
 1. finds the drive's disk through the session's devices, and each volume
    on that disk (`FindFirstVolumeW`, `IOCTL_VOLUME_GET_VOLUME_DISK_EXTENTS`);
@@ -331,8 +347,16 @@ The control is accepted only after the same polite logout as a stop. The
 service then keeps running with the drive logged out, waits until the log
 is empty (writeback goes on; a NAS that is down only delays it), and closes
 the cache, which releases the volume (a new generation, not tied to this
-cache). A stop during a detach stops at once and leaves the rest of the log
-for the next start.
+cache). The status file then says `detached` with the time, which is how
+`nasdisk detach` knows it finished rather than stopped early. A stop during
+a detach stops at once and leaves the rest of the log for the next start.
+
+A panic on any thread ends the service's process (after logging it and an
+event 300), so the Service Control Manager restarts it and the log is
+replayed, rather than serving on with a thread of the engine or the target
+gone. So does serving that ends by itself with no stop asked for (the
+listener failed): the process exits as a crash would. A start that fails
+is not retried.
 
 ## 6. Status and alerts
 

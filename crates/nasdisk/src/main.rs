@@ -12,13 +12,19 @@ mod admin;
 mod bench;
 mod config;
 mod device;
+#[cfg(windows)]
+mod drive;
+mod events;
 mod lock;
 mod nas;
 mod probe;
 mod ramdisk;
 mod readtree;
 mod serve;
+#[cfg(windows)]
+mod service;
 mod shutdown;
+mod status;
 
 use iscsi_target::params::Prefs;
 use iscsi_target::{info, logging, Target, TargetConfig};
@@ -33,8 +39,14 @@ Usage: nasdisk <command> [options]
 Commands:
   serve          Serve the cached disk over iSCSI until stopped (Ctrl+C,
                  or nasdisk stop)
-  stop           Stop a running serve and wait until it has exited
+  service        install, uninstall or start the Windows service that
+                 serves the disk from boot, or test-alert (Windows)
+  stop           Stop the service, or a running serve, and wait until it
+                 has stopped; refused while a program has the drive open
                  (Windows)
+  detach         Have the service log the drive out, write everything
+                 back to the NAS, release the volume and stop (Windows)
+  status         Show what serve or the service is doing
   cache-create   Create the cache file and initialize it
   cache-info     Show the cache's state
   cache-discard  Empty the cache, dropping writes its write log has not yet
@@ -74,11 +86,25 @@ the write log cache-create makes; 0 makes a write-through cache, where
 writes go straight to the NAS), nas_wait (15: seconds a request that
 needs the NAS waits for it before Windows is told to retry, at most 20),
 nas_fail_fast (120: seconds without the NAS after which such requests
-fail at once).
+fail at once), status_path and log_path (default NAME.status and
+NAME.log beside the configuration file: the status file, and the
+service's log), and nas_target, nas_portal (address[:port]),
+nas_chap_user and nas_chap_secret_file: the NAS login the service makes
+when Windows has no session to the NAS. Relative paths are relative to
+the configuration file's folder.
 
 serve options:
+  --login               Log the initiator in to the disk once it is
+                        served, and out before stopping, as the service
+                        does (Windows)
+
   -v, --verbose         More logging (repeat for protocol traces)
   -q, --quiet           Warnings and errors only
+
+service install options:
+  --start               Start the service once installed
+service start options:
+  --wait SECONDS        How long to wait for the drive (default 180)
 
 cache-create options:
   --size SIZE           Cache size (default: cache_size)
@@ -160,6 +186,15 @@ fn main() -> ExitCode {
     let result = match args.first().map(String::as_str) {
         Some("serve") => serve::serve(&args[1..]),
         Some("stop") => serve::stop(&args[1..]),
+        Some("status") => status::status(&args[1..]),
+        #[cfg(windows)]
+        Some("service") => service::command(&args[1..]),
+        #[cfg(windows)]
+        Some("service-run") => service::run(&args[1..]),
+        #[cfg(windows)]
+        Some("detach") => service::detach(&args[1..]),
+        #[cfg(not(windows))]
+        Some("service" | "service-run" | "detach") => Err("the service works on Windows only".into()),
         Some("cache-create") => admin::cache_create(&args[1..]),
         Some("cache-info") => admin::cache_info(&args[1..]),
         Some("cache-discard") => admin::cache_discard(&args[1..]),

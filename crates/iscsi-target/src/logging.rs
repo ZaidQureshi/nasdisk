@@ -1,8 +1,21 @@
-//! Minimal leveled logging to stderr, so the crate needs no dependencies.
+//! Minimal leveled logging to stderr, or to a sink the program sets (a
+//! service writes its log to a file), so the crate needs no dependencies.
 
 use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::OnceLock;
 use std::time::Instant;
+
+/// Where log lines go instead of stderr: the level and the line, without
+/// its newline.
+pub type Sink = Box<dyn Fn(u8, &str) + Send + Sync>;
+
+static SINK: OnceLock<Sink> = OnceLock::new();
+
+/// Sends every later log line to `sink` instead of stderr. Only the first
+/// call has an effect.
+pub fn set_sink(sink: Sink) {
+    let _ = SINK.set(sink);
+}
 
 pub const ERROR: u8 = 0;
 pub const WARN: u8 = 1;
@@ -34,7 +47,10 @@ pub fn emit(level: u8, args: std::fmt::Arguments<'_>) {
         _ => "TRACE",
     };
     let t = START.get_or_init(Instant::now).elapsed();
-    eprintln!("{:>9.3} {} {}", t.as_secs_f64(), tag, args);
+    match SINK.get() {
+        Some(sink) => sink(level, &format!("{:>9.3} {} {}", t.as_secs_f64(), tag, args)),
+        None => eprintln!("{:>9.3} {} {}", t.as_secs_f64(), tag, args),
+    }
 }
 
 #[macro_export]

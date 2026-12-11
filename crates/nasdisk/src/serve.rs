@@ -1,38 +1,198 @@
 //! `nasdisk serve`: attaches the NAS volume and the cache, and serves the
-//! virtual disk over iSCSI on the loopback address until stopped.
+//! virtual disk over iSCSI on the loopback address until stopped. The
+//! Windows service runs the same code with a [`Host`] that logs the drive
+//! in and out and reports to the Service Control Manager.
 
 use crate::admin::{fmt_size, open_cache, parse_args};
-use crate::config::{read_chap_secret, NasSource};
+use crate::config::{read_chap_secret, Config, NasSource};
 use crate::device::EngineDevice;
 use crate::lock;
 use crate::nas::nas_device;
-use crate::shutdown;
+use crate::shutdown::{self, Reason};
+use crate::status::{self, State, StatusFile};
 use iscsi_target::chap::ChapCredentials;
 use iscsi_target::{error, info, logging, warn, Target, TargetConfig, TargetStats};
-use nasdisk_engine::{Engine, LinkState, LinkStatus, Options, Stats};
+use nasdisk_engine::{Engine, LinkState, LinkStatus, NasDevice, Options, Stats};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, TcpListener, TcpStream};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+/// What runs around the served disk: a console, or the Windows service.
+/// Every method has a default that does nothing, which is a console
+/// `serve` without `--login`.
+pub(crate) trait Host {
+    /// Whether a NAS volume that cannot be opened yet is waited for (the
+    /// service) rather than an error.
+    fn waits_for_nas(&self) -> bool {
+        false
+    }
+    /// Called about every second while waiting, with why the volume is not
+    /// open yet. The service logs in to the NAS from here.
+    fn waiting_for_nas(&mut self, _cfg: &Config, _why: &str) {}
+    /// The state changed (the service tells the Service Control Manager).
+    fn state(&mut self, _state: State) {}
+    /// The disk is served: log the drive in, if this host does.
+    fn serving(&mut self, _cx: &Cx) {}
+    /// About every 250 ms while serving.
+    fn tick(&mut self, _cx: &Cx) {}
+    /// What the status file says about the drive.
+    fn drive(&self) -> String {
+        "-".into()
+    }
+    /// A stop or detach was asked for: log the drive out without forcing
+    /// anything. An error says what holds the drive.
+    fn release_drive(&mut self, _cx: &Cx) -> Result<(), String> {
+        Ok(())
+    }
+    /// Windows is shutting down: flush, dismount and log the drive out,
+    /// forcing it.
+    fn shutdown_drive(&mut self, _cx: &Cx) {}
+    /// A stop or detach was refused (`why` names what holds the drive).
+    fn refused(&mut self, _reason: Reason, _why: &str) {}
+    /// The volume was released after a detach.
+    fn detached(&mut self) {}
+}
+
+/// What a host gets to see of the served disk.
+pub(crate) struct Cx<'a> {
+    #[cfg_attr(not(windows), allow(dead_code))]
+    pub cfg: &'a Config,
+    #[cfg_attr(not(windows), allow(dead_code))]
+    pub engine: &'a Arc<Engine>,
+    /// The served disk's SCSI serial number.
+    #[cfg_attr(not(windows), allow(dead_code))]
+    pub serial: &'a str,
+}
+
+/// A console `serve`: logs the drive in and out only with `--login`.
+struct Console {
+    #[cfg(windows)]
+    drive: Option<crate::drive::Drive>,
+}
+
+impl Host for Console {
+    #[cfg(windows)]
+    fn serving(&mut self, cx: &Cx) {
+        if let Some(d) = &mut self.drive {
+            d.log_in(cx);
+        }
+    }
+    #[cfg(windows)]
+    fn tick(&mut self, cx: &Cx) {
+        if let Some(d) = &mut self.drive {
+            d.tick(cx);
+        }
+    }
+    #[cfg(windows)]
+    fn drive(&self) -> String {
+        self.drive.as_ref().map_or_else(|| "-".into(), |d| d.describe())
+    }
+    #[cfg(windows)]
+    fn release_drive(&mut self, cx: &Cx) -> Result<(), String> {
+        match &mut self.drive {
+            Some(d) => d.log_out(cx),
+            None => Ok(()),
+        }
+    }
+}
+
 pub fn serve(args: &[String]) -> Result<(), String> {
     let mut level = logging::INFO;
+    let mut login = false;
     let cfg = parse_args(args, |a, _| {
         match a {
             "-v" | "--verbose" => level = (level + 1).min(logging::TRACE),
             "-vv" => level = logging::TRACE,
             "-q" | "--quiet" => level = logging::WARN,
+            "--login" => login = true,
             _ => return Ok(false),
         }
         Ok(true)
     })?;
+    if login && !cfg!(windows) {
+        return Err("--login works on Windows only".into());
+    }
     logging::set_level(level);
+    logging::set_sink(Box::new(|level, line| {
+        eprintln!("{line}");
+        if level <= logging::WARN {
+            status::note_problem(line);
+        }
+    }));
     nasdisk_engine::set_warning_sink(|m| warn!("{}", m));
     shutdown::install();
     #[cfg(windows)]
     shutdown::listen_for_stop(&cfg.name)?;
-    info!("nasdisk {} starting with {}", env!("CARGO_PKG_VERSION"), cfg.file.display());
+    #[cfg(windows)]
+    let mut host = Console { drive: login.then(|| crate::drive::Drive::new(&cfg)).transpose()? };
+    #[cfg(not(windows))]
+    let mut host = Console {};
+    run(&cfg, &mut host)
+}
 
+/// Attaches the volume and serves it until a stop, with `host` around it,
+/// keeping the status file up to date throughout.
+pub(crate) fn run(cfg: &Config, host: &mut dyn Host) -> Result<(), String> {
+    let mut status = StatusFile::new(cfg);
+    host.state(State::Starting);
+    info!("nasdisk {} starting with {}", env!("CARGO_PKG_VERSION"), cfg.file.display());
+    let result = attach_and_serve(cfg, host, &mut status);
+    if let Err(e) = &result {
+        status.set_error(e);
+    }
+    status.set_state(State::Stopped, None);
+    host.state(State::Stopped);
+    shutdown::finished();
+    result
+}
+
+/// The opened NAS volume and its description.
+type NasVolume = (Arc<dyn NasDevice>, String);
+
+/// Opens the NAS volume, waiting for it if the host does (logging the
+/// reason once each time it changes). `None` if a stop came first. A
+/// detach cannot be done without the NAS, so it is refused meanwhile.
+fn open_nas_volume(cfg: &Config, host: &mut dyn Host, status: &mut StatusFile) -> Result<Option<NasVolume>, String> {
+    let mut last = String::new();
+    loop {
+        match nas_device(cfg) {
+            Ok(x) => return Ok(Some(x)),
+            Err(e) if host.waits_for_nas() => {
+                if e != last {
+                    warn!("waiting for the NAS volume: {e}");
+                    last = e.clone();
+                }
+                if status.state() != State::WaitingForNas {
+                    status.set_state(State::WaitingForNas, None);
+                    host.state(State::WaitingForNas);
+                }
+                host.waiting_for_nas(cfg, &e);
+                shutdown::sleep(Duration::from_secs(1));
+                match shutdown::reason() {
+                    Some(Reason::Detach) => {
+                        let why = format!(
+                            "the NAS volume is not there yet, and the log can only be written back to it ({e})"
+                        );
+                        warn!("detach refused: {why}");
+                        status.stop_refused(&why);
+                        status.set_state(State::WaitingForNas, None);
+                        host.refused(Reason::Detach, &why);
+                        shutdown::clear(Reason::Detach);
+                    }
+                    Some(_) => {
+                        info!("stopped while waiting for the NAS volume");
+                        return Ok(None);
+                    }
+                    None => {}
+                }
+            }
+            Err(e) => return Err(e),
+        }
+    }
+}
+
+fn attach_and_serve(cfg: &Config, host: &mut dyn Host, status: &mut StatusFile) -> Result<(), String> {
     let chap = match &cfg.chap_secret_file {
         Some(p) => Some(ChapCredentials { user: cfg.chap_user.clone(), secret: read_chap_secret(p)? }),
         None => {
@@ -40,8 +200,8 @@ pub fn serve(args: &[String]) -> Result<(), String> {
             None
         }
     };
-    let _locks = (lock::lock_nas(&cfg)?, lock::lock_cache(&cfg)?);
-    let (nas, desc) = nas_device(&cfg)?;
+    let _locks = (lock::lock_nas(cfg)?, lock::lock_cache(cfg)?);
+    let Some((nas, desc)) = open_nas_volume(cfg, host, status)? else { return Ok(()) };
     info!("NAS volume: {}", desc);
     match nas.connection() {
         Some(c) => info!("NAS login: {c}"),
@@ -51,7 +211,7 @@ pub fn serve(args: &[String]) -> Result<(), String> {
         ),
         None => {}
     }
-    let ssd = open_cache(&cfg)?;
+    let ssd = open_cache(cfg)?;
     info!("cache: {} ({})", cfg.cache_path.display(), fmt_size(ssd.size()));
     #[cfg(windows)]
     info!("I/O to the NAS disk and the cache file: {}", cfg.io);
@@ -94,10 +254,11 @@ pub fn serve(args: &[String]) -> Result<(), String> {
     engine.start().map_err(|e| format!("cannot start the background threads: {e}"))?;
 
     let started = Instant::now();
-    let result = run(&cfg, &engine, chap);
+    let result = serve_disk(cfg, &engine, chap, host, status);
     let closed = engine.close();
     let total = engine.stats();
-    let target_total = result.as_ref().map_or(TargetStats::default(), |t| *t);
+    let detaching = matches!(result, Ok((_, true)));
+    let target_total = result.as_ref().map_or(TargetStats::default(), |t| t.0);
     let result = result.map(|_| ());
     let link = engine.link_status();
     info!(
@@ -107,7 +268,6 @@ pub fn serve(args: &[String]) -> Result<(), String> {
         link.connection_checks,
         ms_each(link.connection_check_time.as_nanos() as u64, link.connection_checks)
     );
-    shutdown::finished();
     match (result, closed) {
         (Err(e), _) => Err(e),
         (Ok(()), Err(e)) => Err(format!("cannot close the cache cleanly (the next start will be cold): {e}")),
@@ -119,6 +279,10 @@ pub fn serve(args: &[String]) -> Result<(), String> {
                      volume stays tied to this cache until then",
                     fmt_size(total.log.used)
                 );
+            } else if detaching {
+                info!("detached: everything is on the NAS, and the volume is released");
+                status.set_detached();
+                host.detached();
             }
             Ok(())
         }
@@ -126,12 +290,15 @@ pub fn serve(args: &[String]) -> Result<(), String> {
 }
 
 /// Serves the disk until a stop is requested or the listener fails; returns
-/// the target's final counters.
-fn run(
-    cfg: &crate::config::Config,
+/// the target's final counters, and whether the serve ended in a finished
+/// detach.
+fn serve_disk(
+    cfg: &Config,
     engine: &Arc<Engine>,
     chap: Option<ChapCredentials>,
-) -> Result<TargetStats, String> {
+    host: &mut dyn Host,
+    status: &mut StatusFile,
+) -> Result<(TargetStats, bool), String> {
     let uuid: String = engine.image().image_uuid.to_string().chars().filter(|c| *c != '-').collect();
     let serial = format!("NASDISK{}", uuid[..16].to_ascii_uppercase());
     let mut tc = TargetConfig::new(cfg.iqn.clone(), serial.clone());
@@ -159,20 +326,69 @@ fn run(
             .map_err(|e| e.to_string())?
     };
 
+    let cx = Cx { cfg, engine, serial: &serial };
+    status.set_state(State::Serving, Some((&engine.stats(), &engine.link_status())));
+    host.state(State::Serving);
+    host.serving(&cx);
+
     let interval = Duration::from_secs(cfg.stats_interval);
     let (mut last, mut last_target, mut last_at) = (engine.stats(), target.stats(), Instant::now());
     let mut last_outages = 0;
     let mut next = last_at + interval;
-    while !shutdown::requested() && !server.is_finished() {
-        let wait = if interval.is_zero() {
-            Duration::from_millis(500)
-        } else {
-            next.saturating_duration_since(Instant::now())
-        };
-        shutdown::sleep(wait.min(Duration::from_millis(500)));
+    let mut detaching = false;
+    let mut finished_detach = false;
+    loop {
+        if server.is_finished() {
+            break;
+        }
+        if let Some(reason) = shutdown::reason() {
+            if reason == Reason::Shutdown {
+                info!("Windows is shutting down: dismounting the drive");
+                status.set_state(State::Stopping, None);
+                host.state(State::Stopping);
+                host.shutdown_drive(&cx);
+                break;
+            }
+            match host.release_drive(&cx) {
+                Ok(()) if reason == Reason::Stop => {
+                    status.set_state(State::Stopping, None);
+                    host.state(State::Stopping);
+                    break;
+                }
+                Ok(()) => {
+                    shutdown::clear(Reason::Detach);
+                    if !detaching {
+                        detaching = true;
+                        info!(
+                            "detaching: the drive is logged out; writing back the {} left in the log, then releasing \
+                             the volume",
+                            fmt_size(engine.stats().log.used)
+                        );
+                        status.set_state(State::Detaching, Some((&engine.stats(), &engine.link_status())));
+                        host.state(State::Detaching);
+                    }
+                }
+                Err(why) => {
+                    let what = if reason == Reason::Stop { "stop" } else { "detach" };
+                    warn!("{what} refused: {why}");
+                    status.stop_refused(&why);
+                    host.refused(reason, &why);
+                    shutdown::clear(reason);
+                }
+            }
+        }
+        if detaching && engine.stats().log.used == 0 {
+            finished_detach = true;
+            break;
+        }
+        shutdown::sleep(Duration::from_millis(250));
+        host.tick(&cx);
+        status.set_drive(&host.drive());
         let at = Instant::now();
+        let (now, link) = (engine.stats(), engine.link_status());
+        status.tick(&now, &link);
         if !interval.is_zero() && at >= next {
-            let (now, now_target, link) = (engine.stats(), target.stats(), engine.link_status());
+            let now_target = target.stats();
             let d = now.since(&last);
             let note = link_note(&link, last_outages);
             if d.read_ops + d.write_ops + d.flush_ops + d.unmap_ops + d.wb_writes + d.wb_batches + d.wb_verifies > 0
@@ -229,7 +445,7 @@ fn run(
             error!("{} connection(s) did not end; closing the cache anyway", target.connections());
         }
     }
-    failed.map_or(Ok(target.stats()), Err)
+    failed.map_or(Ok((target.stats(), finished_detach)), Err)
 }
 
 /// Where to connect to reach a listener bound to `listen`.
@@ -408,12 +624,17 @@ fn activity(d: &Stats, evictions: u64, t: &TargetStats, secs: f64) -> String {
     s
 }
 
-/// `nasdisk stop`: asks the running `serve` to stop and waits until it has
-/// saved the cache map and exited.
+/// `nasdisk stop`: stops the service if it runs, else asks a console
+/// `serve` to stop; waits until it has saved the cache map and exited.
+/// Fails, saying why, when the drive is in use.
 pub fn stop(args: &[String]) -> Result<(), String> {
     let cfg = parse_args(args, |_, _| Ok(false))?;
     #[cfg(windows)]
     {
+        if let Some(r) = crate::service::stop_service(&cfg)? {
+            return r;
+        }
+        let asked = status::unix_ms(std::time::SystemTime::now());
         if !shutdown::request_stop(&cfg.name)? {
             println!("nasdisk serve for {:?} is not running.", cfg.name);
             return Ok(());
@@ -427,6 +648,13 @@ pub fn stop(args: &[String]) -> Result<(), String> {
                     return Ok(());
                 }
                 Err(e) if e.contains("in use") && t.elapsed() < Duration::from_secs(120) => {
+                    let refused = status::read_status(&cfg.status_path).ok().and_then(|st| {
+                        let at: u64 = st.get("stop_refused_unix_ms")?.parse().ok()?;
+                        (at >= asked).then(|| st.get("stop_refused").cloned().unwrap_or_default())
+                    });
+                    if let Some(why) = refused {
+                        return Err(format!("serve refused to stop: {why}. Close it and stop again."));
+                    }
                     std::thread::sleep(Duration::from_millis(100))
                 }
                 Err(e) => return Err(format!("serve was asked to stop, but: {e}")),

@@ -1,0 +1,339 @@
+//! The drive as Windows sees it (Windows only): logging the initiator in to
+//! our own target and keeping its disk online, logging it out politely
+//! (refused, with the program named, while something holds the drive), and
+//! at shutdown flushing and dismounting its volumes before logging out.
+//! Also the NAS login the service makes when Windows has none.
+
+use crate::config::{read_chap_secret, Config, NasLogin};
+use crate::serve::Cx;
+use iscsi_target::{info, warn};
+use nasdisk_engine::win::{self, iscsi_code, SessionId};
+use std::process::Command;
+use std::time::{Duration, Instant, SystemTime};
+
+/// The drive: our target as the initiator logs in to it.
+pub(crate) struct Drive {
+    target: String,
+    address: String,
+    port: u16,
+    chap: Option<(String, Vec<u8>)>,
+    session: Option<SessionId>,
+    disk: Option<u32>,
+    logged_in_at: Option<Instant>,
+    next_try: Option<Instant>,
+    last_error: String,
+    disk_warned: bool,
+}
+
+impl Drive {
+    pub(crate) fn new(cfg: &Config) -> Result<Drive, String> {
+        let chap = match &cfg.chap_secret_file {
+            Some(p) => Some((cfg.chap_user.clone(), read_chap_secret(p)?)),
+            None => None,
+        };
+        Ok(Drive {
+            target: cfg.iqn.clone(),
+            address: cfg.listen.ip().to_string(),
+            port: cfg.listen.port(),
+            chap,
+            session: None,
+            disk: None,
+            logged_in_at: None,
+            next_try: None,
+            last_error: String::new(),
+            disk_warned: false,
+        })
+    }
+
+    pub(crate) fn describe(&self) -> String {
+        match (self.session, self.disk) {
+            (Some(_), Some(d)) => format!("logged in, disk {d}"),
+            (Some(_), None) => "logged in, waiting for its disk".into(),
+            (None, _) if !self.last_error.is_empty() => format!("not logged in ({})", self.last_error),
+            (None, _) => "not logged in".into(),
+        }
+    }
+
+    /// Our target's sessions (any state; one that is reconnecting is
+    /// there too).
+    fn our_sessions(&self) -> Vec<SessionId> {
+        match win::iscsi_sessions() {
+            Ok(v) => v.into_iter().filter(|s| s.target.eq_ignore_ascii_case(&self.target)).map(|s| s.id).collect(),
+            Err(e) => {
+                warn!("cannot list the initiator's sessions: {e}");
+                Vec::new()
+            }
+        }
+    }
+
+    /// Logs the drive in, or takes over the session that is already there
+    /// (after a restart the initiator reconnects to the new serve).
+    pub(crate) fn log_in(&mut self, _cx: &Cx) {
+        let existing = self.our_sessions();
+        if let Some(id) = existing.first() {
+            if existing.len() > 1 {
+                warn!("the initiator has {} sessions to {}; using the first", existing.len(), self.target);
+            }
+            info!("the drive is already logged in (session {id}); the initiator reconnects to this serve");
+            self.adopt(*id);
+            return;
+        }
+        let chap = self.chap.as_ref().map(|(u, s)| (u.as_str(), s.as_slice()));
+        let result = win::add_static_target(&self.target, &self.address, self.port)
+            .and_then(|_| win::login_target(&self.target, &self.address, self.port, chap));
+        match result {
+            Ok(id) => {
+                info!("logged the drive in (session {id})");
+                self.adopt(id);
+            }
+            Err(e) if iscsi_code(&e) == Some(win::ISDSC_TARGET_ALREADY_LOGGED_IN) => {
+                if let Some(id) = self.our_sessions().first() {
+                    self.adopt(*id);
+                }
+            }
+            Err(e) => {
+                let e = e.to_string();
+                if e != self.last_error {
+                    warn!("cannot log the drive in (trying again every 10 s): {e}");
+                }
+                self.last_error = e;
+                self.next_try = Some(Instant::now() + Duration::from_secs(10));
+            }
+        }
+    }
+
+    fn adopt(&mut self, id: SessionId) {
+        self.session = Some(id);
+        self.disk = None;
+        self.logged_in_at = Some(Instant::now());
+        self.next_try = None;
+        self.last_error.clear();
+        self.disk_warned = false;
+    }
+
+    /// Retries a failed login; finds the drive's disk and makes sure it is
+    /// online and writable.
+    pub(crate) fn tick(&mut self, cx: &Cx) {
+        if self.session.is_none() {
+            if self.next_try.is_some_and(|t| Instant::now() >= t) {
+                self.log_in(cx);
+            }
+            return;
+        }
+        if self.disk.is_some() {
+            return;
+        }
+        let id = self.session.unwrap();
+        let disks = win::session_disks(&id).unwrap_or_default();
+        let ours = disks.into_iter().find(|&n| {
+            win::query_disk(n).is_ok_and(|d| d.serial.eq_ignore_ascii_case(cx.serial) || d.serial.is_empty())
+        });
+        let Some(n) = ours else {
+            if !self.disk_warned && self.logged_in_at.is_some_and(|t| t.elapsed() > Duration::from_secs(60)) {
+                warn!("the drive's session has had no disk for a minute");
+                self.disk_warned = true;
+            }
+            return;
+        };
+        self.disk = Some(n);
+        match win::query_disk(n) {
+            Ok(d) if d.offline || d.read_only => match win::set_disk_online_writable(n) {
+                Ok(()) => info!(
+                    "the drive is disk {n}; brought it online{}",
+                    if d.read_only { " and cleared its read-only mark" } else { "" }
+                ),
+                Err(e) => warn!("the drive is disk {n}, which is offline or read-only, and could not be changed: {e}"),
+            },
+            Ok(_) => info!("the drive is disk {n}"),
+            Err(e) => warn!("the drive is disk {n}, which cannot be queried: {e}"),
+        }
+    }
+
+    /// Logs the drive out without forcing anything; the error names the
+    /// program that holds the drive.
+    pub(crate) fn log_out(&mut self, _cx: &Cx) -> Result<(), String> {
+        self.next_try = None;
+        let Some(id) = self.session else { return Ok(()) };
+        let asked = SystemTime::now();
+        match win::logout_session(&id) {
+            Ok(()) => {
+                info!("logged the drive out");
+                self.session = None;
+                self.disk = None;
+                Ok(())
+            }
+            Err(e) if iscsi_code(&e) == Some(win::ISDSC_INVALID_SESSION_ID) => {
+                info!("the drive's session is gone already");
+                self.session = None;
+                self.disk = None;
+                Ok(())
+            }
+            Err(e) if iscsi_code(&e) == Some(win::ISDSC_DEVICE_BUSY_ON_SESSION) => Err(match removal_veto(asked) {
+                Some(who) => format!("{who} has the drive open"),
+                None => "a program has the drive open (Windows did not say which)".into(),
+            }),
+            Err(e) => Err(format!("the drive could not be logged out: {e}")),
+        }
+    }
+
+    /// Windows is shutting down: flush and dismount the drive's volumes,
+    /// then log it out, forcing it if need be.
+    pub(crate) fn shut_down(&mut self, cx: &Cx) {
+        let Some(id) = self.session else { return };
+        let disks = match self.disk {
+            Some(d) => vec![d],
+            None => win::session_disks(&id).unwrap_or_default(),
+        };
+        for &d in &disks {
+            match win::volumes_on_disk(d) {
+                Ok(vols) => {
+                    for v in vols {
+                        match win::flush_and_dismount(&v) {
+                            Ok(locked) => info!(
+                                "flushed and dismounted {v}{}",
+                                if locked { "" } else { " (files were still open on it)" }
+                            ),
+                            Err(e) => warn!("could not dismount {v}: {e}"),
+                        }
+                    }
+                }
+                Err(e) => warn!("cannot list the volumes of disk {d}: {e}"),
+            }
+        }
+        for attempt in 0..4 {
+            match self.log_out(cx) {
+                Ok(()) => return,
+                Err(why) if attempt < 3 => {
+                    if attempt == 0 {
+                        info!("logout at shutdown refused ({why}); trying again");
+                    }
+                    if attempt == 2 {
+                        for &d in &disks {
+                            match win::set_disk_offline_for_now(d) {
+                                Ok(()) => info!("took disk {d} offline to log it out"),
+                                Err(e) => warn!("could not take disk {d} offline: {e}"),
+                            }
+                        }
+                    }
+                    std::thread::sleep(Duration::from_secs(1));
+                }
+                Err(why) => warn!("could not log the drive out at shutdown: {why}"),
+            }
+        }
+    }
+}
+
+/// The program Windows named for refusing to let a device go since `since`
+/// (Kernel-PnP event 225 in the System log), such as `"Taskmgr.exe
+/// (process 5768)"`.
+pub(crate) fn removal_veto(since: SystemTime) -> Option<String> {
+    let ms = since.elapsed().unwrap_or_default().as_millis() as u64 + 5_000;
+    let query = format!(
+        "*[System[Provider[@Name='Microsoft-Windows-Kernel-PnP'] and (EventID=225) and \
+         TimeCreated[timediff(@SystemTime) <= {ms}]]]"
+    );
+    // The event can take a moment to appear.
+    for _ in 0..4 {
+        let out = Command::new("wevtutil")
+            .args(["qe", "System", &format!("/q:{query}"), "/c:5", "/rd:true", "/f:text"])
+            .output()
+            .ok()?;
+        if let Some(who) = parse_veto(&String::from_utf8_lossy(&out.stdout)) {
+            return Some(who);
+        }
+        std::thread::sleep(Duration::from_millis(500));
+    }
+    None
+}
+
+/// The newest vetoing program in `wevtutil qe /f:text` output, preferring
+/// an event about one of our disks.
+pub(crate) fn parse_veto(text: &str) -> Option<String> {
+    let events: Vec<&str> = text.split("Event[").skip(1).collect();
+    let pick = events.iter().find(|e| e.to_ascii_uppercase().contains("NASDISK")).or(events.first())?;
+    let at = pick.find("The application ")? + "The application ".len();
+    let rest = &pick[at..];
+    let (path, rest) = rest.split_once(" with process id ")?;
+    let pid: String = rest.chars().take_while(char::is_ascii_digit).collect();
+    let exe = path.rsplit(['\\', '/']).next().unwrap_or(path);
+    Some(format!("{exe} (process {pid})"))
+}
+
+/// Waits, while the service waits for the NAS volume, for a session to the
+/// NAS to appear by itself (a persistent login at boot), then logs in to it
+/// if the initiator has none at all.
+pub(crate) struct NasLoginState {
+    first: Option<Instant>,
+    next: Option<Instant>,
+    last_error: String,
+}
+
+impl NasLoginState {
+    pub(crate) fn new() -> NasLoginState {
+        NasLoginState { first: None, next: None, last_error: String::new() }
+    }
+
+    pub(crate) fn tick(&mut self, login: &NasLogin) {
+        let now = Instant::now();
+        let first = *self.first.get_or_insert(now);
+        if now - first < Duration::from_secs(20) || self.next.is_some_and(|t| now < t) {
+            return;
+        }
+        self.next = Some(now + Duration::from_secs(5));
+        let sessions = match win::iscsi_sessions() {
+            Ok(s) => s,
+            Err(e) => return self.note(format!("cannot list the initiator's sessions: {e}")),
+        };
+        if let Some(s) = sessions.iter().find(|s| s.target.eq_ignore_ascii_case(&login.target)) {
+            // Reconnecting, or its disk is on its way: the initiator's job.
+            return self.note(format!(
+                "the initiator has a session to {} ({} connection(s)) but its disk is not there yet",
+                login.target, s.connections
+            ));
+        }
+        let secret = match &login.chap {
+            Some((user, file)) => match read_chap_secret(file) {
+                Ok(s) => Some((user.clone(), s)),
+                Err(e) => return self.note(e),
+            },
+            None => None,
+        };
+        let chap = secret.as_ref().map(|(u, s)| (u.as_str(), s.as_slice()));
+        info!("logging in to the NAS: {} at {}:{}", login.target, login.address, login.port);
+        match win::add_static_target(&login.target, &login.address, login.port)
+            .and_then(|_| win::login_target(&login.target, &login.address, login.port, chap))
+        {
+            Ok(id) => {
+                info!("logged in to the NAS (session {id})");
+                self.last_error.clear();
+            }
+            Err(e) => self.note(format!("cannot log in to the NAS (trying again every 5 s): {e}")),
+        }
+    }
+
+    fn note(&mut self, e: String) {
+        if e != self.last_error {
+            warn!("{e}");
+            self.last_error = e;
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::parse_veto;
+
+    #[test]
+    fn veto_events() {
+        let text = "Event[0]:\r\n  Log Name: System\r\n  Source: Microsoft-Windows-Kernel-PnP\r\n  Event ID: 225\r\n  \
+                    Description: \r\nThe application \\Device\\HarddiskVolume3\\Windows\\System32\\WindowsPowerShell\\\
+                    v1.0\\powershell.exe with process id 4321 stopped the removal or ejection for the device \
+                    STORAGE\\Volume\\{abc}.\r\n\r\nEvent[1]:\r\n  Description: \r\nThe application \
+                    \\Device\\HarddiskVolume3\\Windows\\System32\\Taskmgr.exe with process id 5768 stopped the \
+                    removal or ejection for the device SCSI\\Disk&Ven_NASDISK&Prod_nasdisk\\1&2.\r\n";
+        assert_eq!(parse_veto(text).as_deref(), Some("Taskmgr.exe (process 5768)"));
+        let first_only = text.split("Event[1]").next().unwrap();
+        assert_eq!(parse_veto(first_only).as_deref(), Some("powershell.exe (process 4321)"));
+        assert_eq!(parse_veto("No events"), None);
+    }
+}
