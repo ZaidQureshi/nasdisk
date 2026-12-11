@@ -25,6 +25,14 @@ param(
 )
 $ErrorActionPreference = 'Stop'
 
+# The dlib gets its token through the `az` command, so it must be on PATH
+# (a shell opened before the Azure CLI was installed won't have it).
+if (-not (Get-Command az -ErrorAction SilentlyContinue)) {
+    $azDir = 'C:\Program Files\Microsoft SDKs\Azure\CLI2\wbin'
+    if (Test-Path (Join-Path $azDir 'az.cmd')) { $env:PATH = "$azDir;$env:PATH" }
+    else { throw 'Azure CLI (az) not found; install it and run az login.' }
+}
+
 if (-not (Test-Path $Dlib)) { throw "Artifact Signing dlib not found: $Dlib" }
 foreach ($p in $Path) { if (-not (Test-Path $p)) { throw "File not found: $p" } }
 
@@ -47,7 +55,9 @@ $metadata = [ordered]@{
         'AzurePowerShellCredential', 'AzureDeveloperCliCredential', 'InteractiveBrowserCredential')
 }
 $metaFile = Join-Path ([IO.Path]::GetTempPath()) ("nasdisk-sign-{0}.json" -f [guid]::NewGuid())
-$metadata | ConvertTo-Json | Set-Content -Path $metaFile -Encoding UTF8
+# No byte-order mark: the signing client rejects a metadata file that has one
+# (Windows PowerShell's Set-Content -Encoding UTF8 writes one).
+[IO.File]::WriteAllText($metaFile, ($metadata | ConvertTo-Json), (New-Object Text.UTF8Encoding $false))
 try {
     & $SignTool sign /v /fd SHA256 /tr $TimestampUrl /td SHA256 /dlib $Dlib /dmdf $metaFile @Path
     if ($LASTEXITCODE -ne 0) { throw "signtool sign failed (exit $LASTEXITCODE)" }

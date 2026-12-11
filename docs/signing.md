@@ -9,7 +9,8 @@ needed for the program to run.
 
 - Windows SDK `signtool.exe` 10.0.22621 or newer.
 - .NET 10 runtime (the current signing client needs it; without it signtool
-  exits without signing or printing an error).
+  exits with code 3 without signing or printing an error). The
+  .NET 8 runtime is not enough.
 - The `Microsoft.ArtifactSigning.Client` NuGet package, extracted. Its dlib is
   `bin\x64\Azure.CodeSigning.Dlib.dll`.
 - Azure CLI, signed in with `az login`, set to the subscription that
