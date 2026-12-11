@@ -581,4 +581,13 @@ point. Until Step 2 such TRIMs were only counted.
    MiB in the log, the service was started again by Windows 7 s later,
    took over the drive's session (same disk) and the copy completed; the
    script then stopped on its own bug (a single event has no `.Count`
-   under strict mode), fixed for run 2.
+   under strict mode), fixed for run 2. Run 2 (December 11, `edced5f`,
+   without `-Reboot`): 28 of 28 checks. Killed 1.6 s into the copy (1,086
+   MiB in the log), the service was serving again 7 s later on the same
+   disk, and the copy completed; Windows' own stop was refused (1052), and
+   `nasdisk stop` was refused while a file was open, naming the program,
+   then stopped 1 s after it closed; it started again warm (3.8 GiB of
+   cached lines) and every file read back intact; the detach wrote back
+   2,080 MiB in 11.5 s and released the volume; after the cache was
+   emptied every file read back intact from the NAS. One event per thing,
+   and no box for the nearly full log. The restart part is still to run.
