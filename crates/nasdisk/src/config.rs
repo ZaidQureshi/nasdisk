@@ -89,8 +89,8 @@ impl Config {
         let mut allowed_pids = if cfg!(windows) { Some(vec![4]) } else { None };
         let mut allowed_services = if cfg!(windows) { vec!["MSiSCSI".to_string()] } else { Vec::new() };
         let mut workers = 8usize;
-        let mut handles = 16usize;
-        let mut overlapped = false;
+        let mut handles = None;
+        let mut overlapped = None;
         let mut fetch_unit = 64u32 << 10;
         let mut stats_interval = 60u64;
         let mut warm_start = true;
@@ -143,13 +143,13 @@ impl Config {
                         .collect()
                 }
                 "workers" => workers = number(k, v).map_err(at)?,
-                "handles" => handles = number(k, v).map_err(at)?,
+                "handles" => handles = Some(number(k, v).map_err(at)?),
                 "io" => {
-                    overlapped = match v.to_ascii_lowercase().as_str() {
+                    overlapped = Some(match v.to_ascii_lowercase().as_str() {
                         "overlapped" => true,
                         "handles" => false,
                         _ => return Err(at("io must be overlapped or handles".into())),
-                    }
+                    })
                 }
                 "fetch_unit" => {
                     let u = parse_size(v).map_err(at)?;
@@ -179,6 +179,13 @@ impl Config {
         if !(1..=256).contains(&workers) {
             return Err("workers must be between 1 and 256".into());
         }
+        // Overlapped I/O is the default: on beast it doubled cached reads
+        // (1.3 to 2.8 GB/s sequential, 18K to 28K IOPS for 4 KiB at QD32).
+        let overlapped = overlapped.unwrap_or(true);
+        if overlapped && handles.is_some() {
+            return Err("handles applies only with io = handles".into());
+        }
+        let handles = handles.unwrap_or(16);
         if !(1..=64).contains(&handles) {
             return Err("handles must be between 1 and 64".into());
         }
@@ -236,7 +243,7 @@ mod tests {
         assert_eq!(c.iqn, "iqn.2026-12.local.nasdisk:steam");
         assert_eq!(c.allowed_pids, Some(vec![4, 8]));
         assert_eq!(c.allowed_services, if cfg!(windows) { vec!["MSiSCSI".to_string()] } else { vec![] });
-        assert_eq!(c.io, IoMode::Handles(16));
+        assert_eq!(c.io, IoMode::Overlapped);
         assert_eq!(c.fetch_unit, 128 << 10);
         assert!(!c.warm_start);
         assert_eq!(c.listen.to_string(), "127.0.0.1:3260");
@@ -256,9 +263,12 @@ mod tests {
         let c = parse("nas_serial = a\ncache_path = x\nallowed_services = MSiSCSI, Other\nio = overlapped").unwrap();
         assert_eq!(c.allowed_services, vec!["MSiSCSI".to_string(), "Other".to_string()]);
         assert_eq!(c.io, IoMode::Overlapped);
-        let c = parse("nas_serial = a\ncache_path = x\nallowed_services = none\nhandles = 4").unwrap();
+        let c = parse("nas_serial = a\ncache_path = x\nallowed_services = none\nio = handles\nhandles = 4").unwrap();
         assert!(c.allowed_services.is_empty());
         assert_eq!(c.io, IoMode::Handles(4));
+        assert_eq!(parse("nas_serial = a\ncache_path = x\nio = handles").unwrap().io, IoMode::Handles(16));
+        assert!(parse("nas_serial = a\ncache_path = x\nhandles = 4").unwrap_err().contains("only with io = handles"));
+        assert!(parse("nas_serial = a\ncache_path = x\nio = handles\nhandles = 65").is_err());
         assert!(parse("nas_serial = a\ncache_path = x\nio = async").unwrap_err().contains("io must be"));
     }
 }
