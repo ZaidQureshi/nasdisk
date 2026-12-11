@@ -57,11 +57,18 @@ pub(super) struct Writeback {
     /// When an idle step expects work to become due.
     wake_at: Option<Instant>,
     buf: AlignedBuf,
+    /// The NAS connection and the link's up epoch when writeback last
+    /// verified or started again from the verified point. If either
+    /// changes, the NAS may have lost what was sent since.
+    conn: Option<String>,
+    link_epoch: u64,
 }
 
 impl Writeback {
-    pub(super) fn new(sent: u64, sent_seq: u64) -> Self {
+    pub(super) fn new(sent: u64, sent_seq: u64, conn: Option<String>, link_epoch: u64) -> Self {
         Writeback {
+            conn,
+            link_epoch,
             sent,
             sent_seq,
             since_verify: RangeSet::default(),
@@ -200,6 +207,13 @@ impl Engine {
             }
             match self.step_inner(cfg, &mut wb, true) {
                 Ok(Step::Idle) => return Err(io::Error::other("writeback made no progress")),
+                Ok(Step::Waiting) => {
+                    let link = self.link.status();
+                    return Err(fault_error(
+                        Fault::NasWaiting,
+                        format!("writeback is waiting for the NAS ({:?}: {})", link.state, link.reason),
+                    ));
+                }
                 Ok(_) => {}
                 Err(e) => {
                     self.restart_writeback(&mut wb);
@@ -213,6 +227,21 @@ impl Engine {
     /// NAS flushes.
     fn step_inner(&self, cfg: &LogCfg, wb: &mut Writeback, eager: bool) -> io::Result<Step> {
         wb.wake_at = None;
+        // Wait while the NAS is unreachable; when it comes back, start
+        // again from the verified point, since it may have lost what was
+        // sent after it.
+        let state = match self.link.state() {
+            LinkState::Down => self.link.probe_if_due(),
+            s => s,
+        };
+        if state != LinkState::Up {
+            let pause = if state == LinkState::Fenced { 1000 } else { 100 };
+            wb.wake_at = Some(Instant::now() + Duration::from_millis(pause));
+            return Ok(Step::Waiting);
+        }
+        if self.link.up_epoch() != wb.link_epoch {
+            self.restart_writeback(wb);
+        }
         let (durable, complete, verified, used) = {
             let st = self.lock();
             (st.log.durable, st.log.complete, st.log.verified, st.log.head - st.log.tail)
@@ -264,7 +293,7 @@ impl Engine {
             self.st.wb_overlap_verifies.fetch_add(1, Relaxed);
             self.verify(wb)?;
         }
-        self.send(&plan, &wb.buf)?;
+        self.send(&plan, &wb.buf, wb.link_epoch)?;
         for (s, e) in plan.ranges() {
             wb.since_verify.insert(s, e);
         }
@@ -404,8 +433,8 @@ impl Engine {
     }
 
     /// Sends a batch's writes and trims, several at once; they never
-    /// overlap.
-    fn send(&self, plan: &Plan, buf: &[u8]) -> io::Result<()> {
+    /// overlap. They fail if the NAS link went down since `epoch`.
+    fn send(&self, plan: &Plan, buf: &[u8], epoch: u64) -> io::Result<()> {
         enum Job<'a> {
             Write(&'a Unit),
             Trim(u64, u64),
@@ -413,9 +442,9 @@ impl Engine {
         let jobs: Vec<Job> =
             plan.units.iter().map(Job::Write).chain(plan.trims.iter().map(|&(a, b)| Job::Trim(a, b))).collect();
         let run = |job: &Job| match *job {
-            Job::Write(u) => self.send_unit(u, buf),
+            Job::Write(u) => self.send_unit(u, buf, epoch),
             Job::Trim(a0, a1) => {
-                self.send_trim(a0, a1);
+                self.send_trim(a0, a1, epoch);
                 Ok(())
             }
         };
@@ -445,10 +474,11 @@ impl Engine {
         }
     }
 
-    fn send_unit(&self, u: &Unit, buf: &[u8]) -> io::Result<()> {
+    fn send_unit(&self, u: &Unit, buf: &[u8], epoch: u64) -> io::Result<()> {
         let mut t = self.bufs.get((u.end - u.start) as usize);
+        let due = self.link.due(Class::Writeback).in_epoch(epoch);
         for &(g0, g1) in &u.gaps {
-            self.nas.read_at(self.nas_base + g0, &mut t[(g0 - u.start) as usize..(g1 - u.start) as usize])?;
+            self.link.read(self.nas_base + g0, &mut t[(g0 - u.start) as usize..(g1 - u.start) as usize], due)?;
             self.st.wb_rmw_reads.fetch_add(1, Relaxed);
         }
         for (ps, pe, p) in &u.pieces {
@@ -458,21 +488,25 @@ impl Engine {
                 Piece::Zero => dst.fill(0),
             }
         }
-        self.nas.write_at(self.nas_base + u.start, &t)?;
+        self.link.write(self.nas_base + u.start, &t, due)?;
         self.st.wb_writes.fetch_add(1, Relaxed);
         self.st.wb_bytes.fetch_add(u.end - u.start, Relaxed);
         Ok(())
     }
 
-    /// TRIMs are advisory: a failure is only counted and reported.
-    fn send_trim(&self, a0: u64, a1: u64) {
-        match self.nas.trim(self.nas_base + a0, a1 - a0) {
+    /// TRIMs are advisory: a failure is only counted and reported (not
+    /// when the NAS is unreachable; the verify that follows fails then, and
+    /// writeback sends the TRIM again).
+    fn send_trim(&self, a0: u64, a1: u64, epoch: u64) {
+        match self.link.trim(self.nas_base + a0, a1 - a0, self.link.due(Class::Advisory).in_epoch(epoch)) {
             Ok(()) => {
                 self.st.wb_trims.fetch_add(1, Relaxed);
             }
             Err(e) => {
                 self.st.trim_errors.fetch_add(1, Relaxed);
-                self.warn(|| format!("NAS trim of {} bytes at {} failed: {e}", a1 - a0, a0));
+                if crate::link::fault_of(&e).is_none() {
+                    self.warn(|| format!("NAS trim of {} bytes at {} failed: {e}", a1 - a0, a0));
+                }
             }
         }
     }
@@ -480,13 +514,41 @@ impl Engine {
     /// Makes everything sent durable on the NAS, records the new verified
     /// point on the SSD, and only then forgets the dirty ranges the NAS now
     /// holds and frees their log space.
+    ///
+    /// First the volume header is read back (it must still be the one
+    /// this process wrote) and written again with the new verified point as
+    /// its marker, so that the flush makes both durable. After the flush
+    /// the NAS connection must be the one writeback started from: if the
+    /// NAS restarted meanwhile, it may have lost writes it had acknowledged
+    /// without any error showing, and writeback sends again from the
+    /// verified point.
     pub(super) fn verify(&self, wb: &mut Writeback) -> io::Result<()> {
         let (verified, epoch) = {
             let st = self.lock();
             (st.log.verified, st.log.epoch)
         };
         if wb.sent > verified {
-            self.nas.flush()?;
+            let due = self.link.due_flush(Class::Writeback).in_epoch(wb.link_epoch);
+            self.link.check_header(due)?;
+            let sent = wb.sent;
+            let header = self.link.write_header(|h| h.marker = sent, due)?;
+            self.link.flush(due)?;
+            let conn = self.link.connection();
+            let link_epoch = self.link.up_epoch();
+            if conn != wb.conn || link_epoch != wb.link_epoch {
+                self.st.wb_reconnects.fetch_add(1, Relaxed);
+                let msg = if conn != wb.conn {
+                    format!(
+                        "the NAS connection changed since writeback last verified ({} -> {})",
+                        wb.conn.as_deref().unwrap_or("unknown"),
+                        conn.as_deref().unwrap_or("unknown")
+                    )
+                } else {
+                    "the NAS was unreachable since writeback last verified".to_string()
+                };
+                return Err(io::Error::other(format!("{msg}: it may have lost writes, so they are sent again")));
+            }
+            self.link.header_durable(header.sequence);
             {
                 let mut sb = self.sb.lock().expect("superblock lock poisoned");
                 let mut next = sb.clone();
@@ -516,6 +578,11 @@ impl Engine {
                 self.space.notify_all();
             }
             self.st.wb_verifies.fetch_add(1, Relaxed);
+        } else if self.link.state() == LinkState::Up {
+            // Nothing sent is unverified, so nothing can be lost: compare
+            // with the connection as it is now from here on.
+            wb.link_epoch = self.link.up_epoch();
+            wb.conn = self.link.connection();
         }
         wb.since_verify.clear();
         wb.last_verify = Instant::now();
@@ -529,6 +596,9 @@ impl Engine {
     pub(crate) fn sim_writeback(&self, action: SimAction) -> io::Result<bool> {
         let Some(cfg) = &self.wlog else { return Ok(false) };
         let mut wb = self.wb.lock().unwrap_or_else(|e| e.into_inner());
+        if self.link.up_epoch() != wb.link_epoch && self.link.state() == LinkState::Up {
+            self.restart_writeback(&mut wb);
+        }
         let r = match action {
             SimAction::Send => self.send_batch(cfg, &mut wb),
             SimAction::Flush => {
@@ -544,14 +614,18 @@ impl Engine {
     }
 
     /// Goes back to the verified point: the NAS may have lost what was sent
-    /// after it.
+    /// after it. Notes the connection and link epoch to compare at the next
+    /// verify.
     fn restart_writeback(&self, wb: &mut Writeback) {
         let mut st = self.lock();
+        st.log.resend_until = st.log.resend_until.max(wb.sent);
         wb.sent = st.log.verified;
         wb.sent_seq = st.log.verified_seq;
         st.log.sent = wb.sent;
         drop(st);
         wb.since_verify.clear();
+        wb.link_epoch = self.link.up_epoch();
+        wb.conn = self.link.connection();
     }
 }
 

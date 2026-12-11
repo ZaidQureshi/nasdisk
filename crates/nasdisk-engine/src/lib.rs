@@ -15,6 +15,7 @@ mod dirty;
 pub mod engine;
 pub mod format;
 mod index;
+pub mod link;
 pub mod log;
 #[cfg(test)]
 mod sim;
@@ -23,9 +24,10 @@ pub mod storage;
 pub mod win;
 
 pub use engine::{
-    create_cache, create_cache_with_log, format_image, set_warning_sink, Engine, ImageParams, LogStats, OpenReport,
-    Options, Stats, Step,
+    create_cache, create_cache_with_log, discard_cache, format_image, pending_log, set_warning_sink, DiscardReport,
+    Engine, ImageParams, LogStats, OpenReport, Options, PendingLog, Stats, Step,
 };
 pub use format::Uuid;
 pub use index::IndexStats;
+pub use link::{fault_error, fault_of, Fault, FixedNas, LinkState, LinkStatus, NasDevice};
 pub use storage::{FileStorage, IoMode, MemStorage, Storage};

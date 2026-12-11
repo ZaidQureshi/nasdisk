@@ -145,7 +145,9 @@ fn get_label(b: &[u8]) -> String {
 ///
 /// Layout: magic 0..16, version 16, flags 20, generation 24, image uuid 32,
 /// cache uuid 48, virtual size 64, data offset 72, logical block 80, physical
-/// block 84, created 88, attached 96, label 128..192, CRC 4092.
+/// block 84, created 88, attached 96, sequence 104, marker 112, label
+/// 128..192, CRC 4092. Headers written before sequence and marker existed
+/// hold zeros there.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ImageHeader {
     pub version: u32,
@@ -164,6 +166,15 @@ pub struct ImageHeader {
     /// Seconds since the Unix epoch.
     pub created: u64,
     pub attached: u64,
+    /// Counts header writes within a generation. Each write goes to the
+    /// copy that does not hold the newest header, so a torn write leaves
+    /// the previous one. Zero in headers that predate it.
+    pub sequence: u64,
+    /// Write-back: the cache's verified log position when this header was
+    /// written. Writeback writes it just before the NAS flush that makes
+    /// the data before it durable, so the marker on the NAS is never behind
+    /// the cache's verified point unless the volume went back in time.
+    pub marker: u64,
     pub label: String,
 }
 
@@ -182,6 +193,8 @@ impl ImageHeader {
         put_u32(&mut b, 84, self.physical_block);
         put_u64(&mut b, 88, self.created);
         put_u64(&mut b, 96, self.attached);
+        put_u64(&mut b, 104, self.sequence);
+        put_u64(&mut b, 112, self.marker);
         put_label(&mut b, &self.label);
         seal(&mut b);
         b
@@ -206,6 +219,8 @@ impl ImageHeader {
             physical_block: get_u32(b, 84),
             created: get_u64(b, 88),
             attached: get_u64(b, 96),
+            sequence: get_u64(b, 104),
+            marker: get_u64(b, 112),
             label: get_label(b),
         };
         if h.version != FORMAT_VERSION {
@@ -244,15 +259,51 @@ pub fn read_image(nas: &dyn crate::Storage) -> io::Result<ImageState> {
     if blocks.iter().all(|b| b.iter().all(|&x| x == 0)) {
         return Ok(ImageState::Blank);
     }
-    let copies = [ImageHeader::decode(&blocks[0]), ImageHeader::decode(&blocks[1])];
-    let (header, copy) = newest(copies, |h| h.generation)?;
+    pick_image([ImageHeader::decode(&blocks[0]), ImageHeader::decode(&blocks[1])])
+}
+
+/// The newest of two decoded header copies: the higher generation, then the
+/// higher sequence. Comparing the generation first also orders headers
+/// written by versions that leave the sequence at zero.
+pub fn pick_image(copies: [io::Result<ImageHeader>; 2]) -> io::Result<ImageState> {
+    let [a, b] = copies;
+    let (header, copy) = match (a, b) {
+        (Ok(a), Ok(b)) => {
+            if (b.generation, b.sequence) > (a.generation, a.sequence) {
+                (b, 1)
+            } else {
+                (a, 0)
+            }
+        }
+        (Ok(a), Err(_)) => (a, 0),
+        (Err(_), Ok(b)) => (b, 1),
+        (Err(e), Err(_)) => return Err(e),
+    };
     Ok(ImageState::Formatted { header, copy })
 }
 
-/// Writes a volume header into the copy chosen by its generation, so the
-/// other copy keeps the previous generation. The caller flushes.
-pub fn write_image(nas: &dyn crate::Storage, h: &ImageHeader) -> io::Result<()> {
-    nas.write_at(IMAGE_HEADER_OFFSETS[(h.generation % 2) as usize], &h.encode())
+/// Writes the header that follows `h`, the newest header, found in copy
+/// `copy`: it applies `change`, counts the write in the sequence and puts
+/// it in the other copy, so that a torn write leaves `h`. Returns the
+/// header written and its copy. The caller flushes.
+pub fn write_next_image(
+    nas: &dyn crate::Storage,
+    h: &ImageHeader,
+    copy: usize,
+    change: impl FnOnce(&mut ImageHeader),
+) -> io::Result<(ImageHeader, usize)> {
+    let next = next_image(h, change);
+    let other = 1 - copy.min(1);
+    nas.write_at(IMAGE_HEADER_OFFSETS[other], &next.encode())?;
+    Ok((next, other))
+}
+
+/// The header that follows `h` after `change`, with its sequence counted.
+pub fn next_image(h: &ImageHeader, change: impl FnOnce(&mut ImageHeader)) -> ImageHeader {
+    let mut next = h.clone();
+    change(&mut next);
+    next.sequence = h.sequence + 1;
+    next
 }
 
 /// Superblock state: the cache was closed cleanly and its map was saved.
@@ -586,6 +637,8 @@ mod tests {
             physical_block: 4096,
             created: 1_765_000_000,
             attached: 0,
+            sequence: 3,
+            marker: 1 << 30,
             label: "steam".into(),
         }
     }
@@ -617,22 +670,44 @@ mod tests {
     fn newest_valid_image_copy_wins() {
         let nas = MemStorage::new(4 << 20, 4096);
         assert!(matches!(read_image(&nas).unwrap(), ImageState::Blank));
-        let mut h = image();
-        write_image(&nas, &h).unwrap(); // generation 7 -> copy B
-        h.generation = 8;
-        write_image(&nas, &h).unwrap(); // copy A
+        let h = image();
+        nas.write_at(IMAGE_HEADER_OFFSETS[0], &h.encode()).unwrap();
+        let (h2, copy) = write_next_image(&nas, &h, 0, |h| h.marker += 1).unwrap();
+        assert_eq!((h2.sequence, h2.marker, copy), (4, (1 << 30) + 1, 1));
+        let (h3, copy) = write_next_image(&nas, &h2, 1, |h| h.generation += 1).unwrap();
+        assert_eq!((h3.sequence, h3.generation, copy), (5, 8, 0));
         match read_image(&nas).unwrap() {
-            ImageState::Formatted { header, copy } => assert_eq!((header.generation, copy), (8, 0)),
+            ImageState::Formatted { header, copy } => assert_eq!((header, copy), (h3.clone(), 0)),
             s => panic!("{s:?}"),
         }
-        // Damage copy A: copy B (generation 7) takes over.
+        // Damage copy A: copy B takes over.
         nas.write_at(0, &[0xffu8; 4096]).unwrap();
         match read_image(&nas).unwrap() {
-            ImageState::Formatted { header, copy } => assert_eq!((header.generation, copy), (7, 1)),
+            ImageState::Formatted { header, copy } => assert_eq!((header, copy), (h2, 1)),
             s => panic!("{s:?}"),
         }
         nas.write_at(64 << 10, &[0xffu8; 4096]).unwrap();
         assert!(read_image(&nas).is_err());
+    }
+
+    #[test]
+    fn a_higher_generation_wins_over_a_higher_sequence() {
+        // A version that predates the sequence writes zeros there: its
+        // header is newer when its generation is.
+        let mut old = image();
+        old.generation = 9;
+        old.sequence = 0;
+        let new = image();
+        match pick_image([Ok(new.clone()), Ok(old.clone())]).unwrap() {
+            ImageState::Formatted { header, copy } => assert_eq!((header.generation, copy), (9, 1)),
+            s => panic!("{s:?}"),
+        }
+        let mut same_gen = new.clone();
+        same_gen.sequence += 1;
+        match pick_image([Ok(same_gen), Ok(new)]).unwrap() {
+            ImageState::Formatted { header, copy } => assert_eq!((header.sequence, copy), (4, 0)),
+            s => panic!("{s:?}"),
+        }
     }
 
     #[test]

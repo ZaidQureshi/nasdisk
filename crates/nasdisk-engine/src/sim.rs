@@ -11,8 +11,15 @@
 //!   replayed as a prefix), and that state must stick.
 //! - A **NAS crash** keeps a prefix of the NAS's unflushed writes, the last
 //!   one possibly torn: ZFS rolls back to a transaction group, which holds
-//!   writes in the order they were acknowledged. The NAS is then unreachable
-//!   for a moment, so writeback sees an error. Nothing may be lost.
+//!   writes in the order they were acknowledged. Then the NAS is either
+//!   unreachable for a while, or its disk is removed and comes back under a
+//!   new handle, or nothing fails at all and only the iSCSI connection is
+//!   new (Windows replayed the requests it held). Nothing may be lost.
+//! - A **rollback**: while beast is down, the NAS volume is replaced by an
+//!   earlier state of itself (a snapshot). The next open must either show
+//!   the state it would have shown anyway (the log covers what the snapshot
+//!   lacks), or start cold on exactly the snapshot (the log is empty), or
+//!   refuse; after a refusal, discarding the cache shows the snapshot.
 //! - At any time the **NAS image alone** (as after losing the cache device)
 //!   must equal the disk at the end of some epoch plus some writes of the
 //!   next epoch.
@@ -22,10 +29,13 @@
 use crate::engine::SimAction;
 use crate::format::IMAGE_DATA_OFFSET;
 use crate::storage::{MemStorage, Storage};
-use crate::{create_cache_with_log, format_image, Engine, ImageParams, Options, Uuid};
+use crate::{
+    create_cache_with_log, discard_cache, format_image, Engine, ImageParams, NasDevice, OpenReport, Options, Uuid,
+};
 use std::io;
-use std::sync::atomic::{AtomicBool, AtomicI64, Ordering::SeqCst};
-use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering::SeqCst};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 const SECTOR: u64 = 512;
 const MIB: u64 = 1 << 20;
@@ -90,12 +100,26 @@ struct Dev {
     power: Arc<Power>,
     /// The NAS is unreachable: every I/O fails.
     down: AtomicBool,
+    /// The disk was removed: this handle fails for good.
+    dead: AtomicBool,
 }
 
 impl Dev {
+    fn new(mem: &Arc<MemStorage>, power: &Arc<Power>) -> Arc<Dev> {
+        Arc::new(Dev {
+            mem: mem.clone(),
+            power: power.clone(),
+            down: AtomicBool::new(false),
+            dead: AtomicBool::new(false),
+        })
+    }
+
     fn gate(&self) -> io::Result<()> {
         if self.power.is_cut() {
             return Err(io::Error::other("power cut"));
+        }
+        if self.dead.load(SeqCst) {
+            return Err(io::Error::other("the device is gone"));
         }
         if self.down.load(SeqCst) {
             return Err(io::Error::other("NAS unreachable"));
@@ -135,6 +159,39 @@ impl Storage for Dev {
     fn trim(&self, off: u64, len: u64) -> io::Result<()> {
         self.gate()?;
         self.mem.trim(off, len)
+    }
+}
+
+/// The NAS disk as Windows shows it: a handle that can fail for good (the
+/// disk was removed) and come back as a new one, over an iSCSI connection
+/// that can be made again.
+struct SimNas {
+    cur: Mutex<Arc<Dev>>,
+    /// The disk is not there: opening it fails.
+    gone: AtomicBool,
+    conn: AtomicU64,
+}
+
+impl SimNas {
+    fn dev(&self) -> Arc<Dev> {
+        self.cur.lock().unwrap().clone()
+    }
+}
+
+impl NasDevice for SimNas {
+    fn open(&self) -> io::Result<Arc<dyn Storage>> {
+        let d = self.dev();
+        if d.power.is_cut() {
+            return Err(io::Error::other("power cut"));
+        }
+        if self.gone.load(SeqCst) {
+            return Err(io::Error::new(io::ErrorKind::NotFound, "no disk with that serial number"));
+        }
+        Ok(d)
+    }
+
+    fn connection(&self) -> Option<String> {
+        Some(format!("connection {}", self.conn.load(SeqCst)))
     }
 }
 
@@ -212,6 +269,16 @@ impl Oracle {
     fn flushed(&mut self) {
         self.durable.copy_from_slice(&self.cur);
         self.pending.clear();
+    }
+
+    /// The disk was rolled back to `state`: history starts again there.
+    fn reset(&mut self, state: &[u64]) {
+        self.cur.copy_from_slice(state);
+        self.durable.copy_from_slice(state);
+        self.pending.clear();
+        for (h, &v) in self.hist.iter_mut().zip(state) {
+            *h = vec![(0, v)];
+        }
     }
 
     /// After a crash the disk shows `seen`: it must be the state at the last
@@ -335,7 +402,16 @@ struct Counts {
     crashes_in_recovery: u32,
     lost_ops: usize,
     nas_crashes: u32,
+    nas_outages: u32,
+    nas_removals: u32,
+    hidden_reboots: u32,
+    wb_reconnects: u64,
+    rollbacks: u32,
+    rollbacks_covered: u32,
+    rollbacks_cold: u32,
+    rollbacks_refused: u32,
     nas_image_checks: u32,
+    nas_image_skips: u32,
     clean_restarts: u32,
     reads: u32,
     writes: u32,
@@ -348,8 +424,26 @@ struct Sim {
     nas_mem: Arc<MemStorage>,
     ssd_mem: Arc<MemStorage>,
     power: Arc<Power>,
-    nas: Arc<Dev>,
+    nas: Arc<SimNas>,
     ssd: Arc<Dev>,
+    /// Something happened to the NAS since writeback last verified, so a
+    /// writeback error is expected.
+    nas_event: bool,
+    /// The NAS volume as it was at some earlier moment.
+    snapshot: Option<Vec<u8>>,
+    /// A NAS restart that showed no error lost writes it had acknowledged:
+    /// until writeback notices and has sent everything again, data sent
+    /// after them can leave the NAS image out of epoch order.
+    nas_mixed: bool,
+    /// While `nas_mixed`: the NAS may hold data sent from the log up to
+    /// here (log position) out of order.
+    mixed_until: u64,
+    /// While `nas_mixed` and writeback has not noticed yet: its reconnect
+    /// count when the NAS restarted.
+    mixed_watch: Option<u64>,
+    /// The NAS volume was rolled back to these sectors, and no open has
+    /// succeeded since.
+    rolled_back: Option<Vec<u64>>,
     opts: Options,
     sectors: u64,
     oracle: Oracle,
@@ -386,14 +480,21 @@ impl Sim {
         create_cache_with_log(&*ssd_mem, Uuid::from_random([9; 16]), log).unwrap();
         ssd_mem.flush().unwrap();
         let power = Arc::new(Power::new());
-        let dev = |mem: &Arc<MemStorage>| {
-            Arc::new(Dev { mem: mem.clone(), power: power.clone(), down: AtomicBool::new(false) })
-        };
-        let (nas, ssd) = (dev(&nas_mem), dev(&ssd_mem));
+        let nas = Arc::new(SimNas {
+            cur: Mutex::new(Dev::new(&nas_mem, &power)),
+            gone: AtomicBool::new(false),
+            conn: AtomicU64::new(1),
+        });
+        let ssd = Dev::new(&ssd_mem, &power);
         let opts = Options {
             fetch_unit: [4096, 64 << 10][rng.below(2) as usize],
             writeback_parallel: 1,
             writeback_batch: [64 << 10, 256 << 10, MIB][rng.below(3) as usize],
+            // NAS requests run inline and probes happen at once, so a run
+            // depends on its seed only.
+            nas_wait: Duration::ZERO,
+            nas_probe_interval: Duration::ZERO,
+            nas_check_interval: Duration::ZERO,
             ..Options::default()
         };
         let sectors = disk / SECTOR;
@@ -404,6 +505,12 @@ impl Sim {
             power,
             nas,
             ssd,
+            nas_event: false,
+            snapshot: None,
+            nas_mixed: false,
+            mixed_until: 0,
+            mixed_watch: None,
+            rolled_back: None,
             opts,
             sectors,
             oracle: Oracle::new(sectors),
@@ -413,18 +520,15 @@ impl Sim {
             trace: std::env::var("NASDISK_SIM_TRACE").ok().and_then(|v| v.parse().ok()),
             step_no: 0,
         };
-        sim.engine = Some(sim.open().unwrap());
+        sim.engine = Some(sim.open().unwrap().0);
         sim
     }
 
-    fn open(&self) -> io::Result<Engine> {
+    fn open(&self) -> io::Result<(Engine, OpenReport)> {
         let opts = self.opts.clone();
-        Engine::open(self.nas.clone() as Arc<dyn Storage>, self.ssd.clone() as Arc<dyn Storage>, opts).map(
-            |(e, rep)| {
-                assert!(rep.write_back);
-                e
-            },
-        )
+        Engine::open_device(self.nas.clone(), self.ssd.clone() as Arc<dyn Storage>, opts).inspect(|(_, rep)| {
+            assert!(rep.write_back);
+        })
     }
 
     fn e(&self) -> &Engine {
@@ -463,8 +567,13 @@ impl Sim {
     }
 
     fn check_nas_image(&mut self) {
+        if self.nas_mixed {
+            self.counts.nas_image_skips += 1;
+            return;
+        }
         let mut b = vec![0u8; (self.sectors * SECTOR) as usize];
         self.nas_mem.read_at(IMAGE_DATA_OFFSET, &mut b).unwrap();
+        self.note("check NAS image");
         if let Err(e) = self.oracle.check_nas_image(&decode(&b, 0)) {
             panic!("{e}");
         }
@@ -565,14 +674,24 @@ impl Sim {
             2 => SimAction::Flush,
             _ => SimAction::Verify,
         };
+        self.writeback_action(a, false);
+    }
+
+    /// One writeback action. Errors are expected after a NAS event until
+    /// writeback verifies again, and anytime with `nas_away`.
+    fn writeback_action(&mut self, a: SimAction, nas_away: bool) {
+        let verifies = self.e().stats().wb_verifies;
         let r = self.e().sim_writeback(a);
         if self.trace.is_some() {
             let log = self.e().stats().log;
             self.note(&format!("writeback {a:?} -> {:?} (log {log:?})", r.as_ref().map_err(|e| e.to_string())));
         }
+        // Only a verify that reached the NAS shows it is usable again.
+        let verified = self.e().stats().wb_verifies > verifies;
         match r {
+            Ok(_) if verified && !nas_away => self.nas_event = false,
             Ok(_) => {}
-            Err(_) if self.power.is_cut() => {}
+            Err(_) if self.power.is_cut() || self.nas_event || nas_away => {}
             Err(e) => unexpected("writeback", e),
         }
     }
@@ -582,7 +701,100 @@ impl Sim {
             let st = e.stats();
             self.counts.overlap_verifies += st.wb_overlap_verifies;
             self.counts.batches += st.wb_batches;
+            self.counts.wb_reconnects += st.wb_reconnects;
         }
+    }
+
+    /// The NAS volume as it is now, unflushed writes included (as a ZFS
+    /// snapshot takes it).
+    fn take_snapshot(&mut self) {
+        if self.nas_mixed {
+            return;
+        }
+        self.note("snapshot");
+        let mut b = vec![0u8; self.nas_mem.size() as usize];
+        self.nas_mem.read_at(0, &mut b).unwrap();
+        self.snapshot = Some(b);
+    }
+
+    /// While beast is down, the NAS volume goes back to the snapshot (if
+    /// one was taken, now and then). Returns the sectors of the rollback
+    /// that the next open must deal with, if there is one.
+    fn maybe_roll_back(&mut self) -> Option<Vec<u64>> {
+        if self.rolled_back.is_some() {
+            return self.rolled_back.clone();
+        }
+        if self.snapshot.is_none() || !self.rng.chance(1, 3) {
+            return None;
+        }
+        self.note("rollback");
+        self.counts.rollbacks += 1;
+        let snap = self.snapshot.clone().unwrap();
+        self.nas_mem.write_at(0, &snap).unwrap();
+        self.nas_mem.flush().unwrap();
+        let sectors: Vec<u64> = decode(&snap[IMAGE_DATA_OFFSET as usize..], 0)
+            .into_iter()
+            .enumerate()
+            .map(|(s, v)| v.unwrap_or_else(|| panic!("snapshot sector {s} holds data no write put there")))
+            .collect();
+        self.rolled_back = Some(sectors.clone());
+        Some(sectors)
+    }
+
+    /// Opens after a rollback to `snap`. The disk must then show what it
+    /// would have shown without the rollback (returns false), or exactly
+    /// the snapshot after a cold start or a refusal and a discard (returns
+    /// true, and the oracle starts again from the snapshot).
+    fn open_after_rollback(&mut self, snap: &[u64]) -> io::Result<bool> {
+        let opened = self.open();
+        if opened.is_ok() {
+            self.power.restore();
+        }
+        let (e, rep, shows_snapshot) = match opened {
+            Ok((e, rep)) if rep.cold_reason.contains("older") => {
+                assert_eq!(rep.log_records, 0, "a cold start over an older volume with records in the log");
+                self.counts.rollbacks_cold += 1;
+                (e, rep, true)
+            }
+            Ok((e, rep)) => {
+                self.counts.rollbacks_covered += 1;
+                (e, rep, false)
+            }
+            Err(e) if self.power.is_cut() => return Err(e),
+            Err(e) => {
+                let msg = e.to_string();
+                assert!(
+                    msg.contains("older than this cache") || msg.contains("released since"),
+                    "open after a rollback failed for another reason: {msg}"
+                );
+                self.counts.rollbacks_refused += 1;
+                self.power.restore();
+                let nas = self.nas.dev();
+                let new_uuid = Uuid::from_random(self.rng.next().to_le_bytes().repeat(2).try_into().unwrap());
+                discard_cache(&*nas, &*self.ssd, new_uuid).expect("discarding the cache");
+                let (e, rep) = self.open().expect("open after discarding the cache");
+                assert!(!rep.warm && rep.log_records == 0, "{rep:?}");
+                (e, rep, true)
+            }
+        };
+        // The NAS is the snapshot now (taken while its image was in order).
+        self.nas_mixed = false;
+        self.mixed_until = 0;
+        self.mixed_watch = None;
+        self.rolled_back = None;
+        if shows_snapshot {
+            assert!(!rep.warm, "a warm start over a rolled-back volume");
+            self.snapshot = None;
+            self.engine = Some(e);
+            let seen = self.read_disk().unwrap_or_else(|e| unexpected("reading the rolled-back disk", e));
+            if let Some(s) = (0..seen.len()).find(|&s| seen[s] != snap[s]) {
+                panic!("after a rollback sector {s} holds write {}, not the snapshot's {}", seen[s], snap[s]);
+            }
+            self.oracle.reset(snap);
+        } else {
+            self.engine = Some(e);
+        }
+        Ok(shows_snapshot)
     }
 
     /// beast loses power (now, or at the cut that already happened).
@@ -590,6 +802,7 @@ impl Sim {
         self.note("crash");
         self.counts.crashes += 1;
         self.tally();
+        self.engine_replaced();
         self.power.cut.store(true, SeqCst);
         self.engine = None;
         loop {
@@ -602,12 +815,24 @@ impl Sim {
                 keep_write && (!torn || rng.below(8) != 0)
             });
             self.power.restore();
+            let rollback = self.maybe_roll_back();
             let cut_recovery = self.rng.chance(1, 4);
             if cut_recovery {
                 self.power.cut_after(self.rng.below(30) as i64);
             }
+            if let Some(snap) = rollback {
+                match self.open_after_rollback(&snap) {
+                    Ok(true) => return,
+                    Ok(false) => break,
+                    Err(_) if self.power.is_cut() => {
+                        self.counts.crashes_in_recovery += 1;
+                        continue;
+                    }
+                    Err(e) => unexpected("open after a rollback", e),
+                }
+            }
             match self.open() {
-                Ok(e) => {
+                Ok((e, _)) => {
                     self.power.restore();
                     self.engine = Some(e);
                     break;
@@ -625,7 +850,9 @@ impl Sim {
     }
 
     /// The NAS loses power: a prefix of its unflushed writes survives, the
-    /// last one possibly torn. Writeback sees it fail before it comes back.
+    /// last one possibly torn. Then it is unreachable for a while, or its
+    /// disk is removed and comes back as a new one, or nothing shows but a
+    /// new connection.
     fn nas_crash(&mut self) {
         self.note("NAS crash");
         self.counts.nas_crashes += 1;
@@ -633,31 +860,98 @@ impl Sim {
         let k = self.rng.below(n + 1) as usize;
         let mut rng = Rng::new(self.rng.next());
         self.nas_mem.power_loss_torn(|i, _| i < k || (i == k && rng.chance(1, 2)));
-        self.nas.down.store(true, SeqCst);
-        match self.e().sim_writeback(SimAction::Verify) {
-            Ok(_) | Err(_) => {}
+        self.nas_event = true;
+        // What was sent and not verified may be gone. If no request fails
+        // before the NAS is back, writeback goes on sending after it until
+        // its next verify notices the new connection.
+        let st = self.e().stats();
+        let outages = self.e().link_status().outages;
+        match self.rng.below(3) {
+            0 => {
+                // Unreachable for a while; Windows then connects again.
+                self.counts.nas_outages += 1;
+                let dev = self.nas.dev();
+                dev.down.store(true, SeqCst);
+                self.while_nas_away();
+                dev.down.store(false, SeqCst);
+                self.nas.conn.fetch_add(1, SeqCst);
+            }
+            1 => {
+                self.counts.nas_removals += 1;
+                let old = self.nas.dev();
+                old.dead.store(true, SeqCst);
+                self.nas.gone.store(true, SeqCst);
+                self.while_nas_away();
+                *self.nas.cur.lock().unwrap() = Dev::new(&self.nas_mem, &self.power);
+                self.nas.gone.store(false, SeqCst);
+                self.nas.conn.fetch_add(1, SeqCst);
+            }
+            _ => {
+                self.counts.hidden_reboots += 1;
+                self.nas.conn.fetch_add(1, SeqCst);
+                self.note("hidden NAS reboot");
+            }
         }
-        if self.rng.chance(1, 2) {
-            self.read(true);
+        let noticed = self.engine.as_ref().is_some_and(|e| e.link_status().outages > outages);
+        if st.log.unverified > 0 && !noticed && !self.power.is_cut() {
+            self.nas_mixed = true;
+            self.mixed_until = self.mixed_until.max(self.e().stats().log.head);
+            self.mixed_watch.get_or_insert(st.wb_reconnects);
         }
-        self.nas.down.store(false, SeqCst);
         self.check_nas_image();
+    }
+
+    /// A few requests while the NAS is unreachable: writes go to the log,
+    /// reads that need the NAS and writeback may fail.
+    fn while_nas_away(&mut self) {
+        for _ in 0..1 + self.rng.below(4) {
+            match self.rng.below(3) {
+                0 => self.write(),
+                1 => self.read(true),
+                _ => {
+                    let a = [SimAction::Send, SimAction::Flush, SimAction::Verify][self.rng.below(3) as usize];
+                    self.writeback_action(a, true);
+                }
+            }
+            if self.power.is_cut() {
+                return;
+            }
+        }
+    }
+
+    /// The engine is dropped or closed: one opened next sends again from
+    /// its verified point, in order.
+    fn engine_replaced(&mut self) {
+        if let (true, Some(_), Some(e)) = (self.nas_mixed, self.mixed_watch, &self.engine) {
+            self.mixed_until = self.mixed_until.max(e.stats().log.head);
+        }
+        self.mixed_watch = None;
     }
 
     /// A clean shutdown and start (either may meet a planned power cut).
     fn restart(&mut self) {
         self.note("clean restart");
         self.tally();
+        self.engine_replaced();
         match self.engine.take().unwrap().close() {
             Ok(()) => self.oracle.flushed(),
             Err(_) if self.power.is_cut() => return self.crash(),
             Err(e) => unexpected("close", e),
         }
         self.counts.clean_restarts += 1;
-        match self.open() {
-            Ok(e) => self.engine = Some(e),
-            Err(_) if self.power.is_cut() => return self.crash(),
-            Err(e) => unexpected("open after a clean close", e),
+        if let Some(snap) = self.maybe_roll_back() {
+            match self.open_after_rollback(&snap) {
+                Ok(true) => return,
+                Ok(false) => {}
+                Err(_) if self.power.is_cut() => return self.crash(),
+                Err(e) => unexpected("open after a rollback", e),
+            }
+        } else {
+            match self.open() {
+                Ok((e, _)) => self.engine = Some(e),
+                Err(_) if self.power.is_cut() => return self.crash(),
+                Err(e) => unexpected("open after a clean close", e),
+            }
         }
         let seen = match self.read_disk() {
             Ok(seen) => seen,
@@ -688,25 +982,43 @@ impl Sim {
 
     fn step(&mut self) {
         self.step_no += 1;
-        match self.rng.below(100) {
-            0..=29 => self.write(),
-            30..=54 => self.read(false),
-            55..=61 => self.flush(),
-            62..=89 => self.writeback(),
-            90..=92 => self.check_nas_image(),
-            93..=94 => {
+        match self.rng.below(1000) {
+            0..=299 => self.write(),
+            300..=549 => self.read(false),
+            550..=619 => self.flush(),
+            620..=889 => self.writeback(),
+            890..=919 => self.check_nas_image(),
+            920..=939 => {
                 // A cut somewhere in the next few I/Os.
                 let n = self.rng.below(40) as i64;
                 self.power.cut_after(n);
             }
-            95 => self.crash(),
-            96..=97 => self.nas_crash(),
+            940..=949 => self.crash(),
+            950..=969 => self.nas_crash(),
+            970..=974 => self.take_snapshot(),
             _ => self.restart(),
         }
         if self.power.is_cut() {
             self.crash();
         }
         self.e().check_invariants();
+        if self.nas_mixed {
+            // Until writeback has noticed, anything logged may be sent out
+            // of order; afterwards it sends everything again in order.
+            let st = self.e().stats();
+            if let Some(w) = self.mixed_watch {
+                if st.wb_reconnects > w {
+                    self.mixed_watch = None;
+                } else {
+                    self.mixed_until = self.mixed_until.max(st.log.head);
+                }
+            }
+            if self.mixed_watch.is_none() && st.log.sent >= self.mixed_until {
+                self.note("NAS image in order again");
+                self.nas_mixed = false;
+                self.mixed_until = 0;
+            }
+        }
     }
 
     /// Writes everything back, then checks the NAS image and a clean
@@ -714,9 +1026,19 @@ impl Sim {
     fn finish(&mut self) {
         self.power.restore();
         let e = self.e();
-        e.sim_writeback(SimAction::Flush).unwrap();
-        while e.sim_writeback(SimAction::Send).unwrap() {}
-        e.sim_writeback(SimAction::Verify).unwrap();
+        // The first verify after a NAS event may find it and send again.
+        let mut tries = 0;
+        let drained = loop {
+            let r = e
+                .sim_writeback(SimAction::Flush)
+                .and_then(|_| while_sending(e))
+                .and_then(|()| e.sim_writeback(SimAction::Verify).map(|_| ()));
+            tries += 1;
+            if r.is_ok() || tries == 3 {
+                break r;
+            }
+        };
+        drained.unwrap_or_else(|e| unexpected("writing everything back", e));
         let log = e.stats().log;
         assert_eq!((log.unsent, log.unverified, log.dirty_bytes), (0, 0, 0), "{log:?}");
         let mut b = vec![0u8; (self.sectors * SECTOR) as usize];
@@ -734,6 +1056,11 @@ impl Sim {
         };
         assert_eq!(img.flags & crate::format::IMAGE_DIRTY, 0, "the volume is still marked dirty");
     }
+}
+
+fn while_sending(e: &Engine) -> io::Result<()> {
+    while e.sim_writeback(SimAction::Send)? {}
+    Ok(())
 }
 
 fn run(seed: u64, steps: u32) -> Counts {
@@ -754,7 +1081,16 @@ fn run_seeds(seeds: std::ops::Range<u64>, steps: u32) {
         total.crashes_in_recovery += c.crashes_in_recovery;
         total.lost_ops += c.lost_ops;
         total.nas_crashes += c.nas_crashes;
+        total.nas_outages += c.nas_outages;
+        total.nas_removals += c.nas_removals;
+        total.hidden_reboots += c.hidden_reboots;
+        total.wb_reconnects += c.wb_reconnects;
+        total.rollbacks += c.rollbacks;
+        total.rollbacks_covered += c.rollbacks_covered;
+        total.rollbacks_cold += c.rollbacks_cold;
+        total.rollbacks_refused += c.rollbacks_refused;
         total.nas_image_checks += c.nas_image_checks;
+        total.nas_image_skips += c.nas_image_skips;
         total.clean_restarts += c.clean_restarts;
         total.reads += c.reads;
         total.writes += c.writes;
@@ -764,6 +1100,9 @@ fn run_seeds(seeds: std::ops::Range<u64>, steps: u32) {
     eprintln!("{total:?}");
     assert!(total.crashes > 0 && total.crashes_in_recovery > 0 && total.lost_ops > 0, "{total:?}");
     assert!(total.nas_crashes > 0 && total.clean_restarts > 0 && total.overlap_verifies > 0, "{total:?}");
+    assert!(total.nas_outages > 0 && total.nas_removals > 0 && total.hidden_reboots > 0, "{total:?}");
+    assert!(total.wb_reconnects > 0 && total.rollbacks > 0, "{total:?}");
+    assert!(total.rollbacks_refused > 0 && total.rollbacks_covered > 0, "{total:?}");
 }
 
 #[test]
