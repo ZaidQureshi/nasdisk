@@ -569,8 +569,12 @@ try {
     $sw = [Diagnostics.Stopwatch]::StartNew()
     $copy = Copy-Tree $SourceDir $dest 'robocopy-copyA.txt'
     Start-Sleep -Seconds $RestartAfter
+    # What matters is that writeback has unverified data in flight when the
+    # NAS restarts (checked below from the log in use). robocopy can be done
+    # by then: its writes are still in Windows' file cache, on their way
+    # into the write log.
     $busy = Get-LogUsedMiB
-    if ($copy.Process.HasExited) { $failures.Add("A: the copy ended before the NAS restart ($RestartAfter s); use a smaller -RestartAfter") }
+    if ($copy.Process.HasExited) { Add-Note "A: robocopy had finished before the restart; Windows was still writing its data out" }
     $took = Set-NasService 'RESTART'
     Add-Note ('A: restarted the NAS''s iSCSI service {0} s into the copy, with {1} MiB of the write log in use; the restart took {2:N1} s' -f
         $RestartAfter, $busy, $took)
@@ -630,6 +634,9 @@ try {
     Add-Note ('B: started the NAS''s iSCSI service {0:N0} s after the stop request (in {1:N1} s)' -f ((Get-Date) - $stopAt).TotalSeconds, $took)
     $nasLun = Wait-NasBack 'B'
     $up = Wait-ServeLine $mark 'NAS link up again' 240
+    # Writeback's rate after the outage, not counting the seconds it waited
+    # for the NAS.
+    $null = Get-WritebackRate
     while (-not $reader.Process.HasExited) {
         $samples++
         if (@(Get-ConnectedSession $LoopIqn).Count -eq 0) { $loopDown++ }
