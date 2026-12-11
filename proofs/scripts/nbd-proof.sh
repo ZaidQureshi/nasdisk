@@ -235,28 +235,40 @@ done
 [ -n "$INDEX" ] && echo 30000 > "/sys/block/nbd$INDEX/queue/io_timeout" 2>/dev/null
 
 # --- 5. Requests held for 45 s (a NAS outage) ------------------------------
-step="5. Requests held for 45 s during a copy"
-if mountpoint -q "$MNT"; then
+# With the driver's own timeout at 0, a held request must never fail,
+# whatever the queue's timer is. Run with the default timer and with the
+# short one that step 4 suggests for faster recovery after a crash.
+for timeout_ms in default 5000; do
+  step="5. Requests held for 45 s during a copy, io_timeout $timeout_ms"
+  mountpoint -q "$MNT" || break
+  if [ "$timeout_ms" != default ] && ! echo "$timeout_ms" > "/sys/block/nbd$INDEX/queue/io_timeout"; then
+    result FAIL "$step" "could not set io_timeout"
+    continue
+  fi
+  log "io_timeout: $(cat "/sys/block/nbd$INDEX/queue/io_timeout") ms"
+  rm -rf "$MNT/c"
+  sync
   mark=$(dmesg_mark)
   s0=$(stat_get stalled_requests)
   touch "$STALL"; t0=$(now)
-  (cp -a "$WORK/src" "$MNT/c" && sync) > "$OUT/copy-c.out" 2>&1 &
+  (cp -a "$WORK/src" "$MNT/c" && sync) > "$OUT/copy-c-$timeout_ms.out" 2>&1 &
   copy=$!
   sleep 45
   rm -f "$STALL"; t1=$(now)
   wait "$copy"; rc=$?
   t2=$(now)
   s1=$(stat_get stalled_requests)
-  dmesg_since "$mark" | grep -iE 'nbd|I/O error|EXT4|blocked' >> "$OUT/dmesg-stall.txt"
-  stuck=$(grep -c 'Possible stuck request' "$OUT/dmesg-stall.txt")
-  errors=$(grep -ciE 'I/O error|Buffer I/O|Connection timed out' "$OUT/dmesg-stall.txt")
+  dmesg_since "$mark" | grep -iE 'nbd|I/O error|EXT4|blocked' > "$OUT/dmesg-stall-$timeout_ms.txt"
+  stuck=$(grep -c 'Possible stuck request' "$OUT/dmesg-stall-$timeout_ms.txt")
+  errors=$(grep -ciE 'I/O error|Buffer I/O|Connection timed out' "$OUT/dmesg-stall-$timeout_ms.txt")
   waited=$(( ${s1:-0} - ${s0:-0} ))
   if [ "$rc" -eq 0 ] && [ "$waited" -gt 0 ] && verify "$MNT/c" && [ "$errors" -eq 0 ]; then
     result PASS "$step" "held $(secs "$t0" "$t1") s; requests that waited: $waited; copy finished $(secs "$t1" "$t2") s after the release; kernel stuck-request notices: $stuck; no I/O errors; checksums match"
   else
     result FAIL "$step" "copy rc $rc, requests that waited $waited, kernel errors $errors, stuck notices $stuck"
   fi
-fi
+done
+[ -n "$INDEX" ] && echo 30000 > "/sys/block/nbd$INDEX/queue/io_timeout" 2>/dev/null
 mountpoint -q "$MNT" && umount "$MNT"
 detach
 
