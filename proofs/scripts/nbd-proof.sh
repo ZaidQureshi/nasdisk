@@ -159,13 +159,18 @@ if mountpoint -q "$MNT"; then
   fi
 fi
 
-# --- 3. Kill the server during a copy, re-attach 5 s later -----------------
-step="3. Kill during a copy, re-attach after 5 s"
+# --- 3. Kill the server while requests are in flight ----------------------
+# The stall file makes the server hold the requests it has read, so the
+# kill is sure to lose requests the kernel sent but never got answers for.
+step="3. Kill with requests in flight during a copy, re-attach after 5 s"
 if mountpoint -q "$MNT"; then
   mark=$(dmesg_mark)
+  s0=$(stat_get stalled_requests)
+  touch "$STALL"
   (cp -a "$WORK/src" "$MNT/b" && sync) > "$OUT/copy-b.out" 2>&1 &
   copy=$!
-  sleep 1.5
+  sleep 3
+  held=$(( $(stat_get stalled_requests) - ${s0:-0} ))
   t_kill=$(now); kill_server
   sleep 5
   t_re=$(now)
@@ -174,6 +179,7 @@ if mountpoint -q "$MNT"; then
     t_done=$(now)
     ok=1
     [ "$rc" -eq 0 ] || ok=0
+    [ "$held" -gt 0 ] || ok=0
     verify "$MNT/b" || ok=0
     umount "$MNT"
     fsck.ext4 -fn "$DEV" >> "$LOG" 2>&1 || ok=0
@@ -181,7 +187,7 @@ if mountpoint -q "$MNT"; then
     dmesg_since "$mark" | grep -iE 'nbd|I/O error|EXT4' >> "$OUT/dmesg-kill.txt"
     errors=$(grep -ciE 'I/O error|Buffer I/O' "$OUT/dmesg-kill.txt")
     [ "$errors" -eq 0 ] || ok=0
-    detail="copy rc $rc, re-attach $(secs "$t_kill" "$t_re") s after the kill, copy and sync done $(secs "$t_re" "$t_done") s after re-attach, kernel I/O errors: $errors"
+    detail="requests held by the server when it was killed: $held; copy rc $rc; copy and sync finished $(secs "$t_re" "$t_done") s after the re-attach; kernel I/O errors: $errors"
     if [ $ok = 1 ]; then result PASS "$step" "$detail; fsck clean; checksums match"; else result FAIL "$step" "$detail"; fi
     rm -rf "$MNT/b"; sync
   else
@@ -189,10 +195,12 @@ if mountpoint -q "$MNT"; then
   fi
 fi
 
-# --- 4. How long an in-flight request waits after a kill -------------------
-# One direct 1 MiB write at a time; the slowest write shows the pause.
+# --- 4. How long a lost request waits after a re-attach --------------------
+# One direct 1 MiB write at a time. The server holds a write for 2 s, then
+# dies with it; the re-attach comes 5 s later. The slowest write shows when
+# the kernel sends a lost request again.
 for timeout_ms in default 5000; do
-  step="4. Pause of an in-flight write after a kill, io_timeout $timeout_ms"
+  step="4. Lost write after a kill, io_timeout $timeout_ms"
   mountpoint -q "$MNT" || break
   if [ "$timeout_ms" != default ] && ! echo "$timeout_ms" > "/sys/block/nbd$INDEX/queue/io_timeout"; then
     result FAIL "$step" "could not set io_timeout"
@@ -200,19 +208,23 @@ for timeout_ms in default 5000; do
   fi
   log "io_timeout: $(cat "/sys/block/nbd$INDEX/queue/io_timeout") ms"
   fio --name=pause --filename="$MNT/pause.dat" --size=1G --rw=write --bs=1M --direct=1 --ioengine=psync \
-    --time_based --runtime=45 --output-format=json --output="$OUT/fio-pause-$timeout_ms.json" > /dev/null 2>&1 &
+    --time_based --runtime=60 --output-format=json --output="$OUT/fio-pause-$timeout_ms.json" > /dev/null 2>&1 &
   job=$!
-  sleep 5
+  sleep 3
+  s0=$(stat_get stalled_requests)
+  touch "$STALL"
+  sleep 2
+  held=$(( $(stat_get stalled_requests) - ${s0:-0} ))
   kill_server
   sleep 5
   if start_server reattach 1; then
     wait "$job"; rc=$?
     max=$(fio_json "$OUT/fio-pause-$timeout_ms.json" "round(j[0]['write']['clat_ns']['max'] / 1e9, 1)")
     err=$(fio_json "$OUT/fio-pause-$timeout_ms.json" "j[0]['error']")
-    if [ "$rc" -eq 0 ] && [ "${err:-1}" = 0 ]; then
-      result PASS "$step" "no I/O error; slowest write ${max} s (re-attach came 5 s after the kill)"
+    if [ "$rc" -eq 0 ] && [ "${err:-1}" = 0 ] && [ "$held" -gt 0 ]; then
+      result PASS "$step" "no I/O error; slowest write ${max} s, of which 7 s were the hold and the time without a server"
     else
-      result FAIL "$step" "fio rc $rc, error ${err:-?}, slowest write ${max:-?} s"
+      result FAIL "$step" "fio rc $rc, error ${err:-?}, held $held, slowest write ${max:-?} s"
     fi
   else
     wait "$job"
@@ -227,21 +239,22 @@ step="5. Requests held for 45 s during a copy"
 if mountpoint -q "$MNT"; then
   mark=$(dmesg_mark)
   s0=$(stat_get stalled_requests)
+  touch "$STALL"; t0=$(now)
   (cp -a "$WORK/src" "$MNT/c" && sync) > "$OUT/copy-c.out" 2>&1 &
   copy=$!
-  sleep 1
-  touch "$STALL"; t0=$(now)
   sleep 45
   rm -f "$STALL"; t1=$(now)
   wait "$copy"; rc=$?
+  t2=$(now)
   s1=$(stat_get stalled_requests)
   dmesg_since "$mark" | grep -iE 'nbd|I/O error|EXT4|blocked' >> "$OUT/dmesg-stall.txt"
   stuck=$(grep -c 'Possible stuck request' "$OUT/dmesg-stall.txt")
   errors=$(grep -ciE 'I/O error|Buffer I/O|Connection timed out' "$OUT/dmesg-stall.txt")
-  if [ "$rc" -eq 0 ] && verify "$MNT/c" && [ "$errors" -eq 0 ]; then
-    result PASS "$step" "held $(secs "$t0" "$t1") s; requests that waited: $(( ${s1:-0} - ${s0:-0} )); kernel stuck-request notices: $stuck; no I/O errors; checksums match"
+  waited=$(( ${s1:-0} - ${s0:-0} ))
+  if [ "$rc" -eq 0 ] && [ "$waited" -gt 0 ] && verify "$MNT/c" && [ "$errors" -eq 0 ]; then
+    result PASS "$step" "held $(secs "$t0" "$t1") s; requests that waited: $waited; copy finished $(secs "$t1" "$t2") s after the release; kernel stuck-request notices: $stuck; no I/O errors; checksums match"
   else
-    result FAIL "$step" "copy rc $rc, kernel errors $errors, stuck notices $stuck"
+    result FAIL "$step" "copy rc $rc, requests that waited $waited, kernel errors $errors, stuck notices $stuck"
   fi
 fi
 mountpoint -q "$MNT" && umount "$MNT"

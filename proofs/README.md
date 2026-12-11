@@ -8,6 +8,7 @@ be deleted once the real frontends exist.
 | Proof | What it answers | Where it runs |
 |---|---|---|
 | `nbd-proof` | Can a user-mode program serve a disk through the Linux kernel's own NBD driver, with no listening port, and take the device back after a crash without an unmount? How fast is it? | GitHub's x86-64 and ARM64 Linux runners, then a real ARM64 machine |
+| `nfs-proof` | Can macOS mount a disk image that a user-mode NFSv3 server exports over a root-only Unix socket? Do APFS flushes reach the server as NFS COMMITs? Does the volume survive a server restart and a long pause? How fast is it? | GitHub's macOS 15, 26 and 27 runners (Apple silicon), plus a Linux client check |
 
 ## nbd-proof
 
@@ -28,3 +29,33 @@ It formats the served disk with ext4, kills the server during copies, holds
 requests for 45 seconds, lets a dead-connection timeout expire and measures
 speed with `fio`. The served disk lives in `/dev/shm`; nothing else on the
 machine is touched.
+
+## nfs-proof
+
+`nfs-proof serve` is a minimal NFSv3 server (with MOUNT v3 and a port mapper
+stub) that exports one file, `disk.img`, from a fixed-size store. It listens
+on a Unix socket (mode 600) and, for comparison, on a loopback TCP port. A
+control socket lets the test script read counters, make the server answer
+"try again later" (`NFS3ERR_JUKEBOX`) for a while, or slow every request
+down. With `--volatile-unstable yes` it keeps unstable writes in memory until
+a COMMIT, so a server restart loses exactly what the client never committed,
+the way a real write-back server would.
+
+`scripts/nfs-proof-macos.sh` runs the macOS proof as root:
+
+```sh
+cd proofs && cargo build --release
+sudo scripts/nfs-proof-macos.sh target/release/nfs-proof /tmp/nfs-proof-results
+```
+
+It mounts the export with `mount_nfs` over the Unix socket, attaches
+`disk.img` as a raw disk with `diskutil image attach` (or `hdiutil` where that
+is missing), formats it APFS, copies and verifies files across a full detach
+and re-attach, checks which `fsync` variants turn into COMMITs, kills and
+restarts the server during a copy, pauses it for 60 seconds, measures speed,
+and runs the server as a LaunchDaemon that ejects the volume when launchd
+stops it. Everything lives under `/private/tmp/nfsproof`; the script
+unmounts and removes it at the end.
+
+`scripts/nfs-proof-linux.sh` checks the same server from the Linux kernel's
+NFS client, as a second opinion on the protocol code.

@@ -1,0 +1,10 @@
+[package]
+name = "nfs-proof"
+description = "Phase 0 proof: one raw disk image served over NFSv3 on a local socket, for macOS"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[dependencies]

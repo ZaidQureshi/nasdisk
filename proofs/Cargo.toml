@@ -3,7 +3,7 @@
 # them. See README.md.
 [workspace]
 resolver = "2"
-members = ["nbd-proof"]
+members = ["nbd-proof", "nfs-proof"]
 
 [workspace.package]
 version = "0.0.0"
