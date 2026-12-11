@@ -210,9 +210,14 @@ function Disconnect-Loop {
 # A session to our loopback target left over from an earlier run (after a
 # failed logout, say) would reconnect to the new serve and bring back a disk
 # of the old volume. Logs such sessions out, or stops before anything is
-# changed if Windows refuses.
+# changed if one stays. A session that is not connected can refuse the
+# logout ("The parameter is incorrect") and still go away once its portal
+# is removed, so what counts is whether one is left afterwards.
 function Clear-StaleLoopSession {
-    foreach ($s in @(Get-IscsiSession -ErrorAction SilentlyContinue | Where-Object { $_.TargetNodeAddress -eq $LoopIqn })) {
+    # Wrapped in @() where used: a script block's empty result is $null.
+    $find = { Get-IscsiSession -ErrorAction SilentlyContinue | Where-Object { $_.TargetNodeAddress -eq $LoopIqn } }
+    $stale = @(& $find)
+    foreach ($s in $stale) {
         Add-Note "Logging out a leftover session to $LoopIqn (connected: $($s.IsConnected))"
         $d = Get-Disk -iSCSISession $s -ErrorAction SilentlyContinue | Select-Object -First 1
         if ($d -and -not $d.IsOffline -and ([string]$d.FriendlyName) -like 'NASDISK*') {
@@ -221,11 +226,21 @@ function Clear-StaleLoopSession {
         try {
             Disconnect-IscsiTarget -SessionIdentifier $s.SessionIdentifier -Confirm:$false | Out-Null
         } catch {
-            throw ("A leftover session to $LoopIqn could not be logged out ($($_.Exception.Message)). " +
-                'Log it out in iSCSI Initiator (Targets, Disconnect) or restart Windows, then run this again.')
+            Write-Log "Logout of the leftover session failed ($($_.Exception.Message)); checking whether it is gone"
         }
     }
     Remove-Portal $LoopPortal $LoopPort
+    if ($stale.Count -eq 0) { return }
+    for ($i = 0; $i -lt 10 -and @(& $find).Count -gt 0; $i++) { Start-Sleep -Seconds 1 }
+    if (@(& $find).Count -gt 0) {
+        try { Disconnect-IscsiTarget -NodeAddress $LoopIqn -Confirm:$false | Out-Null } catch { }
+    }
+    $left = @(& $find)
+    if ($left.Count -gt 0) {
+        throw ("A leftover session to $LoopIqn could not be logged out (connected: $($left[0].IsConnected)). " +
+            'Log it out in iSCSI Initiator (Targets, Disconnect) or restart Windows, then run this again.')
+    }
+    Add-Note "No session to $LoopIqn is left"
 }
 
 # -------------------------------------------------------------- serve --
