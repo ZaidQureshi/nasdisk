@@ -258,19 +258,22 @@ volume to `cache-discard`.
 
 The NAS disk must be there before anything else. Optional configuration
 (`nas_target`, `nas_portal`, `nas_chap_user`, `nas_chap_secret_file`) lets
-the service log in to the NAS itself: at start it waits up to 20 s for the
-disk to appear (a persistent login Windows makes at boot, or the session
-that is already there), then, if the initiator has no session to that
-target at all, adds it as a static target (not persistent) and logs in
-with CHAP, trying again every 5 s until it works or a stop is requested. A
-NAS session that exists but is reconnecting is left to the initiator, so
-the NAS is never logged in twice (without MPIO that would show the volume
-as two disks, which nasdisk refuses). Without these settings the service
-waits for the disk.
+the service log in to the NAS itself: if the initiator has no session to
+that target at all, the service adds it as a static target (not
+persistent) and logs in with CHAP, at once and then every 5 s until it
+works or a stop is requested. If Windows has a persistent login to that
+target (`ReportIScsiPersistentLoginsW`), which it makes by itself at boot,
+that login gets 20 s first. A NAS session that exists but is reconnecting
+is left to the initiator, so the NAS is never logged in twice (without
+MPIO that would show the volume as two disks, which nasdisk refuses).
+Without these settings the service waits for the disk.
 
 The service reports itself running at once and waits inside, so a NAS that
 is off for hours keeps it in "waiting for the NAS volume" rather than
-failing the start.
+failing the start. The first minute of waiting is normal at boot, while
+the network comes up, and is logged as information; after it, one warning
+(event 200) says the service is still waiting and why, with the login's
+own problem if there is one, and each new reason is a warning too.
 
 ### Start
 
@@ -613,4 +616,17 @@ point. Until Step 2 such TRIMs were only counted.
    cached lines) and every file read back intact; the detach wrote back
    2,080 MiB in 11.5 s and released the volume; after the cache was
    emptied every file read back intact from the NAS. One event per thing,
-   and no box for the nearly full log. The restart part is still to run.
+   and no box for the nearly full log. Run 3 (December 11, `edced5f`,
+   with `-Reboot`): 39 of 39 checks. Beast restarted with 915 MiB in the
+   log; at shutdown the service flushed, dismounted and logged the drive
+   out in 5.3 s, and the volume came back clean (no unexpected-shutdown
+   event, nothing for a repair to find). The service started 11 s after
+   Windows was up, logged in to the NAS itself and had the drive back 22 s
+   later, warm (10.3 GiB of cached lines), with every file intact. The log
+   had drained before the shutdown, so replay after a restart is covered
+   by the kill test only. The run showed a warning at every boot while the
+   service waited for its own NAS login, a fixed 20 s wait for a
+   persistent login beast does not have (most of the 33 s from boot to the
+   drive), and a status file that kept naming the disk after a stop; all
+   three fixed in `f1398de` (the NAS login above, and the status file's
+   drive line is updated at a stop).
