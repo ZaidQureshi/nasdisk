@@ -177,20 +177,56 @@ function Connect-Loop {
     return Get-Disk -Number $disk.Number
 }
 
+# Task Manager's Performance tab holds every disk it graphs open, and
+# Windows then refuses to log out of the loopback disk ("a device on that
+# session is currently being used"; Kernel-PnP event 225 names
+# Taskmgr.exe). Asks for it to be closed and waits.
+function Wait-TaskManagerClosed([int]$TimeoutSec = 600) {
+    $deadline = (Get-Date).AddSeconds($TimeoutSec)
+    $told = $false
+    while (@(Get-Process -Name Taskmgr -ErrorAction SilentlyContinue).Count -gt 0) {
+        if (-not $told) {
+            Write-Log ('Task Manager is open. Please close it: it holds every disk open, so Windows would refuse to ' +
+                'log out of the nasdisk drive. Waiting for it to close...')
+            $told = $true
+        }
+        if ((Get-Date) -gt $deadline) { throw 'Task Manager is still open; close it and run this again' }
+        Start-Sleep -Seconds 2
+    }
+    if ($told) { Add-Note 'Waited for Task Manager to be closed' }
+}
+
+# The program that Windows says kept a device from being removed since
+# $Since (Kernel-PnP event 225), such as "Taskmgr.exe (process 5768)", or
+# $null.
+function Get-RemovalVeto([datetime]$Since) {
+    $e = @(Get-WinEvent -FilterHashtable @{ LogName = 'System'; ProviderName = 'Microsoft-Windows-Kernel-PnP'; Id = 225;
+            StartTime = $Since } -MaxEvents 1 -ErrorAction SilentlyContinue)
+    if ($e.Count -eq 0) { return $null }
+    $m = [regex]::Match([string]$e[0].Message, 'application (.+?) with process id (\d+)')
+    if ($m.Success) { return '{0} (process {1})' -f (Split-Path -Leaf $m.Groups[1].Value), $m.Groups[2].Value }
+    return ([string]$e[0].Message -split "`r?`n")[0]
+}
+
 # Logs the initiator out of the loopback target. The disk is taken offline
 # first, which dismounts its volume and ends every handle on it; if Windows
-# still says the disk is in use, the logout is retried for up to a minute.
+# still says the disk is in use, the logout is retried for up to a minute,
+# and the program Windows names is reported (Task Manager: wait for it to
+# be closed).
 function Disconnect-Loop {
     $s = @(Get-ConnectedSession $LoopIqn)
     if ($s.Count -gt 0) {
+        Wait-TaskManagerClosed
         if ($script:Drive) { try { Write-VolumeCache -DriveLetter $script:Drive } catch { } }
         $loopDisk = Get-Disk -iSCSISession $s[0] -ErrorAction SilentlyContinue | Select-Object -First 1
         if ($loopDisk -and -not $loopDisk.IsOffline -and ([string]$loopDisk.FriendlyName) -like 'NASDISK*') {
             Set-Disk -Number $loopDisk.Number -IsOffline $true
         }
     }
-    $deadline = (Get-Date).AddSeconds(60)
+    $started = Get-Date
+    $deadline = $started.AddSeconds(60)
     $tries = 0
+    $veto = $null
     while (@(Get-ConnectedSession $LoopIqn).Count -gt 0) {
         $tries++
         try {
@@ -198,7 +234,20 @@ function Disconnect-Loop {
         } catch {
             $msg = $_.Exception.Message
             if ($tries -eq 1) { Write-Log "Logout failed: $msg; retrying for up to a minute" }
-            if ((Get-Date) -gt $deadline) { throw "Could not log out of $LoopIqn after $tries tries: $msg" }
+            if (-not $veto) {
+                $veto = Get-RemovalVeto $started
+                if ($veto) {
+                    Add-Note "Logout refused: Windows says $veto has the nasdisk drive open"
+                    if ($veto -match '^Taskmgr') {
+                        Wait-TaskManagerClosed
+                        $deadline = (Get-Date).AddSeconds(60)
+                    }
+                }
+            }
+            if ((Get-Date) -gt $deadline) {
+                $who = if ($veto) { " ($veto has it open)" } else { '' }
+                throw "Could not log out of $LoopIqn after $tries tries$who`: $msg"
+            }
             Start-Sleep -Seconds 3
         }
     }

@@ -44,7 +44,10 @@
 
     serve logs statistics every second. Results: log.txt, summary.txt, the
     serve logs, robocopy and DiskSpd outputs, and events.txt (the storage
-    and iSCSI events in Windows' System log during the trial) in -OutDir.
+    and iSCSI events in Windows' event logs during the trial) in -OutDir.
+
+    Task Manager must be closed: it holds every disk open, and Windows then
+    refuses to log out of the nasdisk drive. The script waits for it.
 
 .EXAMPLE
     .\trial-phase2.ps1
@@ -251,12 +254,14 @@ function Wait-Copy($Copy, [string]$Label, [int]$TimeoutSec = 1800) {
     return $code
 }
 
-# Storage and iSCSI events in the System log since $Since, into events.txt:
-# how the initiator saw the kill (connection lost, reconnected) and any
-# disk or NTFS errors. Each kind of event gets a line in the notes.
+# Storage and iSCSI events in the System and Application logs since
+# $Since, into events.txt: how the initiator saw the kill (connection lost,
+# reconnected), programs that kept the drive from being removed, retrim
+# results and any disk or NTFS errors. Each kind gets a line in the notes.
 function Write-SystemEvents([datetime]$Since) {
-    $pattern = '^(iScsiPrt|disk|Ntfs|Microsoft-Windows-Ntfs|volmgr|partmgr|storport|Microsoft-Windows-StorPort)$'
-    $ev = @(Get-WinEvent -FilterHashtable @{ LogName = 'System'; StartTime = $Since } -ErrorAction SilentlyContinue |
+    $pattern = '^(iScsiPrt|MSiSCSI|disk|Ntfs|Microsoft-Windows-Ntfs|volmgr|partmgr|storport|Microsoft-Windows-StorPort|' +
+        'Microsoft-Windows-Kernel-PnP|Microsoft-Windows-Defrag|Defrag)$'
+    $ev = @(Get-WinEvent -FilterHashtable @{ LogName = 'System', 'Application'; StartTime = $Since } -ErrorAction SilentlyContinue |
         Where-Object { $_.ProviderName -match $pattern } | Sort-Object TimeCreated)
     $first = { param($e) if ($e.Message) { ($e.Message -split "`r?`n")[0] } else { '(no message text)' } }
     $lines = foreach ($e in $ev) {
@@ -281,6 +286,7 @@ try {
     try { Add-Note ('nasdisk commit: ' + ((Invoke-Native 'git.exe' @('-C', $repo, 'log', '-1', '--format=%h %s')).Output -join ' ')) } catch { }
     Write-Log ('PowerShell {0}, Windows {1}' -f $PSVersionTable.PSVersion, [Environment]::OSVersion.Version)
     Write-Environment
+    Wait-TaskManagerClosed
 
     # 1. The NAS LUN, and no leftover session to the loopback target.
     $nasLun = Connect-Nas
