@@ -663,7 +663,10 @@ impl LogicalUnit {
         if self.dev.supports_unmap() {
             b[20..24].copy_from_slice(&self.max_unmap_blocks.to_be_bytes());
             b[24..28].copy_from_slice(&self.max_unmap_descriptors.to_be_bytes());
-            b[28..32].copy_from_slice(&gran.to_be_bytes());
+            b[28..32].copy_from_slice(&self.dev.optimal_unmap_blocks().max(1).to_be_bytes());
+            // UGAVALID, unmap granularity alignment 0: granules start at
+            // LBA 0.
+            b[32] = 0x80;
         }
     }
 
@@ -823,6 +826,9 @@ mod tests {
         fn unmap_reads_zero(&self) -> bool {
             true
         }
+        fn optimal_unmap_blocks(&self) -> u32 {
+            128
+        }
     }
 
     fn lu(blocks: usize) -> LogicalUnit {
@@ -868,6 +874,19 @@ mod tests {
         }
         let o = lu.execute(Some(0), &cdb(&[0x12, 1, 0x89, 0, 255, 0]), &[], &mut din);
         assert_eq!(o, Outcome::check(Sense::INVALID_FIELD_IN_CDB));
+    }
+
+    #[test]
+    fn block_limits_report_the_unmap_granularity() {
+        let lu = lu(64);
+        let mut din = Vec::new();
+        assert_eq!(lu.execute(Some(0), &cdb(&[0x12, 1, 0xb0, 0, 255, 0]), &[], &mut din), Outcome::GOOD);
+        let be32 = |at: usize| u32::from_be_bytes(din[at..at + 4].try_into().unwrap());
+        // Optimal transfer length granularity: the physical block.
+        assert_eq!(u16::from_be_bytes([din[6], din[7]]), 8);
+        // The device's optimal unmap granularity, valid and aligned to LBA 0.
+        assert_eq!(be32(28), 128);
+        assert_eq!(be32(32), 0x8000_0000);
     }
 
     #[test]

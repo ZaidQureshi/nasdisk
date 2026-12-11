@@ -81,6 +81,9 @@ pub struct Options {
     /// Write-back: how often writeback flushes the NAS while data flows, to
     /// free log space.
     pub verify_interval: Duration,
+    /// Write-back: writeback also flushes the NAS once this much was sent
+    /// since the last time (at most a quarter of the log).
+    pub verify_bytes: u64,
     /// Write-back: how long writeback waits after its last batch before it
     /// flushes the NAS.
     pub idle_verify: Duration,
@@ -91,6 +94,9 @@ pub struct Options {
     pub writeback_parallel: u32,
     /// Write-back: most log bytes writeback reads and sends as one batch.
     pub writeback_batch: u64,
+    /// Write-back: data written back is also copied into the read cache, and
+    /// becomes valid there once the NAS has it durably.
+    pub cache_writes: bool,
     /// How long a request Windows waits for may wait for the NAS before it
     /// fails with "not ready" (Windows retries those). Zero runs NAS
     /// requests on the caller's thread without deadlines (tests).
@@ -117,10 +123,12 @@ impl Default for Options {
             warm_start: true,
             allow_rebind: false,
             verify_interval: Duration::from_secs(5),
+            verify_bytes: 1 << 30,
             idle_verify: Duration::from_secs(1),
             writeback_flush_interval: Duration::from_millis(10),
             writeback_parallel: 8,
             writeback_batch: 32 << 20,
+            cache_writes: true,
             nas_wait: Duration::from_secs(15),
             nas_writeback_wait: Duration::from_secs(60),
             nas_fail_fast: Duration::from_secs(120),
@@ -267,6 +275,21 @@ counters! {
     /// NAS unreachable) since the previous one, so that what was sent in
     /// between was sent again.
     wb_reconnects,
+    /// Writeback: time spent in verifies and, of it, in NAS flushes, in
+    /// nanoseconds.
+    wb_verify_ns,
+    wb_flush_ns,
+    /// Writeback: NAS writes' time in flight, summed, in nanoseconds (over
+    /// the elapsed time: the writes in flight on average).
+    wb_send_ns,
+    /// Writeback: batches that waited at an epoch boundary for the writes
+    /// before it, and batches that waited for a running verify.
+    wb_epoch_waits,
+    wb_verify_waits,
+    /// Writeback: bytes copied into the read cache as they were written
+    /// back, and bytes of such copies dropped instead of becoming valid.
+    wb_cache_bytes,
+    wb_cache_dropped,
 }
 
 /// The write log's state (all zero for a write-through cache).
@@ -280,6 +303,9 @@ pub struct LogStats {
     pub unsent: u64,
     /// Log bytes sent to the NAS but not yet verified there.
     pub unverified: u64,
+    /// Log bytes after `sent` in batches whose NAS writes were queued, some
+    /// of which may have reached the NAS.
+    pub in_flight: u64,
     /// Ranges of the virtual disk whose newest data is in the log, and the
     /// bytes they cover.
     pub dirty_extents: u64,
@@ -467,6 +493,7 @@ struct State {
     index: Index,
     dirty: DirtyMap,
     log: LogState,
+    wb: writeback::Writeback,
 }
 
 /// An SSD cache in front of a NAS volume.
@@ -496,8 +523,18 @@ pub struct Engine {
     st: Counters,
     /// The write log; `None` for a write-through cache.
     wlog: Option<LogCfg>,
-    wb: Mutex<writeback::Writeback>,
-    wb_thread: Mutex<Option<JoinHandle<()>>>,
+    /// Writeback's threads.
+    wb_threads: Mutex<Vec<JoinHandle<()>>>,
+    /// Held by whoever decides what writeback does next: its driver
+    /// thread, or a caller running it inline (drain, close).
+    wb_exec: Mutex<()>,
+    /// Writeback's senders and verify thread wait here for work.
+    wb_work: Condvar,
+    /// Buffers of batches read from the log.
+    wb_bufs: BufPool,
+    /// Foreground NAS reads in progress: writeback holds back while there
+    /// are some.
+    nas_readers: AtomicU64,
     opts: Options,
 }
 
@@ -830,7 +867,7 @@ impl Engine {
             unit_blocks: (unit >> BLOCK_SHIFT) as u32,
             image: img,
             sb: Mutex::new(sb),
-            state: Mutex::new(State { index, dirty, log: logst }),
+            state: Mutex::new(State { index, dirty, log: logst, wb }),
             filled: Condvar::new(),
             space: Condvar::new(),
             progress: Condvar::new(),
@@ -839,8 +876,11 @@ impl Engine {
             bufs: BufPool::new(64, 16 * MIB as usize),
             st: Counters::default(),
             wlog,
-            wb: Mutex::new(wb),
-            wb_thread: Mutex::new(None),
+            wb_threads: Mutex::new(Vec::new()),
+            wb_exec: Mutex::new(()),
+            wb_work: Condvar::new(),
+            wb_bufs: BufPool::new(4, 64 * MIB as usize),
+            nas_readers: AtomicU64::new(0),
             opts,
         };
         Ok((engine, report))
@@ -884,6 +924,7 @@ impl Engine {
                 used: st.log.head - st.log.tail,
                 unsent: st.log.head - st.log.sent,
                 unverified: st.log.sent - st.log.verified,
+                in_flight: st.wb.in_flight(),
                 dirty_extents: st.dirty.len() as u64,
                 dirty_bytes: st.dirty.bytes(),
                 epoch: st.log.epoch,
@@ -912,6 +953,30 @@ impl Engine {
         assert!(st.log.tail <= st.log.verified && st.log.verified <= st.log.durable);
         assert!(st.log.durable <= st.log.complete && st.log.complete <= st.log.head);
         assert!(st.log.head - st.log.tail <= self.wlog.as_ref().map_or(0, |c| c.ring.size));
+        if self.wlog.is_some() {
+            st.wb.check(&st.log);
+        }
+    }
+
+    /// Checks that every valid block of the read cache that has no newer
+    /// data in the log holds what the NAS holds (tests). `ssd` and `nas`
+    /// are the devices' contents, read without going through the engine.
+    #[cfg(test)]
+    pub(crate) fn check_read_cache(&self, ssd: &dyn Storage, nas: &dyn Storage) {
+        let st = self.lock();
+        let mut a = vec![0u8; 1 << BLOCK_SHIFT];
+        let mut b = vec![0u8; 1 << BLOCK_SHIFT];
+        for (s, line, valid) in st.index.cached() {
+            let base = line << LINE_SHIFT;
+            let (_, any) = dirty_masks(line, &st.dirty.overlapping(base, base + LINE));
+            for (b0, b1) in runs(valid & !any) {
+                for blk in b0..b1 {
+                    ssd.read_at(self.slot_offset(s, blk), &mut a).unwrap();
+                    nas.read_at(self.nas_base + base + (blk << BLOCK_SHIFT), &mut b).unwrap();
+                    assert!(a == b, "line {line} block {blk} (slot {s}) differs from the NAS");
+                }
+            }
+        }
     }
 
     /// Where the engine thinks a byte of the virtual disk lives (tests).
@@ -1029,7 +1094,9 @@ impl Engine {
     /// counting the request and its time.
     fn nas_read_aligned(&self, off: u64, buf: &mut [u8], due: Due) -> io::Result<()> {
         let t0 = Instant::now();
+        self.nas_readers.fetch_add(1, Relaxed);
         let r = self.link.read(self.nas_base + off, buf, due);
+        self.nas_readers.fetch_sub(1, Relaxed);
         self.st.nas_reads.fetch_add(1, Relaxed);
         self.st.nas_read_ns.fetch_add(nanos(t0), Relaxed);
         r
@@ -1617,11 +1684,9 @@ impl Engine {
             if let Err(e) = self.make_durable(complete) {
                 log_failed = Some(e);
             }
-            let mut wb = self.wb.lock().unwrap_or_else(|e| e.into_inner());
-            if let Err(e) = self.verify(&mut wb) {
+            if let Err(e) = self.final_verify() {
                 self.warn(|| format!("could not flush the NAS at close (writeback continues at the next start): {e}"));
             }
-            drop(wb);
             let (verified, head) = {
                 let st = self.lock();
                 (st.log.verified, st.log.head)

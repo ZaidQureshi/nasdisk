@@ -9,7 +9,7 @@ use nasdisk_engine::{
     create_cache, create_cache_with_log, format_image, Engine, ImageParams, OpenReport, Options, Step, Uuid,
 };
 use std::io;
-use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::SeqCst};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
@@ -644,6 +644,242 @@ fn a_killed_process_loses_no_acknowledged_write() {
         }
         assert!(writes > 0, "round {round}: no write completed before the kill");
         e.drain().unwrap();
+        e.close().unwrap();
+    }
+}
+
+/// A NAS volume whose data writes, flushes and reads of one range are slow,
+/// and that counts the data writes running at once: in all, while a flush
+/// runs, and while a slow read runs.
+struct Slow {
+    mem: Arc<MemStorage>,
+    write_us: AtomicU64,
+    flush_us: AtomicU64,
+    read_us: AtomicU64,
+    /// Reads that overlap these bytes take `read_us`.
+    slow: (u64, u64),
+    flushing: AtomicU64,
+    /// When the slow read running now began.
+    reading: Mutex<Option<Instant>>,
+    writes_now: AtomicU64,
+    max_writes: AtomicU64,
+    writes_during_flush: AtomicU64,
+    writes_during_read: AtomicU64,
+    /// Most data writes running at once while a slow read runs, counted
+    /// from `settle` after it began (writes begun before it have ended).
+    max_writes_during_read: AtomicU64,
+    settle: Duration,
+}
+
+impl Slow {
+    fn new(mem: Arc<MemStorage>, slow: (u64, u64)) -> Arc<Slow> {
+        Arc::new(Slow {
+            mem,
+            write_us: AtomicU64::new(0),
+            flush_us: AtomicU64::new(0),
+            read_us: AtomicU64::new(0),
+            slow,
+            flushing: AtomicU64::new(0),
+            reading: Mutex::new(None),
+            writes_now: AtomicU64::new(0),
+            max_writes: AtomicU64::new(0),
+            writes_during_flush: AtomicU64::new(0),
+            writes_during_read: AtomicU64::new(0),
+            max_writes_during_read: AtomicU64::new(0),
+            settle: Duration::from_millis(50),
+        })
+    }
+
+    fn open(self: &Arc<Self>, ssd: &Arc<MemStorage>, opts: Options) -> Arc<Engine> {
+        let (e, rep) = Engine::open(self.clone() as Arc<dyn Storage>, ssd.clone() as Arc<dyn Storage>, opts).unwrap();
+        assert!(rep.write_back);
+        Arc::new(e)
+    }
+
+    fn sleep(us: &AtomicU64) {
+        let us = us.load(SeqCst);
+        if us > 0 {
+            thread::sleep(Duration::from_micros(us));
+        }
+    }
+}
+
+impl Storage for Slow {
+    fn size(&self) -> u64 {
+        self.mem.size()
+    }
+
+    fn sector_size(&self) -> u32 {
+        self.mem.sector_size()
+    }
+
+    fn read_at(&self, off: u64, buf: &mut [u8]) -> io::Result<()> {
+        if off < self.slow.1 && self.slow.0 < off + buf.len() as u64 {
+            *self.reading.lock().unwrap() = Some(Instant::now());
+            Slow::sleep(&self.read_us);
+            *self.reading.lock().unwrap() = None;
+        }
+        self.mem.read_at(off, buf)
+    }
+
+    fn write_at(&self, off: u64, buf: &[u8]) -> io::Result<()> {
+        if off < IMAGE_DATA_OFFSET {
+            // The volume header, which verifies write.
+            return self.mem.write_at(off, buf);
+        }
+        let now = self.writes_now.fetch_add(1, SeqCst) + 1;
+        self.max_writes.fetch_max(now, SeqCst);
+        if self.flushing.load(SeqCst) > 0 {
+            self.writes_during_flush.fetch_add(1, SeqCst);
+        }
+        if let Some(t) = *self.reading.lock().unwrap() {
+            self.writes_during_read.fetch_add(1, SeqCst);
+            if t.elapsed() >= self.settle {
+                self.max_writes_during_read.fetch_max(now, SeqCst);
+            }
+        }
+        Slow::sleep(&self.write_us);
+        let r = self.mem.write_at(off, buf);
+        self.writes_now.fetch_sub(1, SeqCst);
+        r
+    }
+
+    fn flush(&self) -> io::Result<()> {
+        self.flushing.fetch_add(1, SeqCst);
+        Slow::sleep(&self.flush_us);
+        let r = self.mem.flush();
+        self.flushing.fetch_sub(1, SeqCst);
+        r
+    }
+
+    fn trim(&self, off: u64, len: u64) -> io::Result<()> {
+        self.mem.trim(off, len)
+    }
+}
+
+/// Writes `count` random 64 KiB blocks to distinct places of the first
+/// `area` bytes (a multiple of 64 KiB), flushing every 16, into `model`.
+fn write_scattered(e: &Engine, rng: &mut Rng, area: u64, count: usize, model: &mut [u8]) {
+    const BLOCK: u64 = 64 << 10;
+    let mut order: Vec<u64> = (0..area / BLOCK).collect();
+    for i in (1..order.len()).rev() {
+        order.swap(i, rng.below(i as u64 + 1) as usize);
+    }
+    assert!(count <= order.len());
+    let mut b = vec![0u8; BLOCK as usize];
+    for (i, &k) in order[..count].iter().enumerate() {
+        rng.fill(&mut b);
+        e.write(k * BLOCK, &b, false).unwrap();
+        model[(k * BLOCK) as usize..((k + 1) * BLOCK) as usize].copy_from_slice(&b);
+        if i % 16 == 15 {
+            e.flush().unwrap();
+        }
+    }
+    e.flush().unwrap();
+}
+
+#[test]
+fn writeback_keeps_sending_while_the_nas_flushes() {
+    // Each NAS flush takes 200 ms. Writeback sends on meanwhile: a flush
+    // makes durable only what was sent before it began, so it may run while
+    // later data goes out.
+    let size = 64 * MIB;
+    let (mem, ssd) = setup(64, 16, 8, MemStorage::new(16 * MIB, 4096));
+    let nas = Slow::new(mem.clone(), (0, 0));
+    nas.write_us.store(1000, SeqCst);
+    nas.flush_us.store(200_000, SeqCst);
+    let e = nas.open(&ssd, Options { writeback_batch: 256 << 10, ..fast() });
+    e.start_writeback().unwrap();
+    let mut model = vec![0u8; size as usize];
+    // 24 MiB through an 8 MiB log.
+    write_scattered(&e, &mut Rng(11), size, 384, &mut model);
+    wait_written_back(&e, Duration::from_secs(60));
+    let st = e.stats();
+    assert!(nas.writes_during_flush.load(SeqCst) > 0, "nothing was sent while the NAS flushed: {st:?}");
+    assert!(st.wb_verifies >= 3 && st.log_waits > 0, "{st:?}");
+    // The timing counters.
+    assert!(st.wb_flush_ns >= st.wb_verifies * 150_000_000, "{st:?}");
+    assert!(st.wb_verify_ns >= st.wb_flush_ns && st.wb_send_ns > 0, "{st:?}");
+    assert!(nas_contents(&mem, size) == model);
+    verify_all(&e, &model);
+    e.close().unwrap();
+}
+
+#[test]
+fn writeback_holds_back_while_reads_wait_for_the_nas() {
+    let size = 64 * MIB;
+    // Nothing is written here, so reads of it go to the NAS: 600 ms each.
+    let slow = (IMAGE_DATA_OFFSET + 48 * MIB, IMAGE_DATA_OFFSET + 64 * MIB);
+    let (mem, ssd) = setup(64, 64, 32, MemStorage::new(64 * MIB, 4096));
+    let nas = Slow::new(mem.clone(), slow);
+    nas.write_us.store(3000, SeqCst);
+    nas.read_us.store(600_000, SeqCst);
+    let e = nas.open(&ssd, Options { writeback_batch: 512 << 10, ..fast() });
+    let mut model = vec![0u8; size as usize];
+    let mut rng = Rng(23);
+    // Without reads waiting, writeback keeps up to `writeback_parallel`
+    // (8) writes in flight.
+    write_scattered(&e, &mut rng, 16 * MIB, 128, &mut model);
+    e.start_writeback().unwrap();
+    wait_written_back(&e, Duration::from_secs(30));
+    let most = nas.max_writes.load(SeqCst);
+    assert!(most > 2, "only {most} NAS writes ran at once");
+    // With a read waiting for the NAS (and the log less than 3/4 full), at
+    // most 2, but writeback goes on.
+    let reader = {
+        let e = e.clone();
+        thread::spawn(move || {
+            let mut b = vec![1u8; 64 << 10];
+            e.read(48 * MIB, &mut b).unwrap();
+            assert!(b.iter().all(|&x| x == 0));
+        })
+    };
+    let t0 = Instant::now();
+    while nas.reading.lock().unwrap().is_none() {
+        assert!(t0.elapsed() < Duration::from_secs(10), "the read never reached the NAS");
+        thread::sleep(Duration::from_millis(1));
+    }
+    write_scattered(&e, &mut rng, 40 * MIB, 192, &mut model);
+    reader.join().unwrap();
+    let (during, most) = (nas.writes_during_read.load(SeqCst), nas.max_writes_during_read.load(SeqCst));
+    assert!(during > 0, "writeback stopped while the read waited");
+    assert!(most <= 2, "{most} NAS writes ran at once while a read waited");
+    wait_written_back(&e, Duration::from_secs(30));
+    assert!(nas_contents(&mem, size) == model);
+    e.close().unwrap();
+}
+
+#[test]
+fn written_back_data_is_read_from_the_cache() {
+    let size = 4 * MIB;
+    for cache_writes in [true, false] {
+        let (nas, ssd) = setup(16, 32, 8, MemStorage::new(32 * MIB, 4096));
+        let (e, _) = open_with(&nas, &ssd, Options { cache_writes, ..fast() });
+        let mut model = vec![0u8; size as usize];
+        Rng(5).fill(&mut model);
+        for (i, c) in model.chunks(256 << 10).enumerate() {
+            e.write(i as u64 * (256 << 10), c, false).unwrap();
+        }
+        e.flush().unwrap();
+        e.start_writeback().unwrap();
+        wait_written_back(&e, Duration::from_secs(20));
+        let before = e.stats();
+        verify_all(&e, &model);
+        let d = e.stats().since(&before);
+        if cache_writes {
+            assert_eq!((d.nas_read_bytes, d.hit_bytes), (0, size), "{d:?}");
+            assert!(d.wb_cache_bytes == 0 && before.wb_cache_bytes >= size, "{before:?}");
+        } else {
+            assert!(d.nas_read_bytes >= size && before.wb_cache_bytes == 0, "{d:?}");
+        }
+        e.close().unwrap();
+        // The copies are part of the saved cache map.
+        let (e, rep) = open_with(&nas, &ssd, Options { cache_writes, ..fast() });
+        assert!(rep.warm, "{}", rep.cold_reason);
+        let before = e.stats();
+        verify_all(&e, &model);
+        let d = e.stats().since(&before);
+        assert_eq!((d.nas_read_bytes, d.hit_bytes), (0, size), "{d:?}");
         e.close().unwrap();
     }
 }

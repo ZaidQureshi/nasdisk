@@ -108,24 +108,37 @@ in Phase 1. A read pins the records it reads so their space is not reused
 under it. Fills from the NAS never cache a block that is dirty, since the
 NAS copy of it is stale; that includes the blocks of a fetch unit outside
 the range the read asked for. A dirty block is dropped from the read cache
-when its write starts and stays out until writeback has verified it.
+when its write starts and stays out until writeback has verified it (then
+the copy writeback made of it becomes valid; see below).
 
 ## Writeback
 
-A single writeback task walks the durable part of the log in LSN order, a
-batch at a time. A batch never spans two epochs, and holds the records that
-start before the next multiple of the batch size (32 MiB) in LSN space.
-Within a batch, later entries override earlier ones, adjacent ranges are
-coalesced into large NAS writes (whole NAS sectors, read-modify-write only
-for 512-byte pieces), and the writes go out in parallel. The batch
-completes before the next one starts, so the NAS sees epochs strictly in
-order.
+Writeback walks the durable part of the log in LSN order, a batch at a
+time. A batch never spans two epochs, and holds the records that start
+before the next multiple of the batch size (32 MiB) in LSN space. Within a
+batch, later entries override earlier ones, and adjacent ranges are
+coalesced into NAS writes of up to 1 MiB (whole NAS sectors,
+read-modify-write only for 512-byte pieces).
 
-**Verify** flushes the NAS, records the new verified LSN in the superblock
-and flushes the SSD. Only then are the ranges whose newest data is now on
-the NAS removed from the dirty map, and log space freed. Verify runs every
-few seconds, when the log is half full, when writeback runs out of work,
-and under the overlap rule below.
+It runs on threads of its own (since Phase 3; `docs/hardening.md`,
+sections 7 to 9): a driver reads and plans the next batch while earlier
+ones are in flight, `writeback_parallel` (8) senders run the NAS writes,
+and a verify thread flushes the NAS while sending goes on. Batches of one
+epoch may be in flight together, up to two batches' worth of log; a batch
+that begins a new epoch waits until every earlier write is acknowledged, so
+the NAS sees epochs strictly in order. A batch counts as sent once all its
+writes and all earlier batches are acknowledged.
+
+**Verify** writes the volume header with the new marker, flushes the NAS,
+checks that the NAS connection is still the one writeback started from,
+records the new verified LSN in the superblock and flushes the SSD. Its
+target is the sent LSN when it began; what is sent meanwhile waits for the
+next verify. Only then are the ranges whose newest data is now on the NAS
+removed from the dirty map, and log space freed. One verify runs at a
+time. It begins once 1 GiB (at most a quarter of the log) was sent since
+the last one, back to back while the log is more than half full, every
+5 s while data flows, 1 s after sending stops, and under the overlap rule
+below.
 
 **Sending again.** After a crash or a NAS error, writeback starts again
 from the verified LSN, and sends records the NAS may already hold. That
@@ -134,8 +147,9 @@ stay a crash state (and a NAS flush could make the older value durable).
 Two rules see to it:
 
 - **The overlap rule.** Between two verifies, writeback never sends a NAS
-  sector twice: a batch that touches a sector sent since the last verify
-  verifies first. Without it: epoch 1 writes X=1, epoch 2 writes X=2 and
+  sector twice: a batch that touches a sector sent since the verified LSN
+  waits until a verify covering that send has finished (the running one if
+  it covers it, else one begun for it). Without it: epoch 1 writes X=1, epoch 2 writes X=2 and
   epoch 3 writes Y; writeback sends all three, beast crashes before a
   verify, and sending again from the verified point puts X=1 back while Y
   from epoch 3 is already on the NAS. That is not a state any crash could
@@ -159,6 +173,20 @@ A NAS write or flush error makes writeback start again from the verified
 LSN after a pause (100 ms, doubling up to 30 s): the NAS may have lost
 writes it had acknowledged.
 
+**Reads first.** While a foreground read waits for the NAS, writeback
+keeps at most 2 writes in flight instead of 8, unless the log is more than
+75% full, so that the read does not queue behind megabytes of writeback.
+
+**Written data in the read cache.** Before a sender writes a unit to the
+NAS, it copies the unit's whole 4 KiB blocks into the read cache as
+pending blocks of its batch. Reads do not use them: that data still comes
+from the log. The first verify that covers the batch makes them valid,
+unless a write to them started since or newer data for them is in the log;
+those are dropped, as are all pending blocks when writeback starts again.
+So the read cache still holds only data the NAS has durably, and data just
+written (a game being installed) reads from the SSD afterwards without a
+NAS read. `cache_writes = no` in the configuration turns this off.
+
 ## Recovery
 
 `open` reads the superblock and scans the log from the verified LSN,
@@ -180,16 +208,13 @@ writeback is needed at shutdown. A log that still holds records for a
 volume that is no longer marked dirty (something else released it) is not
 replayed: `open` refuses.
 
-## Left for Phase 3
+## Phase 3
 
-- A NAS that reboots and comes back within the initiator's retry window
-  could lose acknowledged writes without writeback seeing an error. Verify
-  will compare the NAS's boot ID (TrueNAS API) before and after, and
-  reread a marker block.
-- Copying written-back data into the read cache, so that a game installed
-  onto the drive is already cached.
-- Notifications when the log fills, draining and detaching a cache, and
-  forcing a dirty image clean after its cache is lost.
+`docs/hardening.md` covers what Phase 3 adds: NAS restarts that Windows
+hides (verify compares the NAS connection's identity), rolled-back
+volumes, commands that protect or discard unwritten data, faster
+writeback, written data in the read cache, and, still to come, start and
+stop with Windows, status and alerts, and detaching a cache.
 
 ## Setting it up
 
@@ -201,8 +226,9 @@ logs the log's use and writeback's progress in its statistics lines.
 ## Testing
 
 The crash simulator (`src/sim.rs`) runs the engine on one thread with
-writeback driven piece by piece (send a batch, flush the log, verify), so
-every run is reproducible from its seed. Both devices model volatile write
+writeback driven piece by piece (plan and queue a batch, send one of the
+NAS writes in flight, chosen at random, run one part of a verify, flush
+the log), so every run is reproducible from its seed. Both devices model volatile write
 caches. A seeded generator mixes writes (some FUA), reads, flushes and
 TRIMs of 512-byte-aligned ranges with writeback steps and:
 
@@ -217,7 +243,8 @@ Checks: every read returns the current state; after a beast crash the disk
 equals the state at the last completed flush plus a prefix of the writes
 after it, and that state sticks; at any time the NAS image alone equals
 the disk at the end of some epoch plus some writes of the next epoch; no
-block with data in the log is valid in the read cache; at the end
+block with data in the log is valid in the read cache, and every valid
+block equals the NAS; at the end
 everything reaches the NAS and the volume's dirty flag is cleared.
 
 `cargo test --release` runs 24 seeds; `NASDISK_SIM_SEEDS=600 cargo test
@@ -225,8 +252,10 @@ everything reaches the NAS and the volume's dirty flag is cleared.
 `NASDISK_SIM_SEED=N NASDISK_SIM_TRACE=sector` traces one seed. Threaded
 tests (`tests/writeback.rs`) run writeback in the background against
 concurrent I/O, a full log, NAS and cache device errors, power loss of
-the cache device's write cache, and a process killed with writes in
-flight (every acknowledged write must survive); `tests/serve.rs` and
+the cache device's write cache, a process killed with writes in flight
+(every acknowledged write must survive), a slow NAS flush (sending goes
+on), a read waiting for the NAS (at most 2 writes in flight) and written
+data read back from the SSD; `tests/serve.rs` and
 `LOG_SIZE=64M scripts/e2e-libiscsi.sh` do the same over iSCSI.
 `scripts/trial-phase2.ps1` runs the whole thing on Windows against the
 TrueNAS test LUN, including a kill of `serve` in the middle of a copy.

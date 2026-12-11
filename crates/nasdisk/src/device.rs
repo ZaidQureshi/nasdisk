@@ -1,5 +1,5 @@
 //! The cache engine as the iSCSI target's block device: a 512e disk with
-//! 4 KiB physical sectors.
+//! 4 KiB physical sectors and 64 KiB unmap granules.
 
 use iscsi_target::{BlockDevice, DeviceFailure};
 use nasdisk_engine::{fault_of, Engine, Fault};
@@ -7,6 +7,10 @@ use std::io;
 use std::sync::Arc;
 
 const LOGICAL: u64 = 512;
+
+/// The NAS volume's block size (the zvol's volblocksize): a TRIM of whole
+/// blocks frees them on the NAS, a TRIM of part of one only zeroes it.
+const UNMAP_GRANULE: u64 = 64 << 10;
 
 pub struct EngineDevice(pub Arc<Engine>);
 
@@ -50,6 +54,10 @@ impl BlockDevice for EngineDevice {
 
     fn unmap(&self, lba: u64, blocks: u64) -> io::Result<()> {
         sense(self.0.unmap(lba * LOGICAL, blocks * LOGICAL))
+    }
+
+    fn optimal_unmap_blocks(&self) -> u32 {
+        (UNMAP_GRANULE / LOGICAL) as u32
     }
 }
 

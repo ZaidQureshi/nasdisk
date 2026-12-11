@@ -58,6 +58,7 @@ pub fn serve(args: &[String]) -> Result<(), String> {
     let opts = Options {
         fetch_unit: cfg.fetch_unit,
         warm_start: cfg.warm_start,
+        cache_writes: cfg.cache_writes,
         nas_wait: Duration::from_secs(cfg.nas_wait),
         nas_fail_fast: Duration::from_secs(cfg.nas_fail_fast),
         ..Options::default()
@@ -174,7 +175,7 @@ fn run(
             let (now, now_target, link) = (engine.stats(), target.stats(), engine.link_status());
             let d = now.since(&last);
             let note = link_note(&link, last_outages);
-            if d.read_ops + d.write_ops + d.flush_ops + d.unmap_ops + d.wb_batches + d.wb_verifies > 0
+            if d.read_ops + d.write_ops + d.flush_ops + d.unmap_ops + d.wb_writes + d.wb_batches + d.wb_verifies > 0
                 || !note.is_empty()
             {
                 info!(
@@ -379,6 +380,18 @@ fn activity(d: &Stats, evictions: u64, t: &TargetStats, secs: f64) -> String {
             d.wb_verifies,
             d.wb_overlap_verifies
         );
+        s += &format!(
+            ", NAS flush avg {} (verify avg {}), {:.1} writes in flight, waits at epoch ends {} and for verifies {}, \
+             copied to the read cache {} ({} dropped), {} of the log in flight",
+            ms_each(d.wb_flush_ns, d.wb_verifies),
+            ms_each(d.wb_verify_ns, d.wb_verifies),
+            d.wb_send_ns as f64 / 1e9 / secs.max(1e-3),
+            d.wb_epoch_waits,
+            d.wb_verify_waits,
+            mib(d.wb_cache_bytes),
+            mib(d.wb_cache_dropped),
+            mib(d.log.in_flight)
+        );
     }
     let errors = d.ssd_read_errors + d.ssd_write_errors + d.trim_errors + d.wb_errors;
     if errors > 0 {
@@ -443,7 +456,40 @@ mod tests {
         let d = Stats { read_ops: 2, read_bytes: 4 << 20, hit_bytes: 1 << 20, ..Stats::default() };
         let s = activity(&d, 0, &TargetStats::default(), 1.0);
         assert!(s.starts_with("reads 2 (4.0 MiB, 25.0% from the SSD)"), "{s}");
-        assert!(!s.contains("ERRORS"));
+        assert!(!s.contains("ERRORS") && !s.contains("; log "));
+    }
+
+    #[test]
+    fn writeback_part() {
+        use nasdisk_engine::LogStats;
+        let log = LogStats { size: 1 << 30, used: 300 << 20, in_flight: 64 << 20, ..LogStats::default() };
+        let d = Stats {
+            wb_bytes: 256 << 20,
+            wb_writes: 512,
+            wb_batches: 8,
+            wb_verifies: 2,
+            wb_verify_ns: 500_000_000,
+            wb_flush_ns: 400_000_000,
+            wb_send_ns: 4_000_000_000,
+            wb_epoch_waits: 3,
+            wb_verify_waits: 1,
+            wb_cache_bytes: 200 << 20,
+            wb_cache_dropped: 1 << 20,
+            log,
+            ..Stats::default()
+        };
+        let s = activity(&d, 0, &TargetStats::default(), 1.0);
+        // The trial scripts read these parts.
+        assert!(s.contains("; log 300.0 MiB of 1024.0 MiB used ("), "{s}");
+        assert!(s.contains("written back 256.0 MiB in 512 writes (8 batches,"), "{s}");
+        assert!(
+            s.contains(
+                "NAS flushes 2 (0 for overlaps), NAS flush avg 200.000 ms (verify avg 250.000 ms), 4.0 writes in \
+                 flight, waits at epoch ends 3 and for verifies 1, copied to the read cache 200.0 MiB (1.0 MiB \
+                 dropped), 64.0 MiB of the log in flight"
+            ),
+            "{s}"
+        );
     }
 
     #[test]

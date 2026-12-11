@@ -24,7 +24,12 @@
 //!   must equal the disk at the end of some epoch plus some writes of the
 //!   next epoch.
 //!
-//! Every read must return exactly the current state.
+//! Writeback runs as its threads would, one piece at a time in random
+//! order: the driver's decisions, the NAS writes of the batches in flight
+//! (in any order), the parts of a running verify, and SSD flushes.
+//!
+//! Every read must return exactly the current state, and every valid block
+//! of the read cache must hold what the NAS holds.
 
 use crate::engine::SimAction;
 use crate::format::IMAGE_DATA_OFFSET;
@@ -417,6 +422,10 @@ struct Counts {
     writes: u32,
     overlap_verifies: u64,
     batches: u64,
+    epoch_waits: u64,
+    verify_waits: u64,
+    cache_bytes: u64,
+    cache_dropped: u64,
 }
 
 struct Sim {
@@ -490,6 +499,7 @@ impl Sim {
             fetch_unit: [4096, 64 << 10][rng.below(2) as usize],
             writeback_parallel: 1,
             writeback_batch: [64 << 10, 256 << 10, MIB][rng.below(3) as usize],
+            cache_writes: rng.below(8) != 0,
             // NAS requests run inline and probes happen at once, so a run
             // depends on its seed only.
             nas_wait: Duration::ZERO,
@@ -582,17 +592,14 @@ impl Sim {
 
     /// Writeback until the log has `need` bytes free.
     fn make_room(&self, need: u64) -> io::Result<()> {
-        for _ in 0..100 {
-            let log = self.e().stats().log;
-            if log.used + need <= log.size {
-                return Ok(());
-            }
-            let e = self.e();
-            e.sim_writeback(SimAction::Flush)?;
-            while e.sim_writeback(SimAction::Send)? {}
-            e.sim_writeback(SimAction::Verify)?;
+        let log = self.e().stats().log;
+        if log.used + need <= log.size {
+            return Ok(());
         }
-        panic!("writeback could not free {need} bytes of log space");
+        self.e().drain()?;
+        let log = self.e().stats().log;
+        assert!(log.used + need <= log.size, "writeback could not free {need} bytes of log space: {log:?}");
+        Ok(())
     }
 
     fn write(&mut self) {
@@ -668,13 +675,24 @@ impl Sim {
         }
     }
 
+    /// A few pieces of writeback, as its threads would do them meanwhile.
     fn writeback(&mut self) {
-        let a = match self.rng.below(4) {
-            0 | 1 => SimAction::Send,
-            2 => SimAction::Flush,
-            _ => SimAction::Verify,
-        };
-        self.writeback_action(a, false);
+        for _ in 0..1 + self.rng.below(4) {
+            let a = self.random_action();
+            self.writeback_action(a, false);
+            if self.power.is_cut() {
+                return;
+            }
+        }
+    }
+
+    fn random_action(&mut self) -> SimAction {
+        match self.rng.below(8) {
+            0..=2 => SimAction::Drive,
+            3..=5 => SimAction::Send(self.rng.next()),
+            6 => SimAction::Verify,
+            _ => SimAction::Flush,
+        }
     }
 
     /// One writeback action. Errors are expected after a NAS event until
@@ -702,6 +720,10 @@ impl Sim {
             self.counts.overlap_verifies += st.wb_overlap_verifies;
             self.counts.batches += st.wb_batches;
             self.counts.wb_reconnects += st.wb_reconnects;
+            self.counts.epoch_waits += st.wb_epoch_waits;
+            self.counts.verify_waits += st.wb_verify_waits;
+            self.counts.cache_bytes += st.wb_cache_bytes;
+            self.counts.cache_dropped += st.wb_cache_dropped;
         }
     }
 
@@ -858,6 +880,7 @@ impl Sim {
         self.counts.nas_crashes += 1;
         let n = self.nas_mem.unflushed_writes() as u64;
         let k = self.rng.below(n + 1) as usize;
+        let lost = (k as u64) < n;
         let mut rng = Rng::new(self.rng.next());
         self.nas_mem.power_loss_torn(|i, _| i < k || (i == k && rng.chance(1, 2)));
         self.nas_event = true;
@@ -893,7 +916,8 @@ impl Sim {
             }
         }
         let noticed = self.engine.as_ref().is_some_and(|e| e.link_status().outages > outages);
-        if st.log.unverified > 0 && !noticed && !self.power.is_cut() {
+        // Writes of batches in flight may have reached the NAS too.
+        if lost && st.log.unverified + st.log.in_flight > 0 && !noticed && !self.power.is_cut() {
             self.nas_mixed = true;
             self.mixed_until = self.mixed_until.max(self.e().stats().log.head);
             self.mixed_watch.get_or_insert(st.wb_reconnects);
@@ -909,7 +933,7 @@ impl Sim {
                 0 => self.write(),
                 1 => self.read(true),
                 _ => {
-                    let a = [SimAction::Send, SimAction::Flush, SimAction::Verify][self.rng.below(3) as usize];
+                    let a = self.random_action();
                     self.writeback_action(a, true);
                 }
             }
@@ -1002,6 +1026,9 @@ impl Sim {
             self.crash();
         }
         self.e().check_invariants();
+        if self.rng.chance(1, 16) {
+            self.e().check_read_cache(&*self.ssd_mem, &*self.nas_mem);
+        }
         if self.nas_mixed {
             // Until writeback has noticed, anything logged may be sent out
             // of order; afterwards it sends everything again in order.
@@ -1029,16 +1056,14 @@ impl Sim {
         // The first verify after a NAS event may find it and send again.
         let mut tries = 0;
         let drained = loop {
-            let r = e
-                .sim_writeback(SimAction::Flush)
-                .and_then(|_| while_sending(e))
-                .and_then(|()| e.sim_writeback(SimAction::Verify).map(|_| ()));
+            let r = e.drain();
             tries += 1;
             if r.is_ok() || tries == 3 {
                 break r;
             }
         };
         drained.unwrap_or_else(|e| unexpected("writing everything back", e));
+        e.check_read_cache(&*self.ssd_mem, &*self.nas_mem);
         let log = e.stats().log;
         assert_eq!((log.unsent, log.unverified, log.dirty_bytes), (0, 0, 0), "{log:?}");
         let mut b = vec![0u8; (self.sectors * SECTOR) as usize];
@@ -1056,11 +1081,6 @@ impl Sim {
         };
         assert_eq!(img.flags & crate::format::IMAGE_DIRTY, 0, "the volume is still marked dirty");
     }
-}
-
-fn while_sending(e: &Engine) -> io::Result<()> {
-    while e.sim_writeback(SimAction::Send)? {}
-    Ok(())
 }
 
 fn run(seed: u64, steps: u32) -> Counts {
@@ -1096,6 +1116,10 @@ fn run_seeds(seeds: std::ops::Range<u64>, steps: u32) {
         total.writes += c.writes;
         total.overlap_verifies += c.overlap_verifies;
         total.batches += c.batches;
+        total.epoch_waits += c.epoch_waits;
+        total.verify_waits += c.verify_waits;
+        total.cache_bytes += c.cache_bytes;
+        total.cache_dropped += c.cache_dropped;
     }
     eprintln!("{total:?}");
     assert!(total.crashes > 0 && total.crashes_in_recovery > 0 && total.lost_ops > 0, "{total:?}");
@@ -1103,6 +1127,8 @@ fn run_seeds(seeds: std::ops::Range<u64>, steps: u32) {
     assert!(total.nas_outages > 0 && total.nas_removals > 0 && total.hidden_reboots > 0, "{total:?}");
     assert!(total.wb_reconnects > 0 && total.rollbacks > 0, "{total:?}");
     assert!(total.rollbacks_refused > 0 && total.rollbacks_covered > 0, "{total:?}");
+    assert!(total.epoch_waits > 0 && total.verify_waits > 0, "{total:?}");
+    assert!(total.cache_bytes > total.cache_dropped && total.cache_dropped > 0, "{total:?}");
 }
 
 #[test]

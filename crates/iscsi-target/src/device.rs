@@ -97,6 +97,13 @@ pub trait BlockDevice: Send + Sync {
         false
     }
 
+    /// The optimal unmap granularity in logical blocks: UNMAPs of whole
+    /// granules, aligned to LBA 0, free the most space. The physical block
+    /// by default.
+    fn optimal_unmap_blocks(&self) -> u32 {
+        1 << self.physical_exponent()
+    }
+
     fn read_only(&self) -> bool {
         false
     }

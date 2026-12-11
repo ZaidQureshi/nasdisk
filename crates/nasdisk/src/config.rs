@@ -54,6 +54,9 @@ pub struct Config {
     /// Seconds between statistics lines; 0 turns them off.
     pub stats_interval: u64,
     pub warm_start: bool,
+    /// Write-back: data written back to the NAS is also kept in the read
+    /// cache.
+    pub cache_writes: bool,
     /// How long a request that needs the NAS may wait for it before
     /// Windows is told to try again (seconds; kept under Windows' 25 s
     /// command timeout).
@@ -100,6 +103,7 @@ impl Config {
         let mut fetch_unit = 64u32 << 10;
         let mut stats_interval = 60u64;
         let mut warm_start = true;
+        let mut cache_writes = true;
         let mut listen_anywhere = false;
         let mut nas_wait = 15u64;
         let mut nas_fail_fast = 120u64;
@@ -168,6 +172,7 @@ impl Config {
                 }
                 "stats_interval" => stats_interval = number(k, v).map_err(at)?,
                 "warm_start" => warm_start = yes_no(k, v).map_err(at)?,
+                "cache_writes" => cache_writes = yes_no(k, v).map_err(at)?,
                 "nas_wait" => {
                     nas_wait = number(k, v).map_err(at)?;
                     if !(1..=20).contains(&nas_wait) {
@@ -225,6 +230,7 @@ impl Config {
             fetch_unit,
             stats_interval,
             warm_start,
+            cache_writes,
             nas_wait,
             nas_fail_fast,
         })
@@ -264,8 +270,9 @@ mod tests {
         assert_eq!(c.allowed_services, if cfg!(windows) { vec!["MSiSCSI".to_string()] } else { vec![] });
         assert_eq!(c.io, IoMode::Overlapped);
         assert_eq!(c.fetch_unit, 128 << 10);
-        assert!(!c.warm_start);
+        assert!(!c.warm_start && c.cache_writes);
         assert_eq!(c.listen.to_string(), "127.0.0.1:3260");
+        assert!(!parse("nas_serial = a\ncache_path = x\ncache_writes = no").unwrap().cache_writes);
     }
 
     #[test]
