@@ -47,6 +47,11 @@ struct Env {
 
 impl Env {
     fn new(name: &str) -> Env {
+        Self::with_log(name, 0)
+    }
+
+    /// With `log_mib` > 0, a write-back cache with a write log that size.
+    fn with_log(name: &str, log_mib: u64) -> Env {
         let dir = std::env::temp_dir().join(format!("nasdisk-e2e-{name}-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
@@ -55,6 +60,10 @@ impl Env {
         let addr: SocketAddr = format!("127.0.0.1:{}", free_port()).parse().unwrap();
         let conf = dir.join("nasdisk.conf");
         Self::write_conf(&conf, &dir, &nas, addr);
+        if log_mib > 0 {
+            let text = fs::read_to_string(&conf).unwrap().replace("cache_size = 64M", "cache_size = 160M");
+            fs::write(&conf, format!("{text}log_size = {log_mib}M\n")).unwrap();
+        }
         let c = conf.to_str().unwrap();
         nasdisk_ok(&["chap-create", "-c", c]);
         nasdisk_ok(&["cache-create", "-c", c]);
@@ -311,6 +320,158 @@ fn data_survives_clean_restarts_and_kills() {
     model.verify_nas_file(&env.nas);
 }
 
+/// Waits until a statistics line says the write log is empty.
+fn wait_written_back(server: &Server) {
+    let t = Instant::now();
+    loop {
+        let log = server.log();
+        if log.lines().rev().find(|l| l.contains(" used (")).is_some_and(|l| l.contains("; log 0.0 MiB of ")) {
+            return;
+        }
+        assert!(t.elapsed() < Duration::from_secs(30), "writeback did not finish:\n{log}");
+        std::thread::sleep(Duration::from_millis(100));
+    }
+}
+
+fn image_dirty(env: &Env) -> bool {
+    let out = nasdisk_ok(&["image-info", "-c", env.conf.to_str().unwrap()]);
+    out.lines().any(|l| l.starts_with("dirty:") && l.ends_with("true"))
+}
+
+#[test]
+fn write_back_data_survives_clean_restarts_and_kills() {
+    let env = Env::with_log("write-back", 64);
+    let info = nasdisk_ok(&["cache-info", "-c", env.conf.to_str().unwrap()]);
+    assert!(info.contains("write-back, 64.0 MiB write log"), "{info}");
+    let mut model = Model::new();
+    let mut rng = Rng(0x2545_f491_4f6c_dd1d);
+
+    // 1. Writes go to the log; writeback copies them to the NAS.
+    let server = env.start();
+    let log = server.log();
+    assert!(log.contains("write-back: 64.0 MiB write log; 0 records"), "{log}");
+    let mut ini = env.login();
+    random_io(&mut ini, &mut model, &mut rng, 600);
+    model.verify_all(&mut ini, "first run");
+    wait_written_back(&server);
+    ini.logout().unwrap();
+    let log = server.stop();
+    assert!(log.contains("closed: the cache map was saved"), "{log}");
+    assert!(!log.contains("ERRORS"), "{log}");
+    assert!(!log.contains("not yet on the NAS"), "{log}");
+    model.verify_nas_file(&env.nas);
+    assert!(!image_dirty(&env), "an empty log releases the volume at close");
+
+    // 2. Killed with data in the log: the next start replays it.
+    let server = env.start();
+    let mut ini = env.login();
+    random_io(&mut ini, &mut model, &mut rng, 400);
+    drop(ini);
+    server.kill();
+    assert!(image_dirty(&env), "the volume stays tied to the cache while its log holds data");
+    let server = env.start();
+    let log = server.log();
+    assert!(log.contains("cold start: the cache was not closed cleanly"), "{log}");
+    let mut ini = env.login();
+    model.verify_all(&mut ini, "after a kill");
+    random_io(&mut ini, &mut model, &mut rng, 200);
+    model.verify_all(&mut ini, "after more I/O");
+    wait_written_back(&server);
+    ini.logout().unwrap();
+    server.stop();
+    model.verify_nas_file(&env.nas);
+
+    // 3. Warm start: the saved map is loaded and reads hit the SSD.
+    let server = env.start();
+    assert!(server.log().contains("warm start: "), "{}", server.log());
+    let mut ini = env.login();
+    model.verify_all(&mut ini, "after a clean restart");
+    ini.logout().unwrap();
+    server.stop();
+}
+
+fn status_of(env: &Env) -> std::collections::BTreeMap<String, String> {
+    let text = fs::read_to_string(env.dir.join("e2e.status")).unwrap();
+    text.lines().filter_map(|l| l.split_once(" = ")).map(|(k, v)| (k.to_string(), v.to_string())).collect()
+}
+
+fn signal(server: &Server, sig: i32) {
+    extern "C" {
+        fn kill(pid: i32, sig: i32) -> i32;
+    }
+    // SAFETY: signals our own child.
+    unsafe { kill(server.child.id() as i32, sig) };
+}
+
+#[test]
+fn the_status_file_follows_serve() {
+    let env = Env::with_log("status", 64);
+    let c = env.conf.to_str().unwrap();
+    let server = env.start();
+    let st = status_of(&env);
+    assert_eq!(st["state"], "serving");
+    assert_eq!(st["nas"], "up");
+    assert_eq!(st["pid"], server.child.id().to_string());
+    let mut ini = env.login();
+    let mut model = Model::new();
+    let mut rng = Rng(7);
+    random_io(&mut ini, &mut model, &mut rng, 200);
+    wait_written_back(&server);
+    std::thread::sleep(Duration::from_millis(1200));
+    let st = status_of(&env);
+    assert!(st["written_back_bytes"].parse::<u64>().unwrap() > 0, "{st:?}");
+    assert_eq!(st["log_size_bytes"], (64u64 << 20).to_string());
+    let shown = nasdisk_ok(&["status", "-c", c]);
+    assert!(shown.contains("state = serving") && shown.contains("log = ") && !shown.contains("_bytes"), "{shown}");
+    ini.logout().unwrap();
+    server.stop();
+    let st = status_of(&env);
+    assert_eq!(st["state"], "stopped");
+    assert!(!st.contains_key("error"), "{st:?}");
+
+    // A serve that cannot attach says why.
+    fs::rename(&env.nas, env.dir.join("nas.moved")).unwrap();
+    let out = nasdisk(&["serve", "-c", c]);
+    assert!(!out.status.success());
+    let st = status_of(&env);
+    assert_eq!(st["state"], "stopped");
+    assert!(st["error"].contains("nas.img"), "{st:?}");
+    fs::rename(env.dir.join("nas.moved"), &env.nas).unwrap();
+}
+
+#[test]
+fn detach_writes_everything_back_and_releases_the_volume() {
+    let env = Env::with_log("detach", 64);
+    let server = env.start();
+    let mut ini = env.login();
+    let mut model = Model::new();
+    let mut rng = Rng(11);
+    random_io(&mut ini, &mut model, &mut rng, 400);
+    ini.logout().unwrap();
+    assert!(image_dirty(&env));
+    signal(&server, 10);
+    // serve stops by itself once the log is empty.
+    let t = Instant::now();
+    let mut server = server;
+    let status = loop {
+        if let Some(s) = server.child.try_wait().unwrap() {
+            break s;
+        }
+        assert!(t.elapsed() < Duration::from_secs(30), "serve did not finish detaching:\n{}", server.log());
+        std::thread::sleep(Duration::from_millis(50));
+    };
+    let log = server.log();
+    assert!(status.success(), "{log}");
+    assert!(log.contains("detaching: the drive is logged out"), "{log}");
+    assert!(log.contains("detached: everything is on the NAS, and the volume is released"), "{log}");
+    assert!(!image_dirty(&env), "{log}");
+    model.verify_nas_file(&env.nas);
+    let st = status_of(&env);
+    assert_eq!(st["state"], "stopped");
+    assert!(st["detached"].ends_with("everything is on the NAS, and the volume is released"), "{st:?}");
+    assert!(st["detached_unix_ms"].parse::<u64>().is_ok(), "{st:?}");
+}
+
 #[test]
 fn logins_need_the_right_secret_and_target_name() {
     let env = Env::new("login");
@@ -349,4 +510,102 @@ fn a_second_process_cannot_use_the_same_cache_or_volume() {
     ini.logout().unwrap();
     let log = server.stop();
     assert!(log.contains("closed: the cache map was saved"), "{log}");
+}
+
+/// Runs serve and expects it to refuse to start; returns its log.
+fn serve_refuses(env: &Env) -> String {
+    let log = env.dir.join("refused.log");
+    let mut child = Command::new(env!("CARGO_BIN_EXE_nasdisk"))
+        .args(["serve", "-c", env.conf.to_str().unwrap()])
+        .stdout(Stdio::null())
+        .stderr(File::create(&log).unwrap())
+        .spawn()
+        .unwrap();
+    let t = Instant::now();
+    loop {
+        if let Some(status) = child.try_wait().unwrap() {
+            let text = fs::read_to_string(&log).unwrap_or_default();
+            assert!(!status.success(), "serve started:\n{text}");
+            return text;
+        }
+        if t.elapsed() > Duration::from_secs(20) {
+            let _ = child.kill();
+            panic!("serve neither started nor refused:\n{}", fs::read_to_string(&log).unwrap_or_default());
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+/// Writes `data` at `lba` and kills serve at once, before writeback has
+/// verified it, so the write log holds it.
+fn write_and_kill(env: &Env, lba: u64, data: &[u8]) {
+    let server = env.start();
+    let mut ini = env.login();
+    ini.write(lba, data).unwrap();
+    drop(ini);
+    server.kill();
+}
+
+#[test]
+fn cache_commands_keep_unwritten_writes_and_recover_from_a_rolled_back_volume() {
+    let env = Env::with_log("cache-commands", 64);
+    let c = env.conf.to_str().unwrap();
+    // A clean run, then a snapshot of the volume.
+    let server = env.start();
+    let mut ini = env.login();
+    ini.write(0, &[1u8; 4096]).unwrap();
+    wait_written_back(&server);
+    ini.logout().unwrap();
+    server.stop();
+    let snapshot = fs::read(&env.nas).unwrap();
+    // More writes, the last one still in the log when serve dies; then the
+    // volume is rolled back to the snapshot.
+    write_and_kill(&env, 0, &[2u8; 4096]);
+    write_and_kill(&env, 8, &[3u8; 4096]);
+    fs::write(&env.nas, &snapshot).unwrap();
+    let log = serve_refuses(&env);
+    assert!(log.contains("older than this cache"), "{log}");
+    // The log's writes are not dropped without being told to.
+    let out = nasdisk(&["cache-create", "-c", c, "--replace"]);
+    assert!(String::from_utf8_lossy(&out.stderr).contains("have not reached the NAS"), "{out:?}");
+    let out = nasdisk(&["cache-discard", "-c", c]);
+    assert!(!out.status.success());
+    assert!(String::from_utf8_lossy(&out.stdout).contains("have not reached the NAS: "), "{out:?}");
+    let out = nasdisk_ok(&["cache-discard", "-c", c, "--yes"]);
+    // The snapshot was taken after a clean close, so no cache held it.
+    assert!(out.contains("Discarded") && !out.contains("released"), "{out}");
+    // The volume is used as the snapshot left it.
+    let server = env.start();
+    assert!(server.log().contains("cold start"), "{}", server.log());
+    let mut ini = env.login();
+    assert_eq!(ini.read(0, 8).unwrap(), vec![1u8; 4096]);
+    assert_eq!(ini.read(8, 8).unwrap(), vec![0u8; 4096]);
+    ini.logout().unwrap();
+    server.stop();
+
+    // A cache replaced with writes in its log: only when told to, and the
+    // volume is released from it.
+    write_and_kill(&env, 16, &[4u8; 4096]);
+    assert!(image_dirty(&env));
+    let out = nasdisk(&["cache-create", "-c", c, "--replace"]);
+    assert!(!out.status.success(), "{out:?}");
+    let out = nasdisk_ok(&["cache-create", "-c", c, "--replace", "--discard-unwritten"]);
+    assert!(out.contains("Released the NAS volume") && out.contains("NAS: 1 record(s)"), "{out}");
+    assert!(!image_dirty(&env));
+
+    // A lost cache: the volume stays tied to it until released by force.
+    write_and_kill(&env, 24, &[5u8; 4096]);
+    fs::remove_file(env.dir.join("cache.bin")).unwrap();
+    nasdisk_ok(&["cache-create", "-c", c]);
+    let log = serve_refuses(&env);
+    assert!(log.contains("has not reached the NAS"), "{log}");
+    let out = nasdisk(&["image-release", "-c", c]);
+    assert!(!out.status.success() && String::from_utf8_lossy(&out.stdout).contains("tied to cache"), "{out:?}");
+    nasdisk_ok(&["image-release", "-c", c, "--force"]);
+    assert!(!image_dirty(&env));
+    let server = env.start();
+    let mut ini = env.login();
+    assert_eq!(ini.read(0, 8).unwrap(), vec![1u8; 4096]);
+    ini.logout().unwrap();
+    server.stop();
 }

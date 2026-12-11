@@ -9,11 +9,28 @@
 //! name = steam
 //! chap_secret_file = C:\ProgramData\nasdisk\loopback-chap.txt
 //! ```
+//!
+//! The service can also log in to the NAS itself when Windows has no
+//! session to it (`nas_target`, `nas_portal`, `nas_chap_user`,
+//! `nas_chap_secret_file`).
 
 use crate::parse_size;
 use nasdisk_engine::IoMode;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
+
+/// How the service logs in to the NAS when Windows has no session to it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct NasLogin {
+    /// The NAS target's IQN.
+    pub target: String,
+    /// Its portal: address (or host name) and port.
+    pub address: String,
+    pub port: u16,
+    /// One-way CHAP: our CHAP name, and the file holding the target's
+    /// secret.
+    pub chap: Option<(String, PathBuf)>,
+}
 
 /// Where the NAS volume is.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -31,6 +48,8 @@ pub struct Config {
     pub cache_path: PathBuf,
     /// Size for `cache-create`.
     pub cache_size: Option<u64>,
+    /// Write log size for `cache-create`: 0 makes a write-through cache.
+    pub log_size: u64,
     pub listen: SocketAddr,
     /// Short name of the disk: the target alias and the end of its IQN.
     pub name: String,
@@ -43,6 +62,8 @@ pub struct Config {
     /// Windows services whose process may also own it (when
     /// `allowed_pids` is set).
     pub allowed_services: Vec<String>,
+    /// Threads that execute reads, and as many again for the other disk
+    /// commands.
     pub workers: usize,
     /// How the NAS disk and the cache file are read and written (Windows;
     /// one file descriptor serves any number of threads elsewhere).
@@ -52,6 +73,23 @@ pub struct Config {
     /// Seconds between statistics lines; 0 turns them off.
     pub stats_interval: u64,
     pub warm_start: bool,
+    /// Write-back: data written back to the NAS is also kept in the read
+    /// cache.
+    pub cache_writes: bool,
+    /// How long a request that needs the NAS may wait for it before
+    /// Windows is told to try again (seconds; kept under Windows' 25 s
+    /// command timeout).
+    pub nas_wait: u64,
+    /// After this many seconds without the NAS, such requests fail at once.
+    pub nas_fail_fast: u64,
+    /// The NAS login the service makes when Windows has none (optional).
+    #[cfg_attr(not(windows), allow(dead_code))]
+    pub nas_login: Option<NasLogin>,
+    /// The status file `serve` and the service rewrite every second.
+    pub status_path: PathBuf,
+    /// The service's log file.
+    #[cfg_attr(not(windows), allow(dead_code))]
+    pub log_path: PathBuf,
 }
 
 fn yes_no(key: &str, v: &str) -> Result<bool, String> {
@@ -78,6 +116,7 @@ impl Config {
         let mut nas_sector = 4096u32;
         let mut cache_path = None;
         let mut cache_size = None;
+        let mut log_size = 0u64;
         let mut listen: SocketAddr = "127.0.0.1:3260".parse().unwrap();
         let mut name = "nasdisk".to_string();
         let mut iqn = None;
@@ -91,7 +130,16 @@ impl Config {
         let mut fetch_unit = 64u32 << 10;
         let mut stats_interval = 60u64;
         let mut warm_start = true;
+        let mut cache_writes = true;
         let mut listen_anywhere = false;
+        let mut nas_wait = 15u64;
+        let mut nas_fail_fast = 120u64;
+        let mut nas_target = None;
+        let mut nas_portal = None;
+        let mut nas_chap_user = None;
+        let mut nas_chap_secret_file = None;
+        let mut status_path = None;
+        let mut log_path = None;
 
         for (n, raw) in text.lines().enumerate() {
             let line = raw.split('#').next().unwrap_or("").trim();
@@ -112,6 +160,7 @@ impl Config {
                 }
                 "cache_path" => cache_path = Some(PathBuf::from(v)),
                 "cache_size" => cache_size = Some(parse_size(v).map_err(at)?),
+                "log_size" => log_size = parse_size(v).map_err(at)?,
                 "listen" => listen = v.parse().map_err(|_| at(format!("{v:?} is not an address:port")))?,
                 "listen_anywhere" => listen_anywhere = yes_no(k, v).map_err(at)?,
                 "name" => {
@@ -156,13 +205,36 @@ impl Config {
                 }
                 "stats_interval" => stats_interval = number(k, v).map_err(at)?,
                 "warm_start" => warm_start = yes_no(k, v).map_err(at)?,
+                "cache_writes" => cache_writes = yes_no(k, v).map_err(at)?,
+                "nas_wait" => {
+                    nas_wait = number(k, v).map_err(at)?;
+                    if !(1..=20).contains(&nas_wait) {
+                        return Err(at(
+                            "nas_wait must be 1 to 20 seconds (Windows gives up on a command after 25)".into()
+                        ));
+                    }
+                }
+                "nas_fail_fast" => nas_fail_fast = number(k, v).map_err(at)?,
+                "nas_target" => nas_target = Some(v.to_string()),
+                "nas_portal" => nas_portal = Some(portal(v).map_err(at)?),
+                "nas_chap_user" => nas_chap_user = Some(v.to_string()),
+                "nas_chap_secret_file" => nas_chap_secret_file = Some(PathBuf::from(v)),
+                "status_path" => status_path = Some(PathBuf::from(v)),
+                "log_path" => log_path = Some(PathBuf::from(v)),
                 _ => return Err(at(format!("unknown setting {k:?}"))),
             }
         }
 
+        // Relative paths are relative to the configuration file's folder,
+        // not to where the program runs (the service runs in System32).
+        let dir = file.parent().unwrap_or(Path::new(""));
+        let resolve = |p: PathBuf| if p.is_relative() { dir.join(p) } else { p };
+        let (cache_path, chap_secret_file) = (cache_path.map(resolve), chap_secret_file.map(resolve));
+        let (status_path, log_path) = (status_path.map(resolve), log_path.map(resolve));
+        let nas_chap_secret_file = nas_chap_secret_file.map(resolve);
         let nas = match (nas_serial, nas_path) {
             (Some(s), None) => NasSource::Serial(s),
-            (None, Some(p)) => NasSource::Path { path: p, sector: nas_sector },
+            (None, Some(p)) => NasSource::Path { path: resolve(p), sector: nas_sector },
             (None, None) => return Err("set nas_serial (or nas_path)".into()),
             (Some(_), Some(_)) => return Err("set only one of nas_serial and nas_path".into()),
         };
@@ -186,11 +258,27 @@ impl Config {
             return Err("handles must be between 1 and 64".into());
         }
         let iqn = iqn.unwrap_or_else(|| format!("iqn.2026-12.local.nasdisk:{name}"));
+        let chap = match (nas_chap_user, nas_chap_secret_file) {
+            (Some(u), Some(f)) => Some((u, f)),
+            (None, None) => None,
+            _ => return Err("set both nas_chap_user and nas_chap_secret_file, or neither".into()),
+        };
+        let nas_login = match (nas_target, nas_portal) {
+            (Some(target), Some((address, port))) => Some(NasLogin { target, address, port, chap }),
+            (None, None) if chap.is_none() => None,
+            (None, _) => return Err("nas_portal and nas_chap_* need nas_target".into()),
+            (Some(_), None) => return Err("nas_target needs nas_portal".into()),
+        };
+        // Beside the configuration file by default.
+        let beside = |ext: &str| file.with_file_name(format!("{name}.{ext}"));
+        let status_path = status_path.unwrap_or_else(|| beside("status"));
+        let log_path = log_path.unwrap_or_else(|| beside("log"));
         Ok(Config {
             file: file.to_path_buf(),
             nas,
             cache_path: cache_path.ok_or("set cache_path")?,
             cache_size,
+            log_size,
             listen,
             name,
             iqn,
@@ -203,8 +291,41 @@ impl Config {
             fetch_unit,
             stats_interval,
             warm_start,
+            cache_writes,
+            nas_wait,
+            nas_fail_fast,
+            nas_login,
+            status_path,
+            log_path,
         })
     }
+}
+
+/// `address[:port]`, the port 3260 by default; an IPv6 address goes in
+/// brackets when a port follows.
+fn portal(v: &str) -> Result<(String, u16), String> {
+    let bad = || format!("{v:?} is not address[:port]");
+    let (host, port) = if let Some(rest) = v.strip_prefix('[') {
+        let (h, after) = rest.split_once(']').ok_or_else(bad)?;
+        match after.strip_prefix(':') {
+            Some(p) => (h, Some(p)),
+            None if after.is_empty() => (h, None),
+            None => return Err(bad()),
+        }
+    } else {
+        match v.rsplit_once(':') {
+            Some((h, p)) if !h.contains(':') => (h, Some(p)),
+            _ => (v, None),
+        }
+    };
+    let port = match port {
+        Some(p) => p.parse::<u16>().ok().filter(|&p| p > 0).ok_or_else(bad)?,
+        None => 3260,
+    };
+    if host.is_empty() || host.contains(char::is_whitespace) {
+        return Err(bad());
+    }
+    Ok((host.to_string(), port))
 }
 
 /// Reads a CHAP secret: the file's text without surrounding whitespace,
@@ -240,8 +361,9 @@ mod tests {
         assert_eq!(c.allowed_services, if cfg!(windows) { vec!["MSiSCSI".to_string()] } else { vec![] });
         assert_eq!(c.io, IoMode::Overlapped);
         assert_eq!(c.fetch_unit, 128 << 10);
-        assert!(!c.warm_start);
+        assert!(!c.warm_start && c.cache_writes);
         assert_eq!(c.listen.to_string(), "127.0.0.1:3260");
+        assert!(!parse("nas_serial = a\ncache_path = x\ncache_writes = no").unwrap().cache_writes);
     }
 
     #[test]
@@ -265,5 +387,52 @@ mod tests {
         assert!(parse("nas_serial = a\ncache_path = x\nhandles = 4").unwrap_err().contains("only with io = handles"));
         assert!(parse("nas_serial = a\ncache_path = x\nio = handles\nhandles = 65").is_err());
         assert!(parse("nas_serial = a\ncache_path = x\nio = async").unwrap_err().contains("io must be"));
+        let c = parse("nas_serial = a\ncache_path = x\nnas_wait = 10\nnas_fail_fast = 300").unwrap();
+        assert_eq!((c.nas_wait, c.nas_fail_fast), (10, 300));
+        assert!(parse("nas_serial = a\ncache_path = x\nnas_wait = 30").unwrap_err().contains("25"));
+        assert!(parse("nas_serial = a\ncache_path = x\nnas_wait = 0").is_err());
+    }
+
+    #[test]
+    fn nas_login_and_paths() {
+        let base = "nas_serial = a\ncache_path = x\nname = trial\n";
+        let c = Config::parse(base, Path::new("/etc/nasdisk/trial.conf")).unwrap();
+        assert_eq!(c.nas_login, None);
+        assert_eq!(c.status_path, PathBuf::from("/etc/nasdisk/trial.status"));
+        assert_eq!(c.log_path, PathBuf::from("/etc/nasdisk/trial.log"));
+        // Relative paths are taken from the configuration file's folder.
+        assert_eq!(c.cache_path, PathBuf::from("/etc/nasdisk/x"));
+        let c = Config::parse(
+            "nas_path = img/nas.img\ncache_path = /var/c.bin\nchap_secret_file = s.txt\nlog_path = l.log",
+            Path::new("/etc/nasdisk/t.conf"),
+        )
+        .unwrap();
+        assert_eq!(c.nas, NasSource::Path { path: "/etc/nasdisk/img/nas.img".into(), sector: 4096 });
+        assert_eq!(c.cache_path, PathBuf::from("/var/c.bin"));
+        assert_eq!(c.chap_secret_file, Some(PathBuf::from("/etc/nasdisk/s.txt")));
+        assert_eq!(c.log_path, PathBuf::from("/etc/nasdisk/l.log"));
+        let c = parse(&format!(
+            "{base}nas_target = iqn.2005-10.org.freenas.ctl:x\nnas_portal = 10.0.0.6\nnas_chap_user = beast\n\
+             nas_chap_secret_file = s.txt\nstatus_path = st\nlog_path = lg"
+        ))
+        .unwrap();
+        let l = c.nas_login.unwrap();
+        assert_eq!(
+            (l.target.as_str(), l.address.as_str(), l.port),
+            ("iqn.2005-10.org.freenas.ctl:x", "10.0.0.6", 3260)
+        );
+        assert_eq!(l.chap, Some(("beast".to_string(), PathBuf::from("s.txt"))));
+        assert_eq!((c.status_path, c.log_path), (PathBuf::from("st"), PathBuf::from("lg")));
+        let l = parse(&format!("{base}nas_target = t\nnas_portal = nas.lan:3261")).unwrap().nas_login.unwrap();
+        assert_eq!((l.address.as_str(), l.port, l.chap), ("nas.lan", 3261, None));
+        let l = parse(&format!("{base}nas_target = t\nnas_portal = [fd00::6]:3262")).unwrap().nas_login.unwrap();
+        assert_eq!((l.address.as_str(), l.port), ("fd00::6", 3262));
+        let l = parse(&format!("{base}nas_target = t\nnas_portal = fd00::6")).unwrap().nas_login.unwrap();
+        assert_eq!((l.address.as_str(), l.port), ("fd00::6", 3260));
+        assert!(parse(&format!("{base}nas_target = t")).unwrap_err().contains("nas_portal"));
+        assert!(parse(&format!("{base}nas_portal = 10.0.0.6")).unwrap_err().contains("nas_target"));
+        assert!(parse(&format!("{base}nas_target = t\nnas_portal = 10.0.0.6\nnas_chap_user = b")).is_err());
+        assert!(parse(&format!("{base}nas_target = t\nnas_portal = 10.0.0.6:0")).is_err());
+        assert!(parse(&format!("{base}nas_target = t\nnas_portal = 10.0.0.6:x")).is_err());
     }
 }

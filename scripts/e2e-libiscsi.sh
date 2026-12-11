@@ -2,8 +2,9 @@
 # Runs the libiscsi compliance suites for the SCSI commands Windows uses
 # against `nasdisk serve`, with a file as the NAS volume and CHAP on.
 # Needs the libiscsi tools (Debian/Ubuntu: apt install libiscsi-bin).
+# LOG_SIZE=64M runs them against a write-back cache.
 #
-#   scripts/e2e-libiscsi.sh [path/to/nasdisk]
+#   [LOG_SIZE=64M] scripts/e2e-libiscsi.sh [path/to/nasdisk]
 set -eu
 
 BIN=${1:-target/debug/nasdisk}
@@ -14,12 +15,16 @@ DIR=$(mktemp -d)
 PORT=$((20000 + $$ % 20000))
 trap 'kill "$PID" 2>/dev/null || true; rm -rf "$DIR"' EXIT INT TERM
 
+LOG_SIZE=${LOG_SIZE:-0}
+CACHE_SIZE=64M
+[ "$LOG_SIZE" = 0 ] || CACHE_SIZE=160M
 truncate -s 65M "$DIR/nas.img"
 cat > "$DIR/nasdisk.conf" <<CONF
 nas_path = $DIR/nas.img
 nas_sector = 4096
 cache_path = $DIR/cache.bin
-cache_size = 64M
+cache_size = $CACHE_SIZE
+log_size = $LOG_SIZE
 listen = 127.0.0.1:$PORT
 allowed_pids = any
 chap_secret_file = $DIR/chap.txt

@@ -6,8 +6,9 @@ use iscsi_target::{text, BlockDevice, Target, TargetConfig};
 use std::collections::HashMap;
 use std::io::{self, Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
-use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Condvar, Mutex};
+use std::time::{Duration, Instant};
 
 const IQN: &str = "iqn.2026-12.test.nasdisk:protocol";
 const BS: usize = 512;
@@ -56,6 +57,101 @@ fn start_target_with(setup: impl FnOnce(&mut TargetConfig)) -> SocketAddr {
     let mut cfg = TargetConfig::new(IQN, "TESTSERIAL0001");
     setup(&mut cfg);
     let target = Target::new(cfg, Arc::new(MemDisk(Mutex::new(vec![0; 8 << 20]))));
+    std::thread::spawn(move || iscsi_target::serve(listener, target));
+    addr
+}
+
+/// A disk whose reads wait while they are held, as reads wait for a NAS
+/// that does not answer, and whose writes wait while those are held, as
+/// writes wait for room in a full write log.
+struct HeldDisk {
+    mem: MemDisk,
+    /// (reads held, writes held)
+    held: Mutex<(bool, bool)>,
+    released: Condvar,
+    waiting: AtomicUsize,
+    writes_waiting: AtomicUsize,
+}
+
+impl HeldDisk {
+    fn new() -> Arc<HeldDisk> {
+        Arc::new(HeldDisk {
+            mem: MemDisk(Mutex::new(vec![0; 1 << 20])),
+            held: Mutex::new((false, false)),
+            released: Condvar::new(),
+            waiting: AtomicUsize::new(0),
+            writes_waiting: AtomicUsize::new(0),
+        })
+    }
+
+    fn hold(&self, on: bool) {
+        self.held.lock().unwrap().0 = on;
+        self.released.notify_all();
+    }
+
+    fn hold_writes(&self, on: bool) {
+        self.held.lock().unwrap().1 = on;
+        self.released.notify_all();
+    }
+
+    /// Waits until `n` reads are held.
+    fn wait_held(&self, n: usize) {
+        Self::wait_for(&self.waiting, n, "the reads never reached the disk");
+    }
+
+    /// Waits until `n` writes are held.
+    fn wait_writes_held(&self, n: usize) {
+        Self::wait_for(&self.writes_waiting, n, "the writes never reached the disk");
+    }
+
+    fn wait_for(count: &AtomicUsize, n: usize, what: &str) {
+        let t0 = Instant::now();
+        while count.load(Ordering::SeqCst) < n {
+            assert!(t0.elapsed() < Duration::from_secs(5), "{what}");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    }
+
+    /// Waits while `held` picks a set flag.
+    fn wait_released(&self, held: impl Fn(&(bool, bool)) -> bool, count: &AtomicUsize) {
+        let mut h = self.held.lock().unwrap();
+        count.fetch_add(1, Ordering::SeqCst);
+        while held(&h) {
+            h = self.released.wait(h).unwrap();
+        }
+        count.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+impl BlockDevice for HeldDisk {
+    fn block_size(&self) -> u32 {
+        self.mem.block_size()
+    }
+    fn num_blocks(&self) -> u64 {
+        self.mem.num_blocks()
+    }
+    fn read(&self, lba: u64, buf: &mut [u8]) -> io::Result<()> {
+        self.wait_released(|h| h.0, &self.waiting);
+        self.mem.read(lba, buf)
+    }
+    fn write(&self, lba: u64, buf: &[u8], fua: bool) -> io::Result<()> {
+        self.wait_released(|h| h.1, &self.writes_waiting);
+        self.mem.write(lba, buf, fua)
+    }
+    fn flush(&self) -> io::Result<()> {
+        Ok(())
+    }
+    fn unmap(&self, lba: u64, blocks: u64) -> io::Result<()> {
+        self.mem.unmap(lba, blocks)
+    }
+}
+
+fn start_target_on(dev: Arc<dyn BlockDevice>) -> SocketAddr {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let mut cfg = TargetConfig::new(IQN, "TESTSERIAL0001");
+    cfg.workers = 8;
+    let target = Target::new(cfg, dev);
     std::thread::spawn(move || iscsi_target::serve(listener, target));
     addr
 }
@@ -269,22 +365,35 @@ impl Initiator {
         self.send(&b, data);
     }
 
-    /// ABORT TASK for `rtt`, sent as an immediate request.
-    fn abort_task(&mut self, rtt: u32, ref_cmd_sn: u32) -> u8 {
+    /// Sends task management function `function` (for `rtt`, if it names
+    /// a task) as an immediate request; returns its ITT.
+    fn send_tmf(&mut self, function: u8, rtt: u32, ref_cmd_sn: u32) -> u32 {
         let itt = self.itt();
         let mut b = [0u8; 48];
         b[0] = 0x42;
-        b[1] = 0x80 | 1;
+        b[1] = 0x80 | function;
         put32(&mut b, 16, itt);
         put32(&mut b, 20, rtt);
         put32(&mut b, 24, self.cmd_sn);
         put32(&mut b, 28, self.exp_stat_sn);
         put32(&mut b, 32, ref_cmd_sn);
         self.send(&b, &[]);
+        itt
+    }
+
+    /// Waits for the task management response of `itt`; returns its
+    /// response code.
+    fn tmf_response(&mut self, itt: u32) -> u8 {
         let r = self.recv().unwrap();
         assert_eq!(r.opcode(), 0x22, "task management response");
         assert_eq!(r.itt(), itt);
         r.bhs[2]
+    }
+
+    /// ABORT TASK for `rtt`, sent as an immediate request.
+    fn abort_task(&mut self, rtt: u32, ref_cmd_sn: u32) -> u8 {
+        let itt = self.send_tmf(1, rtt, ref_cmd_sn);
+        self.tmf_response(itt)
     }
 
     /// Waits for the SCSI Response of `itt`; returns (status, sense data).
@@ -433,6 +542,72 @@ fn abort_task_for_finished_and_waiting_commands() {
         ini.data_out(write, r2t.u32_at(20), 0, 0, &pattern(8 * BS, 1), true);
         assert_eq!(ini.test_unit_ready(), 0);
         assert_eq!(ini.read10(30, 8), vec![0u8; 8 * BS]);
+    }
+}
+
+#[test]
+fn aborting_running_commands_does_not_stall_the_connection() {
+    let disk = HeldDisk::new();
+    let addr = start_target_on(disk.clone());
+    let mut ini = Initiator::login(addr, &[]);
+    let read_cdb = [0x28, 0, 0, 0, 0, 0, 0, 0, 8, 0];
+    let len = (8 * BS) as u32;
+    // ABORT TASK for a read that waits for the disk.
+    disk.hold(true);
+    let read_sn = ini.cmd_sn;
+    let read = ini.command(&read_cdb, 0x80 | 0x40, len, &[]);
+    disk.wait_held(1);
+    let tmf = ini.send_tmf(1, read, read_sn);
+    // The connection reads on and answers meanwhile.
+    assert_eq!(ini.test_unit_ready(), 0);
+    disk.hold(false);
+    assert_eq!(ini.tmf_response(tmf), 0);
+    // The aborted read gets no response: the next one is the TUR's.
+    assert_eq!(ini.test_unit_ready(), 0);
+    // LOGICAL UNIT RESET with two reads waiting: answered once both end.
+    disk.hold(true);
+    ini.command(&read_cdb, 0x80 | 0x40, len, &[]);
+    ini.command(&read_cdb, 0x80 | 0x40, len, &[]);
+    disk.wait_held(2);
+    let tmf = ini.send_tmf(5, 0, 0);
+    assert_eq!(ini.test_unit_ready(), 0);
+    disk.hold(false);
+    assert_eq!(ini.tmf_response(tmf), 0);
+    assert_eq!(ini.test_unit_ready(), 0);
+    assert_eq!(ini.read10(0, 8), vec![0u8; 8 * BS]);
+}
+
+#[test]
+fn reads_do_not_wait_behind_writes_that_wait_for_the_disk() {
+    let disk = HeldDisk::new();
+    let addr = start_target_on(disk.clone());
+    let mut ini = Initiator::login(addr, &[("InitialR2T", "No"), ("ImmediateData", "Yes")]);
+    let data = pattern(8 * BS, 7);
+    // More writes than there are workers wait for the disk, as writes wait
+    // when the write log is full.
+    disk.hold_writes(true);
+    let writes: Vec<u32> =
+        (0..12u32).map(|i| ini.command(&write10_cdb(i * 8, 8), 0x80 | 0x20, data.len() as u32, &data)).collect();
+    disk.wait_writes_held(8);
+    // Reads, and a VERIFY, are answered meanwhile.
+    for _ in 0..3 {
+        assert_eq!(ini.read10(512, 8), vec![0u8; 8 * BS]);
+    }
+    let verify = ini.command(&[0x2f, 0, 0, 0, 2, 0, 0, 0, 8, 0], 0x80, 0, &[]);
+    assert_eq!(ini.response(verify).0, 0, "VERIFY without data to compare");
+    // Once the disk takes them, every write completes, in any order.
+    disk.hold_writes(false);
+    let mut done = Vec::new();
+    for _ in 0..writes.len() {
+        let r = ini.recv().unwrap();
+        assert_eq!(r.opcode(), 0x21, "SCSI response");
+        assert_eq!(r.bhs[3], 0, "write status");
+        done.push(r.itt());
+    }
+    done.sort_unstable();
+    assert_eq!(done, writes);
+    for i in 0..12u32 {
+        assert_eq!(ini.read10(i * 8, 8), data);
     }
 }
 

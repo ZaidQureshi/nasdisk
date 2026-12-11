@@ -15,7 +15,7 @@ use std::net::{Shutdown, SocketAddr, TcpStream};
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
-use std::sync::{Arc, Condvar, Mutex};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 /// Login PDUs may carry at most 8192 bytes (RFC 7143, 6.1); allow more.
@@ -98,12 +98,68 @@ impl Seq {
     }
 }
 
-/// Commands running on the worker pool, by ITT. The flag is set when a task
-/// management function aborts the command: its response is then dropped.
+/// Commands running on the worker pool, and task management responses
+/// that wait for some of them to finish.
 #[derive(Default)]
 struct Running {
-    tasks: Mutex<HashMap<u32, bool>>,
-    finished: Condvar,
+    tasks: Mutex<Tasks>,
+}
+
+#[derive(Default)]
+struct Tasks {
+    /// Commands on the pool by ITT. The flag is set when a task management
+    /// function aborts the command: its response is then dropped.
+    running: HashMap<u32, bool>,
+    /// Task management responses that go out once the commands they
+    /// aborted have finished.
+    deferred: Vec<Deferred>,
+}
+
+/// A task management response waiting for aborted commands.
+struct Deferred {
+    itt: u32,
+    response: u8,
+    close: bool,
+    /// The aborted commands still running.
+    left: Vec<u32>,
+}
+
+impl Tasks {
+    /// Marks the running commands among `itts` aborted. If any of them is
+    /// still running, the response `tmf` is kept until they have all
+    /// finished and true is returned; the connection reads on meanwhile.
+    fn abort(&mut self, itts: impl IntoIterator<Item = u32>, tmf: (u32, u8, bool)) -> bool {
+        let mut left = Vec::new();
+        for itt in itts {
+            if let Some(aborted) = self.running.get_mut(&itt) {
+                *aborted = true;
+                left.push(itt);
+            }
+        }
+        if left.is_empty() {
+            return false;
+        }
+        let (itt, response, close) = tmf;
+        self.deferred.push(Deferred { itt, response, close, left });
+        true
+    }
+
+    /// Forgets a finished command; returns whether it was aborted, and the
+    /// task management responses that were waiting only for it.
+    fn finished(&mut self, itt: u32) -> (bool, Vec<Out>) {
+        let aborted = self.running.remove(&itt).unwrap_or(false);
+        let mut ready = Vec::new();
+        if aborted {
+            self.deferred.retain_mut(|d| {
+                d.left.retain(|&i| i != itt);
+                if d.left.is_empty() {
+                    ready.push(Out::Tmf { itt: d.itt, response: d.response, close: d.close });
+                }
+                !d.left.is_empty()
+            });
+        }
+        (aborted, ready)
+    }
 }
 
 /// Something for the writer to send.
@@ -720,7 +776,7 @@ impl Ffp {
             self.reject(reject::PROTOCOL_ERROR, bhs);
             return Ok(());
         }
-        if self.pending.contains_key(&itt) || self.running.tasks.lock().unwrap().contains_key(&itt) {
+        if self.pending.contains_key(&itt) || self.running.tasks.lock().unwrap().running.contains_key(&itt) {
             // ITTs must be unique among the tasks in flight.
             pdu::skip_data(rd, imm)?;
             return Err(protocol_error(format!("ITT {:#x} is already in use", itt)));
@@ -884,8 +940,8 @@ impl Ffp {
     }
 
     /// Runs a command whose Data-Out (if any) is complete and queues its
-    /// response. Media commands go to the worker pool; the rest, which only
-    /// touch memory, run here.
+    /// response. Media commands go to the worker pools (reads to their own);
+    /// the rest, which only touch memory, run here.
     #[allow(clippy::too_many_arguments)]
     fn complete(
         &mut self,
@@ -903,11 +959,13 @@ impl Ffp {
             self.send(out);
             return;
         }
-        self.running.tasks.lock().unwrap().insert(itt, false);
+        self.running.tasks.lock().unwrap().running.insert(itt, false);
         self.seq.running.fetch_add(1, Ordering::AcqRel);
         let (target, pool, running, seq, tx, cdb) =
             (self.target.clone(), self.pool.clone(), self.running.clone(), self.seq.clone(), self.tx.clone(), *cdb);
-        let workers = self.target.workers.as_ref().expect("checked above");
+        let reads = reads_medium(cdb[0]);
+        let workers = if reads { &self.target.readers } else { &self.target.workers };
+        let workers = workers.as_ref().expect("checked above");
         let handed = Instant::now();
         workers.spawn(move || {
             let started = Instant::now();
@@ -927,17 +985,21 @@ impl Ffp {
                     });
             pool.put(dout);
             let c = &target.counters;
+            let queued = nanos(started - handed);
             c.commands.fetch_add(1, Ordering::Relaxed);
-            c.queued_ns.fetch_add(nanos(started - handed), Ordering::Relaxed);
+            c.queued_ns.fetch_add(queued, Ordering::Relaxed);
             c.command_ns.fetch_add(nanos(handed.elapsed()), Ordering::Relaxed);
+            if reads {
+                c.reads.fetch_add(1, Ordering::Relaxed);
+                c.read_queued_ns.fetch_add(queued, Ordering::Relaxed);
+            }
             // Forget the task before its response goes out, so the initiator
             // may reuse the ITT as soon as it sees the response.
-            let aborted = {
+            let (aborted, ready) = {
                 let mut tasks = running.tasks.lock().unwrap();
-                let aborted = tasks.remove(&itt).unwrap_or(false);
+                let r = tasks.finished(itt);
                 seq.running.fetch_sub(1, Ordering::AcqRel);
-                running.finished.notify_all();
-                aborted
+                r
             };
             if aborted {
                 if let Out::Scsi { data, .. } = out {
@@ -945,6 +1007,9 @@ impl Ffp {
                 }
             } else {
                 let _ = tx.send(out);
+            }
+            for tmf in ready {
+                let _ = tx.send(tmf);
             }
         });
     }
@@ -1006,50 +1071,46 @@ impl Ffp {
         }
         let function = bhs.flags() & 0x7f;
         let lun_ok = pdu::decode_lun(bhs.lun()) == Some(0);
-        let mut close = false;
-        let response = match function {
-            1 => self.abort_task(bhs),
+        let itt = bhs.itt();
+        // A response that waits for aborted commands is sent by the worker
+        // that finishes the last of them.
+        let (response, close, deferred) = match function {
+            1 => match self.abort_task(bhs) {
+                Some(r) => (r, false, false),
+                None => (0, false, true),
+            },
             // ABORT TASK SET, CLEAR TASK SET, LOGICAL UNIT RESET.
-            2 | 4 | 5 if !lun_ok => 2,
-            2 | 4 | 5 | 6 => {
-                self.abort_all();
-                0
-            }
-            7 => {
-                // TARGET COLD RESET: like a warm reset, then the connection
-                // closes after the response.
-                self.abort_all();
-                close = true;
-                0
-            }
-            8 => 4, // task reassignment needs ErrorRecoveryLevel 2
-            _ => 5, // CLEAR ACA (no ACA support) and anything unknown
+            2 | 4 | 5 if !lun_ok => (2, false, false),
+            2 | 4 | 5 | 6 => (0, false, self.abort_all(itt, false)),
+            // TARGET COLD RESET: like a warm reset, then the connection
+            // closes after the response.
+            7 => (0, true, self.abort_all(itt, true)),
+            8 => (4, false, false), // task reassignment needs ErrorRecoveryLevel 2
+            _ => (5, false, false), // CLEAR ACA (no ACA support) and anything unknown
         };
-        info!("task management function {} -> response {}", function, response);
-        self.send(Out::Tmf { itt: bhs.itt(), response, close });
+        if deferred {
+            info!("task management function {}: response once the commands it aborted have finished", function);
+        } else {
+            info!("task management function {} -> response {}", function, response);
+            self.send(Out::Tmf { itt, response, close });
+        }
         Ok(())
     }
 
     /// ABORT TASK (RFC 7143, 11.5.1). Commands run to completion as they
-    /// arrive, so only writes still waiting for Data-Out can be aborted; an
-    /// aborted task gets no SCSI Response.
-    fn abort_task(&mut self, bhs: &Bhs) -> u8 {
+    /// arrive, so only writes still waiting for Data-Out can be stopped; an
+    /// aborted task gets no SCSI Response. Returns the response, or `None`
+    /// if it waits for the task to finish.
+    fn abort_task(&mut self, bhs: &Bhs) -> Option<u8> {
         let rtt = bhs.u32_at(20);
         if let Some(p) = self.pending.remove(&rtt) {
             self.pool.put(p.buf);
-            return 0;
+            return Some(0);
         }
-        {
-            // Running on the pool: it cannot be stopped, but its response
-            // can be dropped. Answer once it has finished.
-            let mut tasks = self.running.tasks.lock().unwrap();
-            if let Some(aborted) = tasks.get_mut(&rtt) {
-                *aborted = true;
-                while tasks.contains_key(&rtt) {
-                    tasks = self.running.finished.wait(tasks).unwrap();
-                }
-                return 0;
-            }
+        // Running on the pool: it cannot be stopped, but its response can be
+        // dropped. Answer once it has finished.
+        if self.running.tasks.lock().unwrap().abort([rtt], (bhs.itt(), 0, false)) {
+            return None;
         }
         // No such task. If its CmdSN is in the window and below this
         // request's, the command never arrived: count it as received and
@@ -1062,21 +1123,21 @@ impl Ffp {
             if ref_cmd_sn == exp {
                 self.seq.exp_cmd_sn.store(exp.wrapping_add(1), Ordering::Release);
             }
-            0
+            Some(0)
         } else {
-            1
+            Some(1)
         }
     }
 
-    fn abort_all(&mut self) {
+    /// Aborts every task. Returns true if the response to the request
+    /// `itt` waits for commands still running.
+    fn abort_all(&mut self, itt: u32, close: bool) -> bool {
         for (_, p) in self.pending.drain() {
             self.pool.put(p.buf);
         }
         let mut tasks = self.running.tasks.lock().unwrap();
-        tasks.values_mut().for_each(|aborted| *aborted = true);
-        while !tasks.is_empty() {
-            tasks = self.running.finished.wait(tasks).unwrap();
-        }
+        let running: Vec<u32> = tasks.running.keys().copied().collect();
+        tasks.abort(running, (itt, 0, close))
     }
 
     /// Returns true when the logout was accepted and the connection closes.
@@ -1093,7 +1154,18 @@ impl Ffp {
     }
 }
 
-/// Commands that may block on the device run on the worker pool.
+/// The media commands that only read. They run on workers of their own, so
+/// that a read never waits behind writes that wait for the device (a full
+/// write log holds writes for seconds).
+fn reads_medium(opcode: u8) -> bool {
+    matches!(
+        opcode,
+        0x08 | 0x28 | 0xa8 | 0x88 // READ
+            | 0x2f | 0xaf | 0x8f // VERIFY
+    )
+}
+
+/// Commands that may block on the device run on the worker pools.
 fn runs_on_pool(opcode: u8) -> bool {
     matches!(
         opcode,

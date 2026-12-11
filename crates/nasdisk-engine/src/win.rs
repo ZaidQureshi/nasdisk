@@ -1,6 +1,7 @@
 //! Windows specifics: finding the NAS disk among the physical disks, keeping
 //! it offline, and opening it and the cache file for parallel unbuffered
-//! I/O.
+//! I/O; and, for the service, logging the iSCSI initiator in and out and
+//! dismounting the volumes of a disk.
 //!
 //! The NAS volume is an iSCSI disk that Windows sees as an ordinary physical
 //! disk. nasdisk reads and writes it raw, so it must stay offline: then
@@ -43,6 +44,9 @@ const IOCTL_STORAGE_MANAGE_DATA_SET_ATTRIBUTES: u32 = 0x002d_9404;
 const IOCTL_DISK_GET_DRIVE_GEOMETRY_EX: u32 = 0x0007_00a0;
 const IOCTL_DISK_GET_DISK_ATTRIBUTES: u32 = 0x0007_00f0;
 const IOCTL_DISK_SET_DISK_ATTRIBUTES: u32 = 0x0007_c0f4;
+const IOCTL_VOLUME_GET_VOLUME_DISK_EXTENTS: u32 = 0x0056_0000;
+const FSCTL_LOCK_VOLUME: u32 = 0x0009_0018;
+const FSCTL_DISMOUNT_VOLUME: u32 = 0x0009_0020;
 const STORAGE_DEVICE_PROPERTY: u32 = 0;
 const PROPERTY_STANDARD_QUERY: u32 = 0;
 const DISK_ATTRIBUTE_OFFLINE: u64 = 0x1;
@@ -124,6 +128,9 @@ extern "system" {
     fn GetCurrentProcess() -> *mut c_void;
     fn CloseHandle(handle: *mut c_void) -> i32;
     fn LocalFree(mem: *mut c_void) -> *mut c_void;
+    fn FindFirstVolumeW(name: *mut u16, len: u32) -> *mut c_void;
+    fn FindNextVolumeW(find: *mut c_void, name: *mut u16, len: u32) -> i32;
+    fn FindVolumeClose(find: *mut c_void) -> i32;
 }
 
 #[link(name = "advapi32")]
@@ -145,6 +152,96 @@ extern "system" {
         size: *mut u32,
     ) -> i32;
 }
+
+/// ISCSI_UNIQUE_SESSION_ID (also the connection id).
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct IscsiUniqueId {
+    adapter_unique: u64,
+    adapter_specific: u64,
+}
+
+/// ISCSI_LOGIN_OPTIONS.
+#[repr(C)]
+struct LoginOptions {
+    version: u32,
+    information_specified: u32,
+    login_flags: u32,
+    auth_type: i32,
+    header_digest: i32,
+    data_digest: i32,
+    maximum_connections: u32,
+    default_time2wait: u32,
+    default_time2retain: u32,
+    username_length: u32,
+    password_length: u32,
+    username: *const u8,
+    password: *const u8,
+}
+
+/// ISCSI_TARGET_PORTALW: SymbolicName[256], Address[256], Socket.
+#[repr(C)]
+struct TargetPortal {
+    symbolic_name: [u16; 256],
+    address: [u16; 256],
+    socket: u16,
+}
+
+/// ISCSI_TARGET_PORTAL_GROUPW with one portal.
+#[repr(C)]
+struct PortalGroup {
+    count: u32,
+    portal: TargetPortal,
+}
+
+#[link(name = "iscsidsc")]
+extern "system" {
+    fn GetIScsiSessionListW(buffer_size: *mut u32, session_count: *mut u32, sessions: *mut c_void) -> u32;
+    fn GetDevicesForIScsiSessionW(session: *const IscsiUniqueId, count: *mut u32, devices: *mut c_void) -> u32;
+    fn AddIScsiStaticTargetW(
+        target: *const u16,
+        alias: *const u16,
+        flags: u32,
+        persist: u8,
+        mappings: *const c_void,
+        login: *const LoginOptions,
+        portals: *const PortalGroup,
+    ) -> u32;
+    fn LoginIScsiTargetW(
+        target: *const u16,
+        informational: u8,
+        initiator: *const u16,
+        initiator_port: u32,
+        portal: *const TargetPortal,
+        security_flags: u64,
+        mappings: *const c_void,
+        login: *const LoginOptions,
+        key_size: u32,
+        key: *const u8,
+        persistent: u8,
+        session: *mut IscsiUniqueId,
+        connection: *mut IscsiUniqueId,
+    ) -> u32;
+    fn LogoutIScsiTarget(session: *const IscsiUniqueId) -> u32;
+    fn ReportIScsiPersistentLoginsW(count: *mut u32, logins: *mut c_void, buffer_size: *mut u32) -> u32;
+}
+
+const ISCSI_ANY_INITIATOR_PORT: u32 = u32::MAX;
+const ISCSI_LOGIN_OPTIONS_USERNAME: u32 = 0x20;
+const ISCSI_LOGIN_OPTIONS_PASSWORD: u32 = 0x40;
+const ISCSI_LOGIN_OPTIONS_AUTH_TYPE: u32 = 0x80;
+const ISCSI_CHAP_AUTH_TYPE: i32 = 1;
+
+/// iSCSI initiator status codes (iscsierr.h) that callers act on.
+pub const ISDSC_TARGET_ALREADY_EXISTS: u32 = 0xEFFF_0018;
+pub const ISDSC_INVALID_SESSION_ID: u32 = 0xEFFF_001C;
+pub const ISDSC_SESSION_BUSY: u32 = 0xEFFF_001F;
+pub const ISDSC_TARGET_ALREADY_LOGGED_IN: u32 = 0xEFFF_003F;
+pub const ISDSC_DEVICE_BUSY_ON_SESSION: u32 = 0xEFFF_0040;
+
+const ERROR_INSUFFICIENT_BUFFER: u32 = 122;
+const ERROR_MORE_DATA: u32 = 234;
+const FILE_DEVICE_DISK: u32 = 7;
 
 fn wide(s: &OsStr) -> Vec<u16> {
     s.encode_wide().chain(Some(0)).collect()
@@ -349,20 +446,33 @@ fn disk_path(number: u32) -> String {
     format!(r"\\.\PhysicalDrive{number}")
 }
 
-/// Asks Windows about one physical disk. Needs no special rights.
-pub fn query_disk(number: u32) -> io::Result<DiskInfo> {
-    let f = OpenOptions::new().access_mode(0).share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE).open(disk_path(number))?;
-    let mut g = [0u8; 256];
-    ioctl(&f, IOCTL_DISK_GET_DRIVE_GEOMETRY_EX, &[], &mut g)?;
-    // DISK_GEOMETRY_EX: BytesPerSector at 20, DiskSize at 24.
-    let sector = le32(&g, 20);
-    let size = le64(&g, 24);
+/// Vendor of the disks our own iSCSI target serves (its INQUIRY data).
+pub const LOOPBACK_VENDOR: &str = "NASDISK";
 
+/// What Windows read about a disk when it arrived: vendor, product, unit
+/// serial number and bus type.
+struct Descriptor {
+    vendor: String,
+    product: String,
+    serial: String,
+    bus_type: u32,
+}
+
+fn open_query(number: u32) -> io::Result<File> {
+    OpenOptions::new().access_mode(0).share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE).open(disk_path(number))
+}
+
+/// The disk's descriptor, answered from what Windows kept when the disk
+/// arrived, without sending the disk anything. So it does not wait on a
+/// disk whose target is down, such as our own loopback disk while serve
+/// restarts: the initiator holds that disk's requests until serve is back,
+/// for up to a minute, and a serve that asked it would wait for itself.
+fn descriptor(f: &File) -> io::Result<Descriptor> {
     let mut q = [0u8; 12];
     q[0..4].copy_from_slice(&STORAGE_DEVICE_PROPERTY.to_le_bytes());
     q[4..8].copy_from_slice(&PROPERTY_STANDARD_QUERY.to_le_bytes());
     let mut d = vec![0u8; 1024];
-    let n = ioctl(&f, IOCTL_STORAGE_QUERY_PROPERTY, &q, &mut d)?;
+    let n = ioctl(f, IOCTL_STORAGE_QUERY_PROPERTY, &q, &mut d)?;
     d.truncate(n);
     // STORAGE_DEVICE_DESCRIPTOR: string offsets at 12 (vendor), 16
     // (product) and 24 (serial), bus type at 28.
@@ -379,20 +489,38 @@ pub fn query_disk(number: u32) -> io::Result<DiskInfo> {
         String::from_utf8_lossy(&raw[..end]).trim().to_string()
     };
     let bus_type = if d.len() >= 32 { le32(&d, 28) } else { 0 };
+    Ok(Descriptor { vendor: text(12), product: text(16), serial: text(24), bus_type })
+}
 
+/// The rest of what we want to know: size and sector size (the geometry,
+/// which can send the disk a READ CAPACITY), and the offline and read-only
+/// attributes.
+fn details(f: &File, number: u32, d: Descriptor) -> io::Result<DiskInfo> {
+    let mut g = [0u8; 256];
+    ioctl(f, IOCTL_DISK_GET_DRIVE_GEOMETRY_EX, &[], &mut g)?;
+    // DISK_GEOMETRY_EX: BytesPerSector at 20, DiskSize at 24.
+    let sector = le32(&g, 20);
+    let size = le64(&g, 24);
     let mut a = [0u8; 16];
-    let attrs = ioctl(&f, IOCTL_DISK_GET_DISK_ATTRIBUTES, &[], &mut a).map(|_| le64(&a, 8)).unwrap_or(0);
+    let attrs = ioctl(f, IOCTL_DISK_GET_DISK_ATTRIBUTES, &[], &mut a).map(|_| le64(&a, 8)).unwrap_or(0);
     Ok(DiskInfo {
         number,
         size,
         sector,
-        vendor: text(12),
-        product: text(16),
-        serial: text(24),
-        bus_type,
+        vendor: d.vendor,
+        product: d.product,
+        serial: d.serial,
+        bus_type: d.bus_type,
         offline: attrs & DISK_ATTRIBUTE_OFFLINE != 0,
         read_only: attrs & DISK_ATTRIBUTE_READ_ONLY != 0,
     })
+}
+
+/// Asks Windows about one physical disk. Needs no special rights.
+pub fn query_disk(number: u32) -> io::Result<DiskInfo> {
+    let f = open_query(number)?;
+    let d = descriptor(&f)?;
+    details(&f, number, d)
 }
 
 /// Every physical disk Windows can tell us about.
@@ -400,10 +528,20 @@ pub fn list_disks() -> Vec<DiskInfo> {
     (0..128).filter_map(|n| query_disk(n).ok()).collect()
 }
 
-/// The one disk with this unit serial number.
+/// The one disk with this unit serial number. Only that disk is asked
+/// anything that can reach the device, and our own loopback disks are
+/// never candidates (see [`descriptor`]).
 pub fn find_disk_by_serial(serial: &str) -> io::Result<DiskInfo> {
-    let mut found: Vec<DiskInfo> =
-        list_disks().into_iter().filter(|d| d.serial.eq_ignore_ascii_case(serial.trim())).collect();
+    let want = serial.trim();
+    let mut found = Vec::new();
+    for n in 0..128 {
+        let Ok(f) = open_query(n) else { continue };
+        let Ok(d) = descriptor(&f) else { continue };
+        if d.vendor.eq_ignore_ascii_case(LOOPBACK_VENDOR) || !d.serial.eq_ignore_ascii_case(want) {
+            continue;
+        }
+        found.push(details(&f, n, d)?);
+    }
     match found.len() {
         0 => Err(io::Error::new(io::ErrorKind::NotFound, format!("no disk has serial number {serial:?}"))),
         1 => Ok(found.pop().unwrap()),
@@ -413,9 +551,195 @@ pub fn find_disk_by_serial(serial: &str) -> io::Result<DiskInfo> {
     }
 }
 
+/// Sizes and offsets of the iscsidsc.h structures on 64-bit Windows.
+/// ISCSI_SESSION_INFOW: SessionId (16 bytes), InitiatorName,
+/// TargetNodeName and TargetName (pointers), ISID[6] at 40, TSID[2] at 46,
+/// ConnectionCount at 48, Connections (pointer) at 56.
+const SESSION_INFO_SIZE: usize = 64;
+/// ISCSI_CONNECTION_INFOW: ConnectionId (16 bytes), InitiatorAddress and
+/// TargetAddress (pointers), InitiatorSocket at 32, TargetSocket at 34,
+/// CID[2] at 36.
+const CONNECTION_INFO_SIZE: usize = 40;
+/// ISCSI_DEVICE_ON_SESSIONW: InitiatorName[256] and TargetName[224]
+/// (UTF-16), SCSI_ADDRESS at 960, the interface GUID at 968,
+/// DeviceInterfaceName[260] at 984, LegacyName[260] at 1504,
+/// STORAGE_DEVICE_NUMBER (type, number, partition) at 2024 and
+/// DeviceInstance at 2036.
+const DEVICE_ON_SESSION_SIZE: usize = 2040;
+const DEVICE_LEGACY_NAME: usize = 1504;
+const DEVICE_NUMBER: usize = 2024;
+
+/// PERSISTENT_ISCSI_LOGIN_INFOW, of which only the target's name (the
+/// first field) is read.
+#[repr(C)]
+#[allow(dead_code)]
+struct PersistentLoginInfo {
+    target_name: [u16; 224],
+    informational: u8,
+    initiator_instance: [u16; 256],
+    initiator_port: u32,
+    portal: TargetPortal,
+    security_flags: u64,
+    mappings: *const c_void,
+    login: LoginOptions,
+}
+const PERSISTENT_LOGIN_SIZE: usize = std::mem::size_of::<PersistentLoginInfo>();
+const _: () = assert!(PERSISTENT_LOGIN_SIZE == 2080);
+
+/// A buffer the iSCSI API fills, aligned for the structures it writes.
+struct ApiBuf(Vec<u64>);
+
+impl ApiBuf {
+    fn new(bytes: usize) -> ApiBuf {
+        ApiBuf(vec![0u64; bytes.div_ceil(8)])
+    }
+    fn len(&self) -> usize {
+        self.0.len() * 8
+    }
+    fn ptr(&mut self) -> *mut c_void {
+        self.0.as_mut_ptr().cast()
+    }
+    fn bytes(&self) -> &[u8] {
+        // SAFETY: a u64 slice viewed as the bytes it holds.
+        unsafe { std::slice::from_raw_parts(self.0.as_ptr().cast::<u8>(), self.len()) }
+    }
+    /// The offset in the buffer of a pointer the API stored in it.
+    fn offset_of(&self, ptr: u64) -> Option<usize> {
+        let base = self.0.as_ptr() as u64;
+        (ptr >= base && ptr < base + self.len() as u64).then(|| (ptr - base) as usize)
+    }
+    /// The NUL-terminated UTF-16 string at a pointer stored in the buffer.
+    fn string_at(&self, ptr: u64) -> String {
+        let Some(off) = self.offset_of(ptr) else { return String::new() };
+        utf16_until_nul(&self.bytes()[off..])
+    }
+}
+
+fn utf16_until_nul(b: &[u8]) -> String {
+    let units: Vec<u16> = b.chunks_exact(2).map(|c| u16::from_le_bytes([c[0], c[1]])).take_while(|&u| u != 0).collect();
+    String::from_utf16_lossy(&units)
+}
+
+/// What identifies the iSCSI login that reaches physical disk `number`:
+/// the session's id and TSIH, and each connection's id, CID and local
+/// port. After the target restarts, the initiator logs in again, and the
+/// new login differs in at least one of them. `None` if the disk is not on
+/// an iSCSI session of the Microsoft initiator.
+pub fn iscsi_connection(number: u32) -> io::Result<Option<String>> {
+    let (buf, count) = session_list()?;
+    let b = buf.bytes();
+    let path = disk_path(number);
+    for i in 0..count as usize {
+        let at = i * SESSION_INFO_SIZE;
+        if at + SESSION_INFO_SIZE > b.len() {
+            break;
+        }
+        let id = IscsiUniqueId { adapter_unique: le64(b, at), adapter_specific: le64(b, at + 8) };
+        if !session_has_disk(&id, number, &path)? {
+            continue;
+        }
+        let tsih = u16::from_be_bytes([b[at + 46], b[at + 47]]);
+        let mut s = format!("session {:x}-{:x} TSIH {tsih}", id.adapter_unique, id.adapter_specific);
+        let conns = le32(b, at + 48) as usize;
+        let Some(first) = buf.offset_of(le64(b, at + 56)) else { return Ok(Some(s)) };
+        for c in 0..conns {
+            let ca = first + c * CONNECTION_INFO_SIZE;
+            if ca + CONNECTION_INFO_SIZE > b.len() {
+                break;
+            }
+            let local = buf.string_at(le64(b, ca + 16));
+            let port = u16::from_le_bytes([b[ca + 32], b[ca + 33]]);
+            let cid = u16::from_be_bytes([b[ca + 36], b[ca + 37]]);
+            s += &format!(", connection {:x}-{:x} CID {cid} from {local}:{port}", le64(b, ca), le64(b, ca + 8));
+        }
+        return Ok(Some(s));
+    }
+    Ok(None)
+}
+
+/// The initiator's sessions, as GetIScsiSessionListW returns them: the
+/// buffer and the number of ISCSI_SESSION_INFOW entries at its start.
+fn session_list() -> io::Result<(ApiBuf, u32)> {
+    let mut size = 16u32 << 10;
+    loop {
+        if size > 16 << 20 {
+            return Err(io::Error::other("GetIScsiSessionListW wants more than 16 MiB"));
+        }
+        let mut buf = ApiBuf::new(size as usize);
+        let (mut want, mut count) = (size, 0u32);
+        // SAFETY: the buffer holds `size` bytes, aligned for the structures.
+        let r = unsafe { GetIScsiSessionListW(&mut want, &mut count, buf.ptr()) };
+        match r {
+            0 => return Ok((buf, count)),
+            ERROR_INSUFFICIENT_BUFFER | ERROR_MORE_DATA => size = want.max(size.saturating_mul(2)),
+            e => return Err(iscsi_error("GetIScsiSessionListW", e)),
+        }
+    }
+}
+
+/// A session's devices: each one's legacy name (`\\.\PhysicalDriveN`),
+/// device type and number.
+fn session_devices(id: &IscsiUniqueId) -> io::Result<Vec<(String, u32, u32)>> {
+    let mut count = 4u32;
+    loop {
+        let mut buf = ApiBuf::new(count as usize * DEVICE_ON_SESSION_SIZE);
+        let mut n = count;
+        // SAFETY: the buffer holds `n` device entries.
+        let r = unsafe { GetDevicesForIScsiSessionW(id, &mut n, buf.ptr()) };
+        match r {
+            0 => {
+                let b = buf.bytes();
+                return Ok((0..n as usize)
+                    .map(|i| i * DEVICE_ON_SESSION_SIZE)
+                    .filter(|at| at + DEVICE_ON_SESSION_SIZE <= b.len())
+                    .map(|at| {
+                        let legacy = utf16_until_nul(&b[at + DEVICE_LEGACY_NAME..at + DEVICE_NUMBER]);
+                        (legacy, le32(b, at + DEVICE_NUMBER), le32(b, at + DEVICE_NUMBER + 4))
+                    })
+                    .collect());
+            }
+            ERROR_INSUFFICIENT_BUFFER | ERROR_MORE_DATA if n > count && n < 4096 => count = n,
+            e => return Err(iscsi_error("GetDevicesForIScsiSessionW", e)),
+        }
+    }
+}
+
+/// Whether physical disk `number` (path `path`) is one of a session's
+/// devices.
+fn session_has_disk(id: &IscsiUniqueId, number: u32, path: &str) -> io::Result<bool> {
+    Ok(session_devices(id)?
+        .iter()
+        .any(|(legacy, kind, num)| legacy.eq_ignore_ascii_case(path) || (*kind == FILE_DEVICE_DISK && *num == number)))
+}
+
 /// Takes a disk offline or brings it online, persistently. Needs
 /// administrator rights.
 pub fn set_disk_offline(number: u32, offline: bool) -> io::Result<()> {
+    set_disk_attributes(number, if offline { DISK_ATTRIBUTE_OFFLINE } else { 0 }, DISK_ATTRIBUTE_OFFLINE, true)
+}
+
+/// Brings a disk online and clears its read-only mark, persistently: how
+/// the served drive must be, whatever Windows remembered about it. Needs
+/// administrator rights.
+pub fn set_disk_online_writable(number: u32) -> io::Result<()> {
+    set_disk_attributes(number, 0, DISK_ATTRIBUTE_OFFLINE | DISK_ATTRIBUTE_READ_ONLY, true)
+}
+
+/// Takes a disk offline until it next arrives, which dismounts its
+/// volumes even with files open. Needs administrator rights.
+pub fn set_disk_offline_for_now(number: u32) -> io::Result<()> {
+    set_disk_attributes(number, DISK_ATTRIBUTE_OFFLINE, DISK_ATTRIBUTE_OFFLINE, false)
+}
+
+/// Takes a disk offline and clears Windows' read-only mark on it,
+/// persistently: how nasdisk wants the NAS disk, which only it uses. A
+/// disk Windows finds anew can come up read-only (SAN policy). Needs
+/// administrator rights.
+pub fn set_disk_offline_writable(number: u32) -> io::Result<()> {
+    set_disk_attributes(number, DISK_ATTRIBUTE_OFFLINE, DISK_ATTRIBUTE_OFFLINE | DISK_ATTRIBUTE_READ_ONLY, true)
+}
+
+fn set_disk_attributes(number: u32, attributes: u64, mask: u64, persist: bool) -> io::Result<()> {
     let f = OpenOptions::new()
         .read(true)
         .write(true)
@@ -425,9 +749,9 @@ pub fn set_disk_offline(number: u32, offline: bool) -> io::Result<()> {
     // AttributesMask 16, reserved to 40.
     let mut b = [0u8; 40];
     b[0..4].copy_from_slice(&40u32.to_le_bytes());
-    b[4] = 1;
-    b[8..16].copy_from_slice(&(if offline { DISK_ATTRIBUTE_OFFLINE } else { 0 }).to_le_bytes());
-    b[16..24].copy_from_slice(&DISK_ATTRIBUTE_OFFLINE.to_le_bytes());
+    b[4] = u8::from(persist);
+    b[8..16].copy_from_slice(&attributes.to_le_bytes());
+    b[16..24].copy_from_slice(&mask.to_le_bytes());
     ioctl(&f, IOCTL_DISK_SET_DISK_ATTRIBUTES, &b, &mut [])?;
     Ok(())
 }
@@ -709,5 +1033,297 @@ mod tests {
             drop(s);
             std::fs::remove_dir_all(p.parent().unwrap()).unwrap();
         }
+    }
+}
+
+// ------------------------------------------------- the initiator's logins --
+
+/// An error from the iSCSI initiator's API: the call and its status code.
+#[derive(Debug)]
+pub struct IscsiError {
+    pub call: &'static str,
+    pub code: u32,
+}
+
+impl std::fmt::Display for IscsiError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let what = match self.code {
+            ISDSC_TARGET_ALREADY_EXISTS => "the target already exists",
+            ISDSC_INVALID_SESSION_ID => "no such session",
+            ISDSC_SESSION_BUSY => "the session is busy",
+            ISDSC_TARGET_ALREADY_LOGGED_IN => "the target is already logged in",
+            ISDSC_DEVICE_BUSY_ON_SESSION => "a device on the session is in use",
+            0xEFFF_0002 | 0xEFFF_0022 => "the login failed",
+            0xEFFF_0003 => "the connection failed",
+            0xEFFF_0009 => "authentication failed (CHAP name or secret)",
+            0xEFFF_000A => "the target refused this initiator",
+            0xEFFF_0029 => "the target was not found",
+            0xEFFF_003E => "the iSCSI initiator service is not running",
+            0xEFFF_004A..=0xEFFF_004C => "the CHAP secret is not valid",
+            0xEFFF_0060 => "no connection is available",
+            c if c < 0x1_0000 => return write!(f, "{} failed: {}", self.call, io::Error::from_raw_os_error(c as i32)),
+            _ => "iSCSI error",
+        };
+        write!(f, "{} failed: {what} (0x{:08X})", self.call, self.code)
+    }
+}
+
+impl std::error::Error for IscsiError {}
+
+fn iscsi_error(call: &'static str, code: u32) -> io::Error {
+    io::Error::other(IscsiError { call, code })
+}
+
+/// The iSCSI status code behind an error from these functions.
+pub fn iscsi_code(e: &io::Error) -> Option<u32> {
+    e.get_ref().and_then(|i| i.downcast_ref::<IscsiError>()).map(|i| i.code)
+}
+
+/// Identifies one of the initiator's sessions.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SessionId(IscsiUniqueId);
+
+impl PartialEq for IscsiUniqueId {
+    fn eq(&self, o: &Self) -> bool {
+        self.adapter_unique == o.adapter_unique && self.adapter_specific == o.adapter_specific
+    }
+}
+
+impl Eq for IscsiUniqueId {}
+
+impl std::fmt::Debug for IscsiUniqueId {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{:x}-{:x}", self.adapter_unique, self.adapter_specific)
+    }
+}
+
+impl std::fmt::Display for SessionId {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{:?}", self.0)
+    }
+}
+
+/// One of the initiator's sessions.
+#[derive(Clone, Debug)]
+pub struct IscsiSession {
+    pub id: SessionId,
+    /// The target's name (its IQN).
+    pub target: String,
+    /// Connections it has now: 0 while it is reconnecting.
+    pub connections: u32,
+}
+
+/// The initiator's sessions, including those that are reconnecting.
+pub fn iscsi_sessions() -> io::Result<Vec<IscsiSession>> {
+    let (buf, count) = session_list()?;
+    let b = buf.bytes();
+    let mut out = Vec::new();
+    for i in 0..count as usize {
+        let at = i * SESSION_INFO_SIZE;
+        if at + SESSION_INFO_SIZE > b.len() {
+            break;
+        }
+        let id = IscsiUniqueId { adapter_unique: le64(b, at), adapter_specific: le64(b, at + 8) };
+        // TargetNodeName, else TargetName.
+        let mut target = buf.string_at(le64(b, at + 24));
+        if target.is_empty() {
+            target = buf.string_at(le64(b, at + 32));
+        }
+        out.push(IscsiSession { id: SessionId(id), target, connections: le32(b, at + 48) });
+    }
+    Ok(out)
+}
+
+/// The targets Windows logs in to by itself at boot (its persistent
+/// logins), by name.
+pub fn persistent_login_targets() -> io::Result<Vec<String>> {
+    let mut size = (4 * PERSISTENT_LOGIN_SIZE) as u32;
+    loop {
+        if size > 16 << 20 {
+            return Err(io::Error::other("ReportIScsiPersistentLoginsW wants more than 16 MiB"));
+        }
+        let mut buf = ApiBuf::new(size as usize);
+        let (mut want, mut count) = (size, 0u32);
+        // SAFETY: the buffer holds `size` bytes, aligned for the structures.
+        let r = unsafe { ReportIScsiPersistentLoginsW(&mut count, buf.ptr(), &mut want) };
+        match r {
+            0 => {
+                let b = buf.bytes();
+                return Ok((0..count as usize)
+                    .map(|i| i * PERSISTENT_LOGIN_SIZE)
+                    .filter(|at| at + PERSISTENT_LOGIN_SIZE <= b.len())
+                    .map(|at| utf16_until_nul(&b[at..at + 448]))
+                    .collect());
+            }
+            ERROR_INSUFFICIENT_BUFFER | ERROR_MORE_DATA => size = want.max(size.saturating_mul(2)),
+            e => return Err(iscsi_error("ReportIScsiPersistentLoginsW", e)),
+        }
+    }
+}
+
+/// The physical disk numbers of a session's disks.
+pub fn session_disks(id: &SessionId) -> io::Result<Vec<u32>> {
+    Ok(session_devices(&id.0)?.into_iter().filter(|d| d.1 == FILE_DEVICE_DISK).map(|d| d.2).collect())
+}
+
+fn portal(address: &str, port: u16) -> io::Result<TargetPortal> {
+    let mut p = TargetPortal { symbolic_name: [0; 256], address: [0; 256], socket: port };
+    let a: Vec<u16> = address.encode_utf16().collect();
+    if a.is_empty() || a.len() >= p.address.len() {
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, format!("bad portal address {address:?}")));
+    }
+    p.address[..a.len()].copy_from_slice(&a);
+    Ok(p)
+}
+
+/// Tells the initiator about a target at one portal (not persistently),
+/// so that it can be logged in to without discovery.
+pub fn add_static_target(target: &str, address: &str, port: u16) -> io::Result<()> {
+    let group = PortalGroup { count: 1, portal: portal(address, port)? };
+    let name = wide(OsStr::new(target));
+    // SAFETY: valid NUL-terminated name and a portal group of one.
+    let r = unsafe { AddIScsiStaticTargetW(name.as_ptr(), null(), 0, 0, null(), null(), &group) };
+    match r {
+        0 | ISDSC_TARGET_ALREADY_EXISTS => Ok(()),
+        e => Err(iscsi_error("AddIScsiStaticTargetW", e)),
+    }
+}
+
+/// Logs the initiator in to a target at one portal, not persistently,
+/// with one-way CHAP if given (our CHAP name, the target's secret).
+pub fn login_target(target: &str, address: &str, port: u16, chap: Option<(&str, &[u8])>) -> io::Result<SessionId> {
+    let portal = portal(address, port)?;
+    let name = wide(OsStr::new(target));
+    let mut opts = LoginOptions {
+        version: 0,
+        information_specified: 0,
+        login_flags: 0,
+        auth_type: 0,
+        header_digest: 0,
+        data_digest: 0,
+        maximum_connections: 0,
+        default_time2wait: 0,
+        default_time2retain: 0,
+        username_length: 0,
+        password_length: 0,
+        username: null(),
+        password: null(),
+    };
+    if let Some((user, secret)) = chap {
+        opts.information_specified =
+            ISCSI_LOGIN_OPTIONS_USERNAME | ISCSI_LOGIN_OPTIONS_PASSWORD | ISCSI_LOGIN_OPTIONS_AUTH_TYPE;
+        opts.auth_type = ISCSI_CHAP_AUTH_TYPE;
+        opts.username_length = user.len() as u32;
+        opts.username = user.as_ptr();
+        opts.password_length = secret.len() as u32;
+        opts.password = secret.as_ptr();
+    }
+    let mut session = IscsiUniqueId { adapter_unique: 0, adapter_specific: 0 };
+    let mut connection = session;
+    // SAFETY: every pointer is valid for the call; the CHAP name and
+    // secret outlive it.
+    let r = unsafe {
+        LoginIScsiTargetW(
+            name.as_ptr(),
+            0,
+            null(),
+            ISCSI_ANY_INITIATOR_PORT,
+            &portal,
+            0,
+            null(),
+            &opts,
+            0,
+            null(),
+            0,
+            &mut session,
+            &mut connection,
+        )
+    };
+    match r {
+        0 => Ok(SessionId(session)),
+        e => Err(iscsi_error("LoginIScsiTargetW", e)),
+    }
+}
+
+/// Logs a session out. Windows first asks every program that holds one of
+/// its disks or volumes; if one refuses, this fails with
+/// [`ISDSC_DEVICE_BUSY_ON_SESSION`] and nothing changes.
+pub fn logout_session(id: &SessionId) -> io::Result<()> {
+    // SAFETY: a valid session id.
+    match unsafe { LogoutIScsiTarget(&id.0) } {
+        0 => Ok(()),
+        e => Err(iscsi_error("LogoutIScsiTarget", e)),
+    }
+}
+
+// --------------------------------------------------------------- volumes --
+
+/// The volumes (`\\?\Volume{...}`, without the trailing backslash) with
+/// an extent on physical disk `number`.
+pub fn volumes_on_disk(number: u32) -> io::Result<Vec<String>> {
+    let mut name = [0u16; 64];
+    // SAFETY: the buffer's length is passed.
+    let find = unsafe { FindFirstVolumeW(name.as_mut_ptr(), name.len() as u32) };
+    if find as isize == -1 {
+        return Err(io::Error::last_os_error());
+    }
+    let mut out = Vec::new();
+    loop {
+        let full = String::from_utf16_lossy(&name[..name.iter().position(|&c| c == 0).unwrap_or(name.len())]);
+        let device = full.trim_end_matches('\\').to_string();
+        if volume_disks(&device).is_ok_and(|disks| disks.contains(&number)) {
+            out.push(device);
+        }
+        // SAFETY: as above, with the handle FindFirstVolumeW returned.
+        if unsafe { FindNextVolumeW(find, name.as_mut_ptr(), name.len() as u32) } == 0 {
+            break;
+        }
+    }
+    // SAFETY: closes the search handle.
+    unsafe { FindVolumeClose(find) };
+    Ok(out)
+}
+
+/// The physical disks a volume has extents on.
+fn volume_disks(device: &str) -> io::Result<Vec<u32>> {
+    let f = OpenOptions::new().access_mode(0).share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE).open(device)?;
+    // VOLUME_DISK_EXTENTS: NumberOfDiskExtents, then from 8 the extents of
+    // 24 bytes (DiskNumber, StartingOffset at 8, ExtentLength at 16).
+    let mut out = vec![0u8; 8 + 24 * 32];
+    let n = ioctl(&f, IOCTL_VOLUME_GET_VOLUME_DISK_EXTENTS, &[], &mut out)?;
+    let count = if n >= 4 { le32(&out, 0) as usize } else { 0 };
+    Ok((0..count).map(|i| 8 + i * 24).filter(|at| at + 24 <= n).map(|at| le32(&out, at)).collect())
+}
+
+/// Flushes a volume's file system and dismounts it, whether or not files
+/// are open on it (their handles stop working). Returns whether the volume
+/// could also be locked first, which it can only when nothing has a file
+/// open there. Needs administrator rights.
+pub fn flush_and_dismount(device: &str) -> io::Result<bool> {
+    let f = OpenOptions::new().read(true).write(true).share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE).open(device)?;
+    f.sync_all()?;
+    let locked = ioctl(&f, FSCTL_LOCK_VOLUME, &[], &mut []).is_ok();
+    ioctl(&f, FSCTL_DISMOUNT_VOLUME, &[], &mut [])?;
+    Ok(locked)
+}
+
+// The iscsidsc.h structures' sizes on 64-bit Windows.
+const _: () = {
+    assert!(size_of::<LoginOptions>() == 64);
+    assert!(size_of::<TargetPortal>() == 1026);
+    assert!(std::mem::offset_of!(PortalGroup, portal) == 4);
+    assert!(size_of::<IscsiUniqueId>() == 16);
+};
+
+#[cfg(test)]
+mod iscsi_tests {
+    use super::*;
+
+    #[test]
+    fn iscsi_errors_name_the_call_and_code() {
+        let e = iscsi_error("LogoutIScsiTarget", ISDSC_DEVICE_BUSY_ON_SESSION);
+        assert_eq!(iscsi_code(&e), Some(ISDSC_DEVICE_BUSY_ON_SESSION));
+        assert!(e.to_string().contains("a device on the session is in use (0xEFFF0040)"), "{e}");
+        assert_eq!(iscsi_code(&io::Error::other("x")), None);
     }
 }

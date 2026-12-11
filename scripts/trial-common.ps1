@@ -9,7 +9,8 @@
     the NAS and loopback settings ($Nas*, $Loop*, $VirtualBytes, $Zvol,
     $NasSsh), the $results, $notes and $failures lists, and $script:Io,
     $script:LogSize, $script:TrialName, $script:AllowAnyPid, $script:Serve,
-    $script:Drive and $script:StatsSeen.
+    $script:Drive and $script:StatsSeen; the write-back helpers also use
+    $script:Copies (a list), $script:WbLog and $script:WbSeen.
 #>
 
 # ------------------------------------------------------------- helpers --
@@ -177,20 +178,56 @@ function Connect-Loop {
     return Get-Disk -Number $disk.Number
 }
 
+# Task Manager's Performance tab holds every disk it graphs open, and
+# Windows then refuses to log out of the loopback disk ("a device on that
+# session is currently being used"; Kernel-PnP event 225 names
+# Taskmgr.exe). Asks for it to be closed and waits.
+function Wait-TaskManagerClosed([int]$TimeoutSec = 600) {
+    $deadline = (Get-Date).AddSeconds($TimeoutSec)
+    $told = $false
+    while (@(Get-Process -Name Taskmgr -ErrorAction SilentlyContinue).Count -gt 0) {
+        if (-not $told) {
+            Write-Log ('Task Manager is open. Please close it: it holds every disk open, so Windows would refuse to ' +
+                'log out of the nasdisk drive. Waiting for it to close...')
+            $told = $true
+        }
+        if ((Get-Date) -gt $deadline) { throw 'Task Manager is still open; close it and run this again' }
+        Start-Sleep -Seconds 2
+    }
+    if ($told) { Add-Note 'Waited for Task Manager to be closed' }
+}
+
+# The program that Windows says kept a device from being removed since
+# $Since (Kernel-PnP event 225), such as "Taskmgr.exe (process 5768)", or
+# $null.
+function Get-RemovalVeto([datetime]$Since) {
+    $e = @(Get-WinEvent -FilterHashtable @{ LogName = 'System'; ProviderName = 'Microsoft-Windows-Kernel-PnP'; Id = 225;
+            StartTime = $Since } -MaxEvents 1 -ErrorAction SilentlyContinue)
+    if ($e.Count -eq 0) { return $null }
+    $m = [regex]::Match([string]$e[0].Message, 'application (.+?) with process id (\d+)')
+    if ($m.Success) { return '{0} (process {1})' -f (Split-Path -Leaf $m.Groups[1].Value), $m.Groups[2].Value }
+    return ([string]$e[0].Message -split "`r?`n")[0]
+}
+
 # Logs the initiator out of the loopback target. The disk is taken offline
 # first, which dismounts its volume and ends every handle on it; if Windows
-# still says the disk is in use, the logout is retried for up to a minute.
+# still says the disk is in use, the logout is retried for up to a minute,
+# and the program Windows names is reported (Task Manager: wait for it to
+# be closed).
 function Disconnect-Loop {
     $s = @(Get-ConnectedSession $LoopIqn)
     if ($s.Count -gt 0) {
+        Wait-TaskManagerClosed
         if ($script:Drive) { try { Write-VolumeCache -DriveLetter $script:Drive } catch { } }
         $loopDisk = Get-Disk -iSCSISession $s[0] -ErrorAction SilentlyContinue | Select-Object -First 1
         if ($loopDisk -and -not $loopDisk.IsOffline -and ([string]$loopDisk.FriendlyName) -like 'NASDISK*') {
             Set-Disk -Number $loopDisk.Number -IsOffline $true
         }
     }
-    $deadline = (Get-Date).AddSeconds(60)
+    $started = Get-Date
+    $deadline = $started.AddSeconds(60)
     $tries = 0
+    $veto = $null
     while (@(Get-ConnectedSession $LoopIqn).Count -gt 0) {
         $tries++
         try {
@@ -198,7 +235,20 @@ function Disconnect-Loop {
         } catch {
             $msg = $_.Exception.Message
             if ($tries -eq 1) { Write-Log "Logout failed: $msg; retrying for up to a minute" }
-            if ((Get-Date) -gt $deadline) { throw "Could not log out of $LoopIqn after $tries tries: $msg" }
+            if (-not $veto) {
+                $veto = Get-RemovalVeto $started
+                if ($veto) {
+                    Add-Note "Logout refused: Windows says $veto has the nasdisk drive open"
+                    if ($veto -match '^Taskmgr') {
+                        Wait-TaskManagerClosed
+                        $deadline = (Get-Date).AddSeconds(60)
+                    }
+                }
+            }
+            if ((Get-Date) -gt $deadline) {
+                $who = if ($veto) { " ($veto has it open)" } else { '' }
+                throw "Could not log out of $LoopIqn after $tries tries$who`: $msg"
+            }
             Start-Sleep -Seconds 3
         }
     }
@@ -210,9 +260,14 @@ function Disconnect-Loop {
 # A session to our loopback target left over from an earlier run (after a
 # failed logout, say) would reconnect to the new serve and bring back a disk
 # of the old volume. Logs such sessions out, or stops before anything is
-# changed if Windows refuses.
+# changed if one stays. A session that is not connected can refuse the
+# logout ("The parameter is incorrect") and still go away once its portal
+# is removed, so what counts is whether one is left afterwards.
 function Clear-StaleLoopSession {
-    foreach ($s in @(Get-IscsiSession -ErrorAction SilentlyContinue | Where-Object { $_.TargetNodeAddress -eq $LoopIqn })) {
+    # Wrapped in @() where used: a script block's empty result is $null.
+    $find = { Get-IscsiSession -ErrorAction SilentlyContinue | Where-Object { $_.TargetNodeAddress -eq $LoopIqn } }
+    $stale = @(& $find)
+    foreach ($s in $stale) {
         Add-Note "Logging out a leftover session to $LoopIqn (connected: $($s.IsConnected))"
         $d = Get-Disk -iSCSISession $s -ErrorAction SilentlyContinue | Select-Object -First 1
         if ($d -and -not $d.IsOffline -and ([string]$d.FriendlyName) -like 'NASDISK*') {
@@ -221,11 +276,21 @@ function Clear-StaleLoopSession {
         try {
             Disconnect-IscsiTarget -SessionIdentifier $s.SessionIdentifier -Confirm:$false | Out-Null
         } catch {
-            throw ("A leftover session to $LoopIqn could not be logged out ($($_.Exception.Message)). " +
-                'Log it out in iSCSI Initiator (Targets, Disconnect) or restart Windows, then run this again.')
+            Write-Log "Logout of the leftover session failed ($($_.Exception.Message)); checking whether it is gone"
         }
     }
     Remove-Portal $LoopPortal $LoopPort
+    if ($stale.Count -eq 0) { return }
+    for ($i = 0; $i -lt 10 -and @(& $find).Count -gt 0; $i++) { Start-Sleep -Seconds 1 }
+    if (@(& $find).Count -gt 0) {
+        try { Disconnect-IscsiTarget -NodeAddress $LoopIqn -Confirm:$false | Out-Null } catch { }
+    }
+    $left = @(& $find)
+    if ($left.Count -gt 0) {
+        throw ("A leftover session to $LoopIqn could not be logged out (connected: $($left[0].IsConnected)). " +
+            'Log it out in iSCSI Initiator (Targets, Disconnect) or restart Windows, then run this again.')
+    }
+    Add-Note "No session to $LoopIqn is left"
 }
 
 # -------------------------------------------------------------- serve --
@@ -566,4 +631,310 @@ function Invoke-CacheReadBench {
             Add-Note ('bench-read {0}: {1}' -f ($benchArgs -join ' '), $l.Trim())
         }
     }
+}
+
+# ---------------------------------------------------------- write-back --
+
+# How much of the write log serve's newest statistics line says is in use,
+# in MiB; $null before the first line.
+function Get-LogUsedMiB {
+    if (-not $script:Serve) { return $null }
+    $last = @(Select-String -LiteralPath $script:Serve.Log -Pattern '; log ([\d.]+) MiB of [\d.]+ MiB used' |
+        Select-Object -Last 1)
+    if ($last.Count -eq 0) { return $null }
+    return [double]::Parse($last[0].Matches[0].Groups[1].Value, [Globalization.CultureInfo]::InvariantCulture)
+}
+
+# Writeback's speed while it was busy (at least 256 MiB of the log in use),
+# in MiB/s averaged over those seconds, since the last call for this serve;
+# $null if it was not busy.
+function Get-WritebackRate {
+    if (-not $script:Serve) { return $null }
+    if ($script:WbLog -ne $script:Serve.Log) {
+        $script:WbLog = $script:Serve.Log
+        $script:WbSeen = 0
+    }
+    $lines = @(Select-String -LiteralPath $script:Serve.Log -Pattern 'last \d+ s:')
+    $inv = [Globalization.CultureInfo]::InvariantCulture
+    [double]$sum = 0
+    $n = 0
+    for ($i = $script:WbSeen; $i -lt $lines.Count; $i++) {
+        $m = [regex]::Match($lines[$i].Line, '; log ([\d.]+) MiB of [\d.]+ MiB used.*?written back ([\d.]+) MiB')
+        if ($m.Success -and [double]::Parse($m.Groups[1].Value, $inv) -ge 256) {
+            $sum += [double]::Parse($m.Groups[2].Value, $inv)
+            $n++
+        }
+    }
+    $script:WbSeen = $lines.Count
+    if ($n -eq 0) { return $null }
+    return [pscustomobject]@{ MiBs = [math]::Round($sum / $n, 0); Seconds = $n }
+}
+
+# Waits until writeback has caught up (at most 1 MiB of the log in use) and
+# records how long that took and how fast writeback went while busy. Gives
+# up at once if serve exits or stops using the NAS volume (fenced).
+function Wait-WrittenBack([string]$Label, [int]$TimeoutSec = 1200) {
+    $sw = [Diagnostics.Stopwatch]::StartNew()
+    $start = Get-LogUsedMiB
+    while ($true) {
+        if ($script:Serve) {
+            if ($script:Serve.Process.HasExited) {
+                throw "${Label}: serve exited (code $($script:Serve.Process.ExitCode)) while writeback had not caught up"
+            }
+            $fenced = @(Select-String -LiteralPath $script:Serve.Log -Pattern 'no longer used \(fenced\)' | Select-Object -First 1)
+            if ($fenced.Count -gt 0) { throw "${Label}: serve stopped using the NAS volume: $($fenced[0].Line.Trim())" }
+        }
+        $used = Get-LogUsedMiB
+        if ($null -ne $used -and $used -le 1.0) { break }
+        if ($null -eq $used -and $sw.Elapsed.TotalSeconds -gt 15) {
+            Add-Note "${Label}: serve has logged no statistics (no writes and nothing to write back)"
+            return
+        }
+        if ($sw.Elapsed.TotalSeconds -gt $TimeoutSec) {
+            throw "${Label}: writeback did not catch up within $TimeoutSec s ($used MiB of the log still in use)"
+        }
+        Start-Sleep -Seconds 1
+    }
+    $sw.Stop()
+    $note = 'writeback caught up {0:N0} s later ({1} MiB of the log in use then)' -f $sw.Elapsed.TotalSeconds, $start
+    $wb = Get-WritebackRate
+    # For callers that check the rate.
+    $script:LastWbRate = $wb
+    $mibs = $null
+    if ($wb) {
+        $mibs = $wb.MiBs
+        $note += '; while busy it wrote back {0} MiB/s on average ({1} s)' -f $wb.MiBs, $wb.Seconds
+    }
+    Add-Note "${Label}: $note"
+    if ($null -ne $start -and $start -gt 1.0) { Add-Result "$Label (writeback)" $mibs $null $null $null $note }
+    Get-NewStats $Label
+}
+
+# Kills serve the way a crash would: no stop request, no close. Returns the
+# time of the kill.
+function Stop-ServeHard {
+    $s = $script:Serve
+    if (-not $s) { throw 'serve is not running' }
+    $used = Get-LogUsedMiB
+    $script:Serve = $null
+    Stop-Process -Id $s.Process.Id -Force
+    $at = Get-Date
+    $null = $s.Process.WaitForExit(15000)
+    Add-Note ('Killed serve ({0}) at {1:HH:mm:ss.fff}; its last statistics line had {2} MiB of the log in use' -f $s.Tag, $at,
+        $(if ($null -ne $used) { $used } else { 'unknown' }))
+    foreach ($l in @(Select-String -LiteralPath $s.Log -Pattern 'WARN|ERROR|refusing')) {
+        Add-Note ('serve {0}: {1}' -f $s.Tag, ($l.Line -replace '^\s*[\d.]+\s+', ''))
+    }
+    return $at
+}
+
+# Waits until the initiator is connected to the loopback target again.
+function Wait-Reconnected([int]$TimeoutSec = 90) {
+    $sw = [Diagnostics.Stopwatch]::StartNew()
+    while (@(Get-ConnectedSession $LoopIqn).Count -eq 0) {
+        if ($sw.Elapsed.TotalSeconds -gt $TimeoutSec) { throw "The initiator did not reconnect within $TimeoutSec s" }
+        Start-Sleep -Milliseconds 250
+    }
+}
+
+# The image header's dirty flag, from nasdisk image-info (serve stopped).
+function Test-ImageDirty {
+    $r = Invoke-Nasdisk @('image-info', '-c', $ConfPath)
+    $line = @($r.Output | Where-Object { $_ -match '^\s*dirty:\s*(true|false)' })
+    if ($line.Count -ne 1) { throw 'image-info did not show the dirty flag' }
+    return ($line[0] -match 'true')
+}
+
+# Start-Process joins its arguments with spaces and quotes none of them.
+function ConvertTo-Arg([string]$s) {
+    if ($s -match '[\s"]') { return '"' + ($s -replace '"', '\"') + '"' }
+    return $s
+}
+
+function Copy-Tree([string]$From, [string]$To, [string]$LogName) {
+    $log = Join-Path $OutDir $LogName
+    $a = @((ConvertTo-Arg $From), (ConvertTo-Arg $To), '/MIR', '/COPY:DAT', '/DCOPY:T', '/R:3', '/W:2', '/MT:8', '/NP',
+        '/NFL', '/NDL', (ConvertTo-Arg "/UNILOG:$log"))
+    $p = Start-Process -FilePath 'robocopy.exe' -ArgumentList $a -NoNewWindow -PassThru
+    $null = $p.Handle
+    $c = [pscustomobject]@{ Process = $p; Log = $log }
+    $script:Copies.Add($c)
+    return $c
+}
+
+function Wait-Copy($Copy, [string]$Label, [int]$TimeoutSec = 1800) {
+    if (-not $Copy.Process.WaitForExit($TimeoutSec * 1000)) {
+        Stop-Process -Id $Copy.Process.Id -Force -ErrorAction SilentlyContinue
+        throw "${Label}: robocopy did not finish within $TimeoutSec s"
+    }
+    $code = $Copy.Process.ExitCode
+    $tail = @(Get-Content -LiteralPath $Copy.Log -ErrorAction SilentlyContinue | Where-Object { $_ -match '\S' } | Select-Object -Last 8)
+    foreach ($l in $tail) { Write-Log "  $l" }
+    Add-Note "${Label}: robocopy exit code $code"
+    return $code
+}
+
+# Storage and iSCSI events in the System and Application logs since
+# $Since, into $File (events.txt): how the initiator saw the kill (connection lost,
+# reconnected), programs that kept the drive from being removed, retrim
+# results and any disk or NTFS errors. Each kind gets a line in the notes.
+function Write-SystemEvents([datetime]$Since, [string]$File = 'events.txt') {
+    $pattern = '^(iScsiPrt|MSiSCSI|disk|Ntfs|Microsoft-Windows-Ntfs|volmgr|partmgr|storport|Microsoft-Windows-StorPort|' +
+        'Microsoft-Windows-Kernel-PnP|Microsoft-Windows-Defrag|Defrag)$'
+    $ev = @(Get-WinEvent -FilterHashtable @{ LogName = 'System', 'Application'; StartTime = $Since } -ErrorAction SilentlyContinue |
+        Where-Object { $_.ProviderName -match $pattern } | Sort-Object TimeCreated)
+    $first = { param($e) if ($e.Message) { ($e.Message -split "`r?`n")[0] } else { '(no message text)' } }
+    $lines = foreach ($e in $ev) {
+        '{0:HH:mm:ss.fff}  {1} {2} ({3}): {4}' -f $e.TimeCreated, $e.ProviderName, $e.Id, $e.LevelDisplayName, (& $first $e)
+    }
+    Set-Content -LiteralPath (Join-Path $OutDir $File) -Value ($lines -join "`r`n")
+    foreach ($g in @($ev | Group-Object ProviderName, Id)) {
+        $e = $g.Group[0]
+        Add-Note ('System log: {0} event {1} x{2} ({3}, first at {4:HH:mm:ss}): {5}' -f $e.ProviderName, $e.Id, $g.Count,
+            $e.LevelDisplayName, $e.TimeCreated, (& $first $e))
+    }
+    if ($ev.Count -eq 0) { Add-Note 'System log: no storage or iSCSI events during the trial' }
+}
+
+# --------------------------------------------------------------- checks --
+
+# A line in the notes that says whether a check passed; a failed check is
+# also a failure of the trial.
+function Add-Check([string]$Check, [bool]$Passed, [string]$Detail) {
+    $word = if ($Passed) { 'passed' } else { 'FAILED' }
+    $more = if ($Detail) { " ($Detail)" } else { '' }
+    Add-Note ('CHECK {0}: {1}{2}' -f $Check, $word, $more)
+    if (-not $Passed) { $failures.Add(('{0}{1}' -f $Check, $more)) }
+}
+
+function Test-VolumeScan([string]$Letter, [string]$Label) {
+    try {
+        $scan = "$(Repair-Volume -DriveLetter $Letter -Scan -ErrorAction Stop)"
+    } catch {
+        $scan = "failed: $($_.Exception.Message)"
+    }
+    Add-Check "${Label}: no file system errors" ($scan -match '^(NoErrorsFound|0)$') "Repair-Volume -Scan: $scan"
+}
+
+function Get-Sha256([string]$Path) { return (Get-FileHash -LiteralPath $Path -Algorithm SHA256).Hash }
+
+# ------------------------------------------------------------ the serve log --
+
+function Get-ServeLines {
+    if (-not $script:Serve) { return @() }
+    return @((Read-SharedText $script:Serve.Log) -split "`r?`n")
+}
+
+# How many lines the current serve log has: a mark to search from.
+function Get-ServeMark { return @(Get-ServeLines).Count }
+
+# The lines of the current serve log from $Mark on that match $Pattern,
+# without the time and level (callers wrap this in @()).
+function Find-ServeLines([int]$Mark, [string]$Pattern) {
+    $lines = @(Get-ServeLines)
+    $found = New-Object System.Collections.Generic.List[string]
+    for ($i = [math]::Max(0, $Mark - 1); $i -lt $lines.Count; $i++) {
+        if ($lines[$i] -match $Pattern) { $found.Add(($lines[$i] -replace '^\s*[\d.]+\s+\w+\s+', '')) }
+    }
+    return $found.ToArray()
+}
+
+# Waits for a line matching $Pattern from $Mark on; returns it, or $null
+# after $TimeoutSec or if serve exits.
+function Wait-ServeLine([int]$Mark, [string]$Pattern, [int]$TimeoutSec) {
+    $sw = [Diagnostics.Stopwatch]::StartNew()
+    while ($sw.Elapsed.TotalSeconds -lt $TimeoutSec) {
+        $found = @(Find-ServeLines $Mark $Pattern)
+        if ($found.Count -gt 0) { return $found[0] }
+        if (-not $script:Serve -or $script:Serve.Process.HasExited) { return $null }
+        Start-Sleep -Milliseconds 500
+    }
+    return $null
+}
+
+# ------------------------------------------------------------- the data --
+
+# Writes a new file of $MiB MiB (incompressible) through Windows' file cache
+# and flushes it to the drive.
+function New-DataFile([string]$Path, [int]$MiB) {
+    New-Item -ItemType Directory -Force -Path (Split-Path -Parent $Path) | Out-Null
+    $chunk = New-Object byte[] (4MB)
+    (New-Object Random).NextBytes($chunk)
+    $sw = [Diagnostics.Stopwatch]::StartNew()
+    $fs = New-Object IO.FileStream($Path, [IO.FileMode]::CreateNew, [IO.FileAccess]::Write, [IO.FileShare]::Read, 4MB)
+    try {
+        for ($i = 0; $i -lt [math]::Ceiling($MiB / 4); $i++) {
+            [BitConverter]::GetBytes([long]$i).CopyTo($chunk, 0)
+            $fs.Write($chunk, 0, $chunk.Length)
+        }
+        $fs.Flush($true)
+    } finally {
+        $fs.Dispose()
+    }
+    $sw.Stop()
+    Write-Log ('Wrote {0} ({1} MiB) in {2:N1} s' -f $Path, $MiB, $sw.Elapsed.TotalSeconds)
+}
+
+# Makes a file whose data was never written through nasdisk: its clusters
+# hold whatever the NAS volume holds there, so reading it goes to the NAS
+# (nothing of it is in the cache or the write log).
+function New-UnwrittenFile([string]$Path, [long]$Bytes) {
+    New-Item -ItemType Directory -Force -Path (Split-Path -Parent $Path) | Out-Null
+    foreach ($op in 'createnew', 'setvaliddata') {
+        $r = Invoke-Native 'fsutil.exe' @('file', $op, $Path, "$Bytes")
+        if ($r.ExitCode -ne 0) { throw "fsutil file $op $Path failed: $($r.Output -join ' ')" }
+    }
+    Write-Log ('Made {0} ({1}) without writing its data' -f $Path, (Format-GiB $Bytes))
+}
+
+# DiskSpd's totals: MiB/s, IOPS, average, p99 and max latency in ms; $null
+# if the output has none.
+function Read-DiskSpdTotals([string]$Text) {
+    $m = [regex]::Match($Text, 'Total IO[\s\S]*?total:\s*([\d]+)\s*\|\s*([\d]+)\s*\|\s*([\d.]+)\s*\|\s*([\d.]+)\s*\|\s*([\d.]+)')
+    if (-not $m.Success) { return $null }
+    $p99 = [regex]::Match($Text, '99th \|[^\r\n]*\|\s*([\d.]+)\s*[\r\n]')
+    $max = [regex]::Match($Text, '\n\s*max \|[^\r\n]*\|\s*([\d.]+)\s*[\r\n]')
+    return [pscustomobject]@{
+        Ios   = [long]$m.Groups[2].Value
+        MiBs  = [double]$m.Groups[3].Value
+        Iops  = [double]$m.Groups[4].Value
+        AvgMs = [double]$m.Groups[5].Value
+        P99Ms = $(if ($p99.Success) { [double]$p99.Groups[1].Value } else { $null })
+        MaxMs = $(if ($max.Success) { [double]$max.Groups[1].Value } else { $null })
+    }
+}
+
+function Start-DiskSpdBackground([string]$Label, [string]$File, [string[]]$SpdArgs) {
+    $safe = $Label -replace '[^\w.-]+', '_'
+    $out = Join-Path $OutDir "diskspd-$safe.txt"
+    $allArgs = @('-L', '-Sh') + $SpdArgs + @((ConvertTo-Arg $File))
+    Write-Log ('{0}: diskspd {1} (in the background)' -f $Label, ($allArgs -join ' '))
+    $p = Start-Process -FilePath $DiskSpd -ArgumentList $allArgs -NoNewWindow -PassThru `
+        -RedirectStandardOutput $out -RedirectStandardError "$out.err"
+    $null = $p.Handle
+    $job = [pscustomobject]@{ Label = $Label; Process = $p; Out = $out }
+    $script:Background.Add($job)
+    return $job
+}
+
+# Waits for a background DiskSpd and records its totals; $null if it
+# failed (its last lines go into the notes).
+function Complete-DiskSpdBackground($Job, [int]$TimeoutSec) {
+    if (-not $Job.Process.WaitForExit($TimeoutSec * 1000)) {
+        Stop-Process -Id $Job.Process.Id -Force -ErrorAction SilentlyContinue
+        Add-Note "$($Job.Label): DiskSpd did not finish within $TimeoutSec s"
+        return $null
+    }
+    $Job.Process.WaitForExit()
+    $text = Read-SharedText $Job.Out
+    $t = Read-DiskSpdTotals $text
+    if ($Job.Process.ExitCode -ne 0 -or -not $t) {
+        $all = ($text + "`n" + (Read-SharedText "$($Job.Out).err")) -split "`r?`n" | Where-Object { $_ -match '\S' }
+        Add-Note ('{0}: DiskSpd failed (exit {1}): {2}' -f $Job.Label, $Job.Process.ExitCode, (@($all | Select-Object -Last 6) -join ' / '))
+        return $null
+    }
+    Add-Result $Job.Label $t.MiBs $t.Iops $t.AvgMs $t.P99Ms ('max {0} ms, {1} I/Os' -f $t.MaxMs, $t.Ios)
+    Add-Note ('{0}: {1} MiB/s, {2} IOPS, avg {3} ms, p99 {4} ms, max {5} ms, {6} I/Os' -f $Job.Label, $t.MiBs, $t.Iops,
+        $t.AvgMs, $t.P99Ms, $t.MaxMs, $t.Ios)
+    return $t
 }

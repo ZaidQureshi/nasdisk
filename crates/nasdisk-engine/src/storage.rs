@@ -220,6 +220,28 @@ impl MemStorage {
         v.durable.clear();
     }
 
+    /// Like [`MemStorage::power_loss`], but decided sector by sector, so
+    /// that writes can be torn: `keep(index, offset)` is asked for every
+    /// sector of every write since the last flush, in order.
+    pub fn power_loss_torn(&self, mut keep: impl FnMut(usize, u64) -> bool) {
+        let v = self.volatile.as_ref().expect("power_loss_torn needs with_volatile_cache");
+        let mut v = v.lock().unwrap();
+        let s = self.sector as u64;
+        for (&sec, old) in &v.durable {
+            self.raw_write(sec * s, old);
+        }
+        for (i, (off, data)) in v.log.iter().enumerate() {
+            for (j, piece) in data.chunks(s as usize).enumerate() {
+                let at = off + j as u64 * s;
+                if keep(i, at) {
+                    self.raw_write(at, piece);
+                }
+            }
+        }
+        v.log.clear();
+        v.durable.clear();
+    }
+
     fn check(&self, off: u64, len: usize) -> io::Result<()> {
         check_range(off, len as u64, self.sector, self.size)
     }

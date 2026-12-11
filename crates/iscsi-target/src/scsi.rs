@@ -1,7 +1,8 @@
 //! SCSI command emulation for one direct-access logical unit: the SPC-4 and
 //! SBC-3 subset that Windows, Linux and libiscsi use.
 
-use crate::device::BlockDevice;
+use crate::device::{BlockDevice, DeviceFailure};
+use std::io;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 
@@ -23,6 +24,8 @@ pub struct Sense {
 
 impl Sense {
     pub const NO_SENSE: Sense = Sense { key: 0x0, asc: 0x00, ascq: 0x00 };
+    pub const NOT_READY: Sense = Sense { key: 0x2, asc: 0x04, ascq: 0x00 };
+    pub const NOT_READY_IN_PROGRESS: Sense = Sense { key: 0x2, asc: 0x04, ascq: 0x07 };
     pub const UNRECOVERED_READ_ERROR: Sense = Sense { key: 0x3, asc: 0x11, ascq: 0x00 };
     pub const WRITE_ERROR: Sense = Sense { key: 0x3, asc: 0x0c, ascq: 0x00 };
     pub const INTERNAL_TARGET_FAILURE: Sense = Sense { key: 0x4, asc: 0x44, ascq: 0x00 };
@@ -98,11 +101,20 @@ pub struct LogicalUnit {
 pub struct CommandStats {
     ops: [AtomicU64; 256],
     fua_writes: AtomicU64,
+    /// Commands that failed because the device was not ready.
+    not_ready: AtomicU64,
+    /// Commands that failed with a medium or hardware error.
+    errors: AtomicU64,
 }
 
 impl Default for CommandStats {
     fn default() -> Self {
-        CommandStats { ops: std::array::from_fn(|_| AtomicU64::new(0)), fua_writes: AtomicU64::new(0) }
+        CommandStats {
+            ops: std::array::from_fn(|_| AtomicU64::new(0)),
+            fua_writes: AtomicU64::new(0),
+            not_ready: AtomicU64::new(0),
+            errors: AtomicU64::new(0),
+        }
     }
 }
 
@@ -128,9 +140,11 @@ impl CommandStats {
                 }
             }
         }
-        let fua = self.fua_writes.load(Ordering::Relaxed);
-        if fua > 0 {
-            parts.push(format!("FUA writes {fua}"));
+        for (name, n) in [("FUA writes", &self.fua_writes), ("not ready", &self.not_ready), ("errors", &self.errors)] {
+            let n = n.load(Ordering::Relaxed);
+            if n > 0 {
+                parts.push(format!("{name} {n}"));
+            }
         }
         parts.join(", ")
     }
@@ -345,6 +359,30 @@ impl LogicalUnit {
         }
     }
 
+    /// The sense data for a failed device request: the failure the device
+    /// asked to report, or `default` (a medium error).
+    fn failed(&self, e: &io::Error, default: Sense, what: impl FnOnce() -> String) -> Sense {
+        match DeviceFailure::of(e) {
+            Some(f @ (DeviceFailure::NotReadyRetry | DeviceFailure::NotReady)) => {
+                // The device reports outages itself; one line per command
+                // would flood the log while one lasts.
+                self.stats.not_ready.fetch_add(1, Ordering::Relaxed);
+                crate::debug!("{} failed (not ready): {}", what(), e);
+                f.sense()
+            }
+            Some(f) => {
+                self.stats.errors.fetch_add(1, Ordering::Relaxed);
+                crate::warn!("{} failed: {}", what(), e);
+                f.sense()
+            }
+            None => {
+                self.stats.errors.fetch_add(1, Ordering::Relaxed);
+                crate::warn!("{} failed: {}", what(), e);
+                default
+            }
+        }
+    }
+
     fn check_range(&self, lba: u64, blocks: u64) -> Result<(), Sense> {
         match lba.checked_add(blocks) {
             Some(end) if end <= self.dev.num_blocks() => Ok(()),
@@ -366,8 +404,7 @@ impl LogicalUnit {
         }
         din.resize(rw.blocks as usize * self.block_size(), 0);
         self.dev.read(rw.lba, din).map_err(|e| {
-            crate::warn!("read of {} blocks at {} failed: {}", rw.blocks, rw.lba, e);
-            Sense::UNRECOVERED_READ_ERROR
+            self.failed(&e, Sense::UNRECOVERED_READ_ERROR, || format!("read of {} blocks at {}", rw.blocks, rw.lba))
         })
     }
 
@@ -393,10 +430,9 @@ impl LogicalUnit {
         if blocks == 0 {
             return Ok(());
         }
-        self.dev.write(rw.lba, &dout[..blocks * bs], rw.fua).map_err(|e| {
-            crate::warn!("write of {} blocks at {} failed: {}", blocks, rw.lba, e);
-            Sense::WRITE_ERROR
-        })
+        self.dev
+            .write(rw.lba, &dout[..blocks * bs], rw.fua)
+            .map_err(|e| self.failed(&e, Sense::WRITE_ERROR, || format!("write of {blocks} blocks at {}", rw.lba)))
     }
 
     fn verify(&self, cdb: &[u8], dout: &[u8]) -> Result<(), Sense> {
@@ -422,7 +458,9 @@ impl LogicalUnit {
             return Ok(());
         }
         let mut cur = vec![0u8; blocks * bs];
-        self.dev.read(rw.lba, &mut cur).map_err(|_| Sense::UNRECOVERED_READ_ERROR)?;
+        self.dev.read(rw.lba, &mut cur).map_err(|e| {
+            self.failed(&e, Sense::UNRECOVERED_READ_ERROR, || format!("verify of {blocks} blocks at {}", rw.lba))
+        })?;
         let same = match check {
             1 => cur[..] == dout[..blocks * bs],
             _ => cur.chunks_exact(bs).all(|b| b == &dout[..bs]),
@@ -441,10 +479,7 @@ impl LogicalUnit {
             (be64(&cdb[2..10]), be32(&cdb[10..14]) as u64)
         };
         self.check_range(lba, blocks)?;
-        self.dev.flush().map_err(|e| {
-            crate::warn!("flush failed: {}", e);
-            Sense::WRITE_ERROR
-        })
+        self.dev.flush().map_err(|e| self.failed(&e, Sense::WRITE_ERROR, || "flush".to_string()))
     }
 
     fn unmap(&self, cdb: &[u8], dout: &[u8]) -> Result<(), Sense> {
@@ -481,10 +516,9 @@ impl LogicalUnit {
         }
         for &(lba, n) in &descs {
             if n > 0 {
-                self.dev.unmap(lba, n).map_err(|e| {
-                    crate::warn!("unmap of {} blocks at {} failed: {}", n, lba, e);
-                    Sense::WRITE_ERROR
-                })?;
+                self.dev
+                    .unmap(lba, n)
+                    .map_err(|e| self.failed(&e, Sense::WRITE_ERROR, || format!("unmap of {n} blocks at {lba}")))?;
             }
         }
         Ok(())
@@ -629,7 +663,10 @@ impl LogicalUnit {
         if self.dev.supports_unmap() {
             b[20..24].copy_from_slice(&self.max_unmap_blocks.to_be_bytes());
             b[24..28].copy_from_slice(&self.max_unmap_descriptors.to_be_bytes());
-            b[28..32].copy_from_slice(&gran.to_be_bytes());
+            b[28..32].copy_from_slice(&self.dev.optimal_unmap_blocks().max(1).to_be_bytes());
+            // UGAVALID, unmap granularity alignment 0: granules start at
+            // LBA 0.
+            b[32] = 0x80;
         }
     }
 
@@ -789,6 +826,9 @@ mod tests {
         fn unmap_reads_zero(&self) -> bool {
             true
         }
+        fn optimal_unmap_blocks(&self) -> u32 {
+            128
+        }
     }
 
     fn lu(blocks: usize) -> LogicalUnit {
@@ -834,6 +874,19 @@ mod tests {
         }
         let o = lu.execute(Some(0), &cdb(&[0x12, 1, 0x89, 0, 255, 0]), &[], &mut din);
         assert_eq!(o, Outcome::check(Sense::INVALID_FIELD_IN_CDB));
+    }
+
+    #[test]
+    fn block_limits_report_the_unmap_granularity() {
+        let lu = lu(64);
+        let mut din = Vec::new();
+        assert_eq!(lu.execute(Some(0), &cdb(&[0x12, 1, 0xb0, 0, 255, 0]), &[], &mut din), Outcome::GOOD);
+        let be32 = |at: usize| u32::from_be_bytes(din[at..at + 4].try_into().unwrap());
+        // Optimal transfer length granularity: the physical block.
+        assert_eq!(u16::from_be_bytes([din[6], din[7]]), 8);
+        // The device's optimal unmap granularity, valid and aligned to LBA 0.
+        assert_eq!(be32(28), 128);
+        assert_eq!(be32(32), 0x8000_0000);
     }
 
     #[test]
@@ -893,6 +946,90 @@ mod tests {
         let o = lu.execute(Some(0), &cdb(&[0x1a, 0, 0x3f, 0, 255, 0]), &[], &mut din);
         assert_eq!(o, Outcome::GOOD);
         assert_eq!(din[0] as usize, din.len() - 1);
+    }
+
+    /// A device whose every request fails with `fail`.
+    struct Failing(Option<DeviceFailure>);
+
+    impl BlockDevice for Failing {
+        fn block_size(&self) -> u32 {
+            512
+        }
+        fn num_blocks(&self) -> u64 {
+            64
+        }
+        fn read(&self, _: u64, _: &mut [u8]) -> io::Result<()> {
+            Err(self.err())
+        }
+        fn write(&self, _: u64, _: &[u8], _: bool) -> io::Result<()> {
+            Err(self.err())
+        }
+        fn flush(&self) -> io::Result<()> {
+            Err(self.err())
+        }
+        fn unmap(&self, _: u64, _: u64) -> io::Result<()> {
+            Err(self.err())
+        }
+    }
+
+    impl Failing {
+        fn err(&self) -> io::Error {
+            match self.0 {
+                Some(f) => f.error("the NAS is not reachable"),
+                None => io::Error::other("bad block"),
+            }
+        }
+    }
+
+    #[test]
+    fn device_failures_report_their_own_sense_data() {
+        let ident = Identity {
+            vendor: "NASDISK".into(),
+            product: "test".into(),
+            revision: "0001".into(),
+            serial: "TEST0001".into(),
+        };
+        let unmap_list = {
+            let mut p = vec![0u8; 24];
+            p[1] = 22;
+            p[3] = 16;
+            p[8..16].copy_from_slice(&0u64.to_be_bytes());
+            p[16..20].copy_from_slice(&8u32.to_be_bytes());
+            p
+        };
+        let cases = [
+            (None, None),
+            (Some(DeviceFailure::NotReadyRetry), Some(Sense::NOT_READY_IN_PROGRESS)),
+            (Some(DeviceFailure::NotReady), Some(Sense::NOT_READY)),
+            (Some(DeviceFailure::Hardware), Some(Sense::INTERNAL_TARGET_FAILURE)),
+        ];
+        for (failure, want) in cases {
+            let lu = LogicalUnit::new(Arc::new(Failing(failure)), &ident);
+            let block = [0u8; 512];
+            let commands: [(&[u8], &[u8], Sense); 5] = [
+                (&[0x28, 0, 0, 0, 0, 0, 0, 0, 1, 0], &[], Sense::UNRECOVERED_READ_ERROR),
+                (&[0x2a, 0, 0, 0, 0, 0, 0, 0, 1, 0], &block, Sense::WRITE_ERROR),
+                (&[0x2f, 0x02, 0, 0, 0, 0, 0, 0, 1, 0], &block, Sense::UNRECOVERED_READ_ERROR),
+                (&[0x35, 0, 0, 0, 0, 0, 0, 0, 0, 0], &[], Sense::WRITE_ERROR),
+                (&[0x42, 0, 0, 0, 0, 0, 0, 0, 24, 0], &unmap_list, Sense::WRITE_ERROR),
+            ];
+            for (c, dout, medium) in commands {
+                let mut din = Vec::new();
+                let o = lu.execute(Some(0), &cdb(c), dout, &mut din);
+                assert_eq!(o, Outcome::check(want.unwrap_or(medium)), "{failure:?}, opcode {:#04x}", c[0]);
+            }
+            let summary = lu.stats.summary();
+            match failure {
+                Some(DeviceFailure::NotReadyRetry | DeviceFailure::NotReady) => {
+                    assert!(summary.contains("not ready 5") && !summary.contains("errors"), "{summary}")
+                }
+                _ => assert!(summary.contains("errors 5") && !summary.contains("not ready"), "{summary}"),
+            }
+        }
+        let e = DeviceFailure::NotReady.error("away");
+        assert_eq!(DeviceFailure::of(&e), Some(DeviceFailure::NotReady));
+        assert_eq!(e.to_string(), "away");
+        assert_eq!(DeviceFailure::of(&io::Error::other("x")), None);
     }
 
     #[test]

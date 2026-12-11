@@ -145,7 +145,9 @@ fn get_label(b: &[u8]) -> String {
 ///
 /// Layout: magic 0..16, version 16, flags 20, generation 24, image uuid 32,
 /// cache uuid 48, virtual size 64, data offset 72, logical block 80, physical
-/// block 84, created 88, attached 96, label 128..192, CRC 4092.
+/// block 84, created 88, attached 96, sequence 104, marker 112, label
+/// 128..192, CRC 4092. Headers written before sequence and marker existed
+/// hold zeros there.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ImageHeader {
     pub version: u32,
@@ -164,6 +166,15 @@ pub struct ImageHeader {
     /// Seconds since the Unix epoch.
     pub created: u64,
     pub attached: u64,
+    /// Counts header writes within a generation. Each write goes to the
+    /// copy that does not hold the newest header, so a torn write leaves
+    /// the previous one. Zero in headers that predate it.
+    pub sequence: u64,
+    /// Write-back: the cache's verified log position when this header was
+    /// written. Writeback writes it just before the NAS flush that makes
+    /// the data before it durable, so the marker on the NAS is never behind
+    /// the cache's verified point unless the volume went back in time.
+    pub marker: u64,
     pub label: String,
 }
 
@@ -182,6 +193,8 @@ impl ImageHeader {
         put_u32(&mut b, 84, self.physical_block);
         put_u64(&mut b, 88, self.created);
         put_u64(&mut b, 96, self.attached);
+        put_u64(&mut b, 104, self.sequence);
+        put_u64(&mut b, 112, self.marker);
         put_label(&mut b, &self.label);
         seal(&mut b);
         b
@@ -206,6 +219,8 @@ impl ImageHeader {
             physical_block: get_u32(b, 84),
             created: get_u64(b, 88),
             attached: get_u64(b, 96),
+            sequence: get_u64(b, 104),
+            marker: get_u64(b, 112),
             label: get_label(b),
         };
         if h.version != FORMAT_VERSION {
@@ -244,15 +259,51 @@ pub fn read_image(nas: &dyn crate::Storage) -> io::Result<ImageState> {
     if blocks.iter().all(|b| b.iter().all(|&x| x == 0)) {
         return Ok(ImageState::Blank);
     }
-    let copies = [ImageHeader::decode(&blocks[0]), ImageHeader::decode(&blocks[1])];
-    let (header, copy) = newest(copies, |h| h.generation)?;
+    pick_image([ImageHeader::decode(&blocks[0]), ImageHeader::decode(&blocks[1])])
+}
+
+/// The newest of two decoded header copies: the higher generation, then the
+/// higher sequence. Comparing the generation first also orders headers
+/// written by versions that leave the sequence at zero.
+pub fn pick_image(copies: [io::Result<ImageHeader>; 2]) -> io::Result<ImageState> {
+    let [a, b] = copies;
+    let (header, copy) = match (a, b) {
+        (Ok(a), Ok(b)) => {
+            if (b.generation, b.sequence) > (a.generation, a.sequence) {
+                (b, 1)
+            } else {
+                (a, 0)
+            }
+        }
+        (Ok(a), Err(_)) => (a, 0),
+        (Err(_), Ok(b)) => (b, 1),
+        (Err(e), Err(_)) => return Err(e),
+    };
     Ok(ImageState::Formatted { header, copy })
 }
 
-/// Writes a volume header into the copy chosen by its generation, so the
-/// other copy keeps the previous generation. The caller flushes.
-pub fn write_image(nas: &dyn crate::Storage, h: &ImageHeader) -> io::Result<()> {
-    nas.write_at(IMAGE_HEADER_OFFSETS[(h.generation % 2) as usize], &h.encode())
+/// Writes the header that follows `h`, the newest header, found in copy
+/// `copy`: it applies `change`, counts the write in the sequence and puts
+/// it in the other copy, so that a torn write leaves `h`. Returns the
+/// header written and its copy. The caller flushes.
+pub fn write_next_image(
+    nas: &dyn crate::Storage,
+    h: &ImageHeader,
+    copy: usize,
+    change: impl FnOnce(&mut ImageHeader),
+) -> io::Result<(ImageHeader, usize)> {
+    let next = next_image(h, change);
+    let other = 1 - copy.min(1);
+    nas.write_at(IMAGE_HEADER_OFFSETS[other], &next.encode())?;
+    Ok((next, other))
+}
+
+/// The header that follows `h` after `change`, with its sequence counted.
+pub fn next_image(h: &ImageHeader, change: impl FnOnce(&mut ImageHeader)) -> ImageHeader {
+    let mut next = h.clone();
+    change(&mut next);
+    next.sequence = h.sequence + 1;
+    next
 }
 
 /// Superblock state: the cache was closed cleanly and its map was saved.
@@ -269,7 +320,8 @@ pub const NO_CHECKPOINT: u32 = u32::MAX;
 /// size 84, slot count 88, data offset 96, checkpoint offsets 104 and 112,
 /// checkpoint area size 120, checkpoint copy 128, checkpoint entries 136,
 /// checkpoint CRC 144, log offset 152, log size 160, created 168, closed
-/// 176, CRC 4092.
+/// 176, log tail 184, log tail sequence 192, log epoch 200, log head 208,
+/// boot 216, log tail boot 224, CRC 4092.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Superblock {
     pub version: u32,
@@ -288,6 +340,19 @@ pub struct Superblock {
     pub checkpoint_crc: u32,
     pub created: u64,
     pub closed: u64,
+    /// The write log's tail: every record before it is durable on the NAS.
+    pub log_tail: u64,
+    /// Sequence number of the record expected at the tail.
+    pub log_tail_seq: u64,
+    /// Epoch number for the next records, at the last update.
+    pub log_epoch: u64,
+    /// End of the last record, written at a clean close (0 otherwise).
+    pub log_head: u64,
+    /// Counts opens; stamped on log records (see [`crate::log`]).
+    pub boot: u64,
+    /// The lowest boot number the record at the log's tail can have: a
+    /// record there from an earlier boot is stale.
+    pub log_tail_boot: u64,
 }
 
 /// Where everything lives on the cache device.
@@ -304,23 +369,42 @@ pub struct Layout {
     /// The two areas that hold saved cache maps.
     pub checkpoint_offsets: [u64; 2],
     pub checkpoint_size: u64,
-    /// The write log (later phases; empty in this version).
+    /// The write log; empty for a write-through cache.
     pub log_offset: u64,
     pub log_size: u64,
 }
 
+/// Smallest write log the format accepts. Records are split to at most a
+/// quarter of the log, so any size works; tools should suggest far more
+/// (see [`SUGGESTED_MIN_LOG_SIZE`]).
+pub const MIN_LOG_SIZE: u64 = 1 << 20;
+
+/// Smallest write log worth using on a real disk: room for several records
+/// of the largest size.
+pub const SUGGESTED_MIN_LOG_SIZE: u64 = 64 << 20;
+
 impl Layout {
-    /// Lays out a cache device of `size` bytes: superblocks in the first MiB,
-    /// then two checkpoint areas, then the line slots.
+    /// Lays out a write-through cache device of `size` bytes.
     pub fn compute(size: u64) -> Option<Layout> {
+        Self::compute_with_log(size, 0)
+    }
+
+    /// Lays out a cache device of `size` bytes: superblocks in the first MiB,
+    /// two checkpoint areas, a write log of `log_size` bytes (0, or a
+    /// multiple of 1 MiB of at least [`MIN_LOG_SIZE`]), then the line slots.
+    pub fn compute_with_log(size: u64, log_size: u64) -> Option<Layout> {
         let total = size / MIB * MIB;
-        if total < 4 * MIB {
+        if log_size != 0 && (log_size % MIB != 0 || log_size < MIN_LOG_SIZE) {
             return None;
         }
-        let avail = total - MIB;
+        if total < 4 * MIB + log_size {
+            return None;
+        }
+        let avail = total - MIB - log_size;
         let est = avail / (LINE_SIZE + 2 * ENTRY_SIZE as u64);
         let checkpoint_size = (HEADER_SIZE as u64 + est * ENTRY_SIZE as u64).next_multiple_of(MIB);
-        let data_offset = MIB + 2 * checkpoint_size;
+        let log_offset = MIB + 2 * checkpoint_size;
+        let data_offset = log_offset + log_size;
         if data_offset >= total {
             return None;
         }
@@ -339,8 +423,8 @@ impl Layout {
             data_offset,
             checkpoint_offsets: [MIB, MIB + checkpoint_size],
             checkpoint_size,
-            log_offset: data_offset,
-            log_size: 0,
+            log_offset,
+            log_size,
         })
     }
 
@@ -352,11 +436,13 @@ impl Layout {
             && self.total <= device_size
             && self.slots >= 2
             && self.slots <= u32::MAX as u64
-            && self.log_size == 0
+            && (self.log_size == 0 || (self.log_size % MIB == 0 && self.log_size >= MIN_LOG_SIZE))
+            && self.log_offset % MIB == 0
             && self.data_offset % MIB == 0
             && self.checkpoint_offsets[0] >= MIB
             && self.checkpoint_offsets[1] >= self.checkpoint_offsets[0] + self.checkpoint_size
-            && self.checkpoint_offsets[1] + self.checkpoint_size <= self.data_offset
+            && self.checkpoint_offsets[1] + self.checkpoint_size <= self.log_offset
+            && self.log_offset.checked_add(self.log_size).is_some_and(|e| e <= self.data_offset)
             && HEADER_SIZE as u64 + self.slots * ENTRY_SIZE as u64 <= self.checkpoint_size
             && self
                 .slots
@@ -399,6 +485,12 @@ impl Superblock {
         put_u64(&mut b, 160, l.log_size);
         put_u64(&mut b, 168, self.created);
         put_u64(&mut b, 176, self.closed);
+        put_u64(&mut b, 184, self.log_tail);
+        put_u64(&mut b, 192, self.log_tail_seq);
+        put_u64(&mut b, 200, self.log_epoch);
+        put_u64(&mut b, 208, self.log_head);
+        put_u64(&mut b, 216, self.boot);
+        put_u64(&mut b, 224, self.log_tail_boot);
         seal(&mut b);
         b
     }
@@ -433,6 +525,12 @@ impl Superblock {
             checkpoint_crc: get_u32(b, 144),
             created: get_u64(b, 168),
             closed: get_u64(b, 176),
+            log_tail: get_u64(b, 184),
+            log_tail_seq: get_u64(b, 192),
+            log_epoch: get_u64(b, 200),
+            log_head: get_u64(b, 208),
+            boot: get_u64(b, 216),
+            log_tail_boot: get_u64(b, 224),
         };
         if s.version != FORMAT_VERSION {
             return Err(bad(format!("cache version {} is not supported; create the cache again", s.version)));
@@ -539,6 +637,8 @@ mod tests {
             physical_block: 4096,
             created: 1_765_000_000,
             attached: 0,
+            sequence: 3,
+            marker: 1 << 30,
             label: "steam".into(),
         }
     }
@@ -570,22 +670,44 @@ mod tests {
     fn newest_valid_image_copy_wins() {
         let nas = MemStorage::new(4 << 20, 4096);
         assert!(matches!(read_image(&nas).unwrap(), ImageState::Blank));
-        let mut h = image();
-        write_image(&nas, &h).unwrap(); // generation 7 -> copy B
-        h.generation = 8;
-        write_image(&nas, &h).unwrap(); // copy A
+        let h = image();
+        nas.write_at(IMAGE_HEADER_OFFSETS[0], &h.encode()).unwrap();
+        let (h2, copy) = write_next_image(&nas, &h, 0, |h| h.marker += 1).unwrap();
+        assert_eq!((h2.sequence, h2.marker, copy), (4, (1 << 30) + 1, 1));
+        let (h3, copy) = write_next_image(&nas, &h2, 1, |h| h.generation += 1).unwrap();
+        assert_eq!((h3.sequence, h3.generation, copy), (5, 8, 0));
         match read_image(&nas).unwrap() {
-            ImageState::Formatted { header, copy } => assert_eq!((header.generation, copy), (8, 0)),
+            ImageState::Formatted { header, copy } => assert_eq!((header, copy), (h3.clone(), 0)),
             s => panic!("{s:?}"),
         }
-        // Damage copy A: copy B (generation 7) takes over.
+        // Damage copy A: copy B takes over.
         nas.write_at(0, &[0xffu8; 4096]).unwrap();
         match read_image(&nas).unwrap() {
-            ImageState::Formatted { header, copy } => assert_eq!((header.generation, copy), (7, 1)),
+            ImageState::Formatted { header, copy } => assert_eq!((header, copy), (h2, 1)),
             s => panic!("{s:?}"),
         }
         nas.write_at(64 << 10, &[0xffu8; 4096]).unwrap();
         assert!(read_image(&nas).is_err());
+    }
+
+    #[test]
+    fn a_higher_generation_wins_over_a_higher_sequence() {
+        // A version that predates the sequence writes zeros there: its
+        // header is newer when its generation is.
+        let mut old = image();
+        old.generation = 9;
+        old.sequence = 0;
+        let new = image();
+        match pick_image([Ok(new.clone()), Ok(old.clone())]).unwrap() {
+            ImageState::Formatted { header, copy } => assert_eq!((header.generation, copy), (9, 1)),
+            s => panic!("{s:?}"),
+        }
+        let mut same_gen = new.clone();
+        same_gen.sequence += 1;
+        match pick_image([Ok(same_gen), Ok(new)]).unwrap() {
+            ImageState::Formatted { header, copy } => assert_eq!((header.sequence, copy), (4, 0)),
+            s => panic!("{s:?}"),
+        }
     }
 
     #[test]
@@ -605,6 +727,27 @@ mod tests {
     }
 
     #[test]
+    fn layouts_with_a_log() {
+        assert!(Layout::compute_with_log(1 << 30, 1 << 19).is_none(), "too small a log");
+        assert!(Layout::compute_with_log(1 << 30, MIN_LOG_SIZE + 4096).is_none(), "not whole MiB");
+        assert!(Layout::compute_with_log(MIN_LOG_SIZE + 2 * MIB, MIN_LOG_SIZE).is_none(), "no room for slots");
+        for (size, log) in
+            [(16u64 << 20, MIN_LOG_SIZE), (256 << 20, 64 << 20), (48 << 30, 8 << 30), ((1 << 40) + 12345, 32 << 30)]
+        {
+            let l = Layout::compute_with_log(size, log).unwrap();
+            l.validate(size).unwrap();
+            assert_eq!(l.log_size, log);
+            assert_eq!(l.log_offset, l.checkpoint_offsets[1] + l.checkpoint_size);
+            assert_eq!(l.data_offset, l.log_offset + log);
+            assert!(l.data_offset + l.slots * LINE_SIZE <= l.total);
+        }
+        // Without a log the layout is what earlier versions made.
+        let a = Layout::compute(48 << 30).unwrap();
+        assert_eq!(a.log_offset, a.data_offset);
+        assert_eq!(a, Layout::compute_with_log(48 << 30, 0).unwrap());
+    }
+
+    #[test]
     fn superblock_roundtrip_and_alternation() {
         let ssd = MemStorage::new(64 << 20, 4096);
         let mut s = Superblock {
@@ -620,6 +763,12 @@ mod tests {
             checkpoint_crc: 0,
             created: 1,
             closed: 0,
+            log_tail: 5 << 20,
+            log_tail_seq: 9,
+            log_epoch: 3,
+            log_head: 0,
+            boot: 2,
+            log_tail_boot: 2,
         };
         assert_eq!(Superblock::decode(&s.encode()).unwrap(), s);
         write_superblock(&ssd, &s).unwrap();

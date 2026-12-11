@@ -238,11 +238,13 @@ fn blank_and_dirty_volumes_are_refused() {
     assert!(err.to_string().contains("blank"), "{err}");
 
     let p = ImageParams { image_uuid: image_uuid(), virtual_size: Some(10 * MIB), label: "x".into(), discard: false };
-    let mut h = format_image(&*nas, &p).unwrap();
+    let h = format_image(&*nas, &p).unwrap();
     assert_eq!(h.virtual_size, 10 * MIB);
-    h.flags = format::IMAGE_DIRTY;
-    h.generation += 1;
-    format::write_image(&*nas, &h).unwrap();
+    format::write_next_image(&*nas, &h, 0, |h| {
+        h.flags = format::IMAGE_DIRTY;
+        h.generation += 1;
+    })
+    .unwrap();
     let err = Engine::open(nas.clone(), ssd.clone(), Options::default()).err().unwrap();
     assert!(err.to_string().contains("has not reached the NAS"), "{err}");
 

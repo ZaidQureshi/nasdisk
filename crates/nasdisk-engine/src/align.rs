@@ -153,6 +153,12 @@ impl BufPool {
 
     /// A buffer of `len` bytes with unspecified contents.
     pub fn get(&self, len: usize) -> PoolBuf<'_> {
+        PoolBuf { pool: self, buf: Some(self.take(len)) }
+    }
+
+    /// A buffer of `len` bytes (contents unspecified) that the caller owns;
+    /// [`BufPool::put`] returns it.
+    pub fn take(&self, len: usize) -> AlignedBuf {
         let mut b = {
             let mut free = self.free.lock().unwrap_or_else(|e| e.into_inner());
             match free.iter().position(|b| b.capacity() >= len) {
@@ -162,10 +168,11 @@ impl BufPool {
         };
         b.clear();
         b.set_len(len);
-        PoolBuf { pool: self, buf: Some(b) }
+        b
     }
 
-    fn put(&self, b: AlignedBuf) {
+    /// Keeps a buffer for later [`BufPool::take`]s.
+    pub fn put(&self, b: AlignedBuf) {
         if b.capacity() <= self.max_bytes {
             let mut free = self.free.lock().unwrap_or_else(|e| e.into_inner());
             if free.len() < self.keep {

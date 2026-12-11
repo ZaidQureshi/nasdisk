@@ -39,10 +39,43 @@ pub(crate) struct Slot {
     /// S3-FIFO access frequency, 0 to 3.
     pub freq: u8,
     pub queue: Queue,
+    /// Blocks writeback copied here from the batch ending at `pending_tag`:
+    /// not valid until a verify covers that batch (see the writeback
+    /// module).
+    pub pending: u64,
+    pub pending_tag: u64,
 }
 
 impl Slot {
-    const FREE: Slot = Slot { line: 0, valid: 0, referenced: 0, epoch: 0, pins: 0, freq: 0, queue: Queue::Free };
+    const FREE: Slot = Slot {
+        line: 0,
+        valid: 0,
+        referenced: 0,
+        epoch: 0,
+        pins: 0,
+        freq: 0,
+        queue: Queue::Free,
+        pending: 0,
+        pending_tag: 0,
+    };
+
+    /// Neither valid nor pending blocks: a slot that may be given up.
+    fn empty(&self) -> bool {
+        self.valid == 0 && self.pending == 0
+    }
+}
+
+/// What [`Index::add_pending`] did.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum AddPending {
+    /// The slot had no pending blocks: these are the first of their batch.
+    New,
+    /// The slot already held pending blocks of this batch.
+    Added,
+    /// The slot held pending blocks of an older batch: they were dropped.
+    Replaced(u64),
+    /// The slot holds pending blocks of a newer batch: these were dropped.
+    Refused,
 }
 
 /// Writes and fills in flight on one line.
@@ -181,6 +214,8 @@ impl Index {
         slot.valid = 0;
         slot.referenced = 0;
         slot.freq = 0;
+        slot.pending = 0;
+        slot.pending_tag = 0;
         slot.epoch = slot.epoch.wrapping_add(1);
         let e = (s, slot.epoch);
         if to_main {
@@ -285,6 +320,7 @@ impl Index {
         slot.valid = 0;
         slot.referenced = 0;
         slot.freq = 0;
+        slot.pending = 0;
         let line = slot.line;
         self.map.remove(&line);
     }
@@ -312,11 +348,12 @@ impl Index {
         self.slots[s as usize].pins += 1;
     }
 
-    /// Drops a pin; a slot left with no valid blocks becomes free.
+    /// Drops a pin; a slot left with no valid or pending blocks becomes
+    /// free.
     pub fn unpin(&mut self, s: u32) {
         let slot = &mut self.slots[s as usize];
         slot.pins -= 1;
-        if slot.pins == 0 && slot.valid == 0 {
+        if slot.pins == 0 && slot.empty() {
             self.release(s);
         }
     }
@@ -346,16 +383,65 @@ impl Index {
         slot.referenced &= !blocks;
     }
 
-    /// Forgets blocks of a line, if it is cached; an unpinned slot left
-    /// with no valid blocks becomes free.
+    /// Forgets blocks of a line (valid or pending), if it is cached; an
+    /// unpinned slot left with neither becomes free.
     pub fn invalidate(&mut self, line: u64, blocks: u64) {
         if let Some(s) = self.lookup(line) {
             let slot = &mut self.slots[s as usize];
             slot.valid &= !blocks;
             slot.referenced &= !blocks;
-            if slot.valid == 0 && slot.pins == 0 {
+            slot.pending &= !blocks;
+            if slot.empty() && slot.pins == 0 {
                 self.release(s);
             }
+        }
+    }
+
+    /// Adds pending blocks of the batch ending at `tag` to a pinned slot.
+    /// A slot holds the pending blocks of one batch only: the older batch's
+    /// blocks give way.
+    pub fn add_pending(&mut self, s: u32, blocks: u64, tag: u64) -> AddPending {
+        let slot = &mut self.slots[s as usize];
+        debug_assert!(slot.pins > 0);
+        if slot.pending == 0 {
+            slot.pending = blocks;
+            slot.pending_tag = tag;
+            return AddPending::New;
+        }
+        match slot.pending_tag.cmp(&tag) {
+            std::cmp::Ordering::Equal => {
+                slot.pending |= blocks;
+                AddPending::Added
+            }
+            std::cmp::Ordering::Less => {
+                let dropped = slot.pending;
+                slot.pending = blocks;
+                slot.pending_tag = tag;
+                AddPending::Replaced(dropped)
+            }
+            std::cmp::Ordering::Greater => AddPending::Refused,
+        }
+    }
+
+    /// The pending blocks of the batch ending at `tag` in slot `s`, if the
+    /// slot still holds `line` as allocated at `epoch`.
+    pub fn pending_of(&self, s: u32, epoch: u32, line: u64, tag: u64) -> u64 {
+        let slot = &self.slots[s as usize];
+        if slot.epoch == epoch && slot.line == line && slot.queue != Queue::Free && slot.pending_tag == tag {
+            slot.pending
+        } else {
+            0
+        }
+    }
+
+    /// Makes `blocks` of a slot's pending blocks valid and drops the rest;
+    /// an unpinned slot left empty becomes free.
+    pub fn settle_pending(&mut self, s: u32, blocks: u64) {
+        let slot = &mut self.slots[s as usize];
+        slot.valid |= blocks & slot.pending;
+        slot.pending = 0;
+        if slot.empty() && slot.pins == 0 {
+            self.release(s);
         }
     }
 
@@ -375,6 +461,12 @@ impl Index {
                 self.busy.remove(&line);
             }
         }
+    }
+
+    /// Every cached line: (slot, line, valid blocks) (tests).
+    #[cfg(test)]
+    pub fn cached(&self) -> Vec<(u32, u64, u64)> {
+        self.map.iter().map(|(&line, &s)| (s, line, self.slots[s as usize].valid)).collect()
     }
 
     pub fn idle(&self) -> bool {
@@ -442,8 +534,17 @@ impl Index {
             };
             used[s] = true;
             let slot = &mut self.slots[s];
-            *slot =
-                Slot { line: e.line, valid: e.valid, referenced: e.referenced, epoch: 1, pins: 0, freq: e.freq, queue };
+            *slot = Slot {
+                line: e.line,
+                valid: e.valid,
+                referenced: e.referenced,
+                epoch: 1,
+                pins: 0,
+                freq: e.freq,
+                queue,
+                pending: 0,
+                pending_tag: 0,
+            };
             if queue == Queue::Small {
                 self.small.push_back((e.slot, 1));
                 self.small_live += 1;
@@ -553,6 +654,38 @@ mod tests {
         assert!(ix.lookup(8).is_some());
         ix.unpin(s);
         assert!(ix.lookup(8).is_none());
+    }
+
+    #[test]
+    fn pending_blocks_keep_a_slot_until_settled_or_invalidated() {
+        let mut ix = Index::new(4, 25, 1);
+        let s = ix.allocate(5).unwrap();
+        ix.pin(s);
+        assert_eq!(ix.add_pending(s, 0b0110, 100), AddPending::New);
+        assert_eq!(ix.add_pending(s, 0b1000, 100), AddPending::Added);
+        ix.unpin(s);
+        // Pending blocks are not valid, but the slot stays.
+        assert_eq!((ix.lookup(5), ix.slot(s).valid), (Some(s), 0));
+        let ep = ix.slot(s).epoch;
+        assert_eq!(ix.pending_of(s, ep, 5, 100), 0b1110);
+        assert_eq!(ix.pending_of(s, ep, 5, 99), 0);
+        // A write clears pending blocks as it clears valid ones.
+        ix.invalidate(5, 0b0010);
+        assert_eq!(ix.pending_of(s, ep, 5, 100), 0b1100);
+        ix.settle_pending(s, 0b0100);
+        assert_eq!((ix.slot(s).valid, ix.slot(s).pending), (0b0100, 0));
+        // A newer batch replaces an older one's pending blocks; an older
+        // batch's never replace a newer one's.
+        ix.pin(s);
+        assert_eq!(ix.add_pending(s, 0b1, 200), AddPending::New);
+        assert_eq!(ix.add_pending(s, 0b10000, 300), AddPending::Replaced(0b1));
+        assert_eq!(ix.add_pending(s, 0b100000, 250), AddPending::Refused);
+        ix.unpin(s);
+        // Dropping every pending block of a slot with nothing valid frees it.
+        ix.invalidate(5, 0b0100);
+        assert!(ix.lookup(5).is_some());
+        ix.settle_pending(s, 0);
+        assert!(ix.lookup(5).is_none());
     }
 
     #[test]
