@@ -66,7 +66,8 @@
 #>
 [CmdletBinding()]
 param(
-    [string]$Nasdisk = "$env:USERPROFILE\Documents\claude\nasdisk-phase3\target\release\nasdisk.exe",
+    # The release build of the worktree this script is in.
+    [string]$Nasdisk = [IO.Path]::GetFullPath((Join-Path $PSScriptRoot '..\target\release\nasdisk.exe')),
     [string]$OutDir = "$env:USERPROFILE\Documents\claude\nasdisk-trial\results\phase3-service-$(Get-Date -Format 'yyyyMMdd-HHmmss')",
     [string]$ConfigDir = "$env:ProgramData\nasdisk",
     [string]$Name = 'trial',
