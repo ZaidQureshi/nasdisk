@@ -9,6 +9,7 @@ be deleted once the real frontends exist.
 |---|---|---|
 | `nbd-proof` | Can a user-mode program serve a disk through the Linux kernel's own NBD driver, with no listening port, and take the device back after a crash without an unmount? How fast is it? | GitHub's x86-64 and ARM64 Linux runners, then a real ARM64 machine |
 | `nfs-proof` | Can macOS mount a disk image that a user-mode NFSv3 server exports over a root-only Unix socket? Do APFS flushes reach the server as NFS COMMITs? Does the volume survive a server restart and a long pause? How fast is it? | GitHub's macOS 15, 26 and 27 runners (Apple silicon), plus a Linux client check |
+| `iscsi-proof` | Can a small user-mode iSCSI initiator (sharing the target's PDU and CHAP code) log in to the NAS, read and write, survive a dropped connection, and fence an old session by logging in again with its ISID? How fast is it? | Self-test against this repository's target on Linux, macOS and Windows runners, then one run from a PC against the NAS test volume |
 
 ## nbd-proof
 
@@ -59,3 +60,26 @@ unmounts and removes it at the end.
 
 `scripts/nfs-proof-linux.sh` checks the same server from the Linux kernel's
 NFS client, as a second opinion on the protocol code.
+
+## iscsi-proof
+
+`iscsi-proof run` logs in to a target with one-way CHAP and checks, in
+order: the volume's identity and limits (READ CAPACITY, VPD pages, write
+cache), reads, writes with SYNCHRONIZE CACHE and FUA read back block by
+block, UNMAP, NOP keep-alive over an idle period, a dropped connection
+followed by a new login, fencing (a second login with the first session's
+ISID must stop the first session's writes, RFC 7143 session
+reinstatement), and speed.
+
+It writes only with `--write yes` and a matching `--expect-serial`, and
+only to a scratch range (256 MiB from the middle of the volume by
+default) that it saves to the results folder first and writes back at
+the end. If a run dies in between, `iscsi-proof restore --backup
+DIR/scratch-backup.bin` (with the same login options) writes it back.
+
+`iscsi-proof selftest` runs every step against this repository's own
+target in memory, with CHAP. That target does not reinstate sessions, so
+there the fence step reports INFO and shows what happens without a fence.
+
+From Windows, `scripts/iscsi-proof-windows.ps1` builds the proof and runs
+it with the NAS settings the trial scripts use (`scripts/trial.local.psd1`).

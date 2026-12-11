@@ -1,0 +1,12 @@
+[package]
+name = "iscsi-proof"
+description = "Phase 0 proof: a minimal user-mode iSCSI initiator, checked against the NAS"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[dependencies]
+# The PDU framing, CHAP and text-key code the target already has.
+iscsi-target = { path = "../../crates/iscsi-target" }
