@@ -606,6 +606,18 @@ fn session_has_disk(id: &IscsiUniqueId, number: u32, path: &str) -> io::Result<b
 /// Takes a disk offline or brings it online, persistently. Needs
 /// administrator rights.
 pub fn set_disk_offline(number: u32, offline: bool) -> io::Result<()> {
+    set_disk_attributes(number, if offline { DISK_ATTRIBUTE_OFFLINE } else { 0 }, DISK_ATTRIBUTE_OFFLINE)
+}
+
+/// Takes a disk offline and clears Windows' read-only mark on it,
+/// persistently: how nasdisk wants the NAS disk, which only it uses. A
+/// disk Windows finds anew can come up read-only (SAN policy). Needs
+/// administrator rights.
+pub fn set_disk_offline_writable(number: u32) -> io::Result<()> {
+    set_disk_attributes(number, DISK_ATTRIBUTE_OFFLINE, DISK_ATTRIBUTE_OFFLINE | DISK_ATTRIBUTE_READ_ONLY)
+}
+
+fn set_disk_attributes(number: u32, attributes: u64, mask: u64) -> io::Result<()> {
     let f = OpenOptions::new()
         .read(true)
         .write(true)
@@ -616,8 +628,8 @@ pub fn set_disk_offline(number: u32, offline: bool) -> io::Result<()> {
     let mut b = [0u8; 40];
     b[0..4].copy_from_slice(&40u32.to_le_bytes());
     b[4] = 1;
-    b[8..16].copy_from_slice(&(if offline { DISK_ATTRIBUTE_OFFLINE } else { 0 }).to_le_bytes());
-    b[16..24].copy_from_slice(&DISK_ATTRIBUTE_OFFLINE.to_le_bytes());
+    b[8..16].copy_from_slice(&attributes.to_le_bytes());
+    b[16..24].copy_from_slice(&mask.to_le_bytes());
     ioctl(&f, IOCTL_DISK_SET_DISK_ATTRIBUTES, &b, &mut [])?;
     Ok(())
 }

@@ -9,7 +9,8 @@
     the NAS and loopback settings ($Nas*, $Loop*, $VirtualBytes, $Zvol,
     $NasSsh), the $results, $notes and $failures lists, and $script:Io,
     $script:LogSize, $script:TrialName, $script:AllowAnyPid, $script:Serve,
-    $script:Drive and $script:StatsSeen.
+    $script:Drive and $script:StatsSeen; the write-back helpers also use
+    $script:Copies (a list), $script:WbLog and $script:WbSeen.
 #>
 
 # ------------------------------------------------------------- helpers --
@@ -630,4 +631,165 @@ function Invoke-CacheReadBench {
             Add-Note ('bench-read {0}: {1}' -f ($benchArgs -join ' '), $l.Trim())
         }
     }
+}
+
+# ---------------------------------------------------------- write-back --
+
+# How much of the write log serve's newest statistics line says is in use,
+# in MiB; $null before the first line.
+function Get-LogUsedMiB {
+    if (-not $script:Serve) { return $null }
+    $last = @(Select-String -LiteralPath $script:Serve.Log -Pattern '; log ([\d.]+) MiB of [\d.]+ MiB used' |
+        Select-Object -Last 1)
+    if ($last.Count -eq 0) { return $null }
+    return [double]::Parse($last[0].Matches[0].Groups[1].Value, [Globalization.CultureInfo]::InvariantCulture)
+}
+
+# Writeback's speed while it was busy (at least 256 MiB of the log in use),
+# in MiB/s averaged over those seconds, since the last call for this serve;
+# $null if it was not busy.
+function Get-WritebackRate {
+    if (-not $script:Serve) { return $null }
+    if ($script:WbLog -ne $script:Serve.Log) {
+        $script:WbLog = $script:Serve.Log
+        $script:WbSeen = 0
+    }
+    $lines = @(Select-String -LiteralPath $script:Serve.Log -Pattern 'last \d+ s:')
+    $inv = [Globalization.CultureInfo]::InvariantCulture
+    [double]$sum = 0
+    $n = 0
+    for ($i = $script:WbSeen; $i -lt $lines.Count; $i++) {
+        $m = [regex]::Match($lines[$i].Line, '; log ([\d.]+) MiB of [\d.]+ MiB used.*?written back ([\d.]+) MiB')
+        if ($m.Success -and [double]::Parse($m.Groups[1].Value, $inv) -ge 256) {
+            $sum += [double]::Parse($m.Groups[2].Value, $inv)
+            $n++
+        }
+    }
+    $script:WbSeen = $lines.Count
+    if ($n -eq 0) { return $null }
+    return [pscustomobject]@{ MiBs = [math]::Round($sum / $n, 0); Seconds = $n }
+}
+
+# Waits until writeback has caught up (at most 1 MiB of the log in use) and
+# records how long that took and how fast writeback went while busy. Gives
+# up at once if serve exits or stops using the NAS volume (fenced).
+function Wait-WrittenBack([string]$Label, [int]$TimeoutSec = 1200) {
+    $sw = [Diagnostics.Stopwatch]::StartNew()
+    $start = Get-LogUsedMiB
+    while ($true) {
+        if ($script:Serve) {
+            if ($script:Serve.Process.HasExited) {
+                throw "${Label}: serve exited (code $($script:Serve.Process.ExitCode)) while writeback had not caught up"
+            }
+            $fenced = @(Select-String -LiteralPath $script:Serve.Log -Pattern 'no longer used \(fenced\)' | Select-Object -First 1)
+            if ($fenced.Count -gt 0) { throw "${Label}: serve stopped using the NAS volume: $($fenced[0].Line.Trim())" }
+        }
+        $used = Get-LogUsedMiB
+        if ($null -ne $used -and $used -le 1.0) { break }
+        if ($null -eq $used -and $sw.Elapsed.TotalSeconds -gt 15) {
+            Add-Note "${Label}: serve has logged no statistics (no writes and nothing to write back)"
+            return
+        }
+        if ($sw.Elapsed.TotalSeconds -gt $TimeoutSec) {
+            throw "${Label}: writeback did not catch up within $TimeoutSec s ($used MiB of the log still in use)"
+        }
+        Start-Sleep -Seconds 1
+    }
+    $sw.Stop()
+    $note = 'writeback caught up {0:N0} s later ({1} MiB of the log in use then)' -f $sw.Elapsed.TotalSeconds, $start
+    $wb = Get-WritebackRate
+    $mibs = $null
+    if ($wb) {
+        $mibs = $wb.MiBs
+        $note += '; while busy it wrote back {0} MiB/s on average ({1} s)' -f $wb.MiBs, $wb.Seconds
+    }
+    Add-Note "${Label}: $note"
+    if ($null -ne $start -and $start -gt 1.0) { Add-Result "$Label (writeback)" $mibs $null $null $null $note }
+    Get-NewStats $Label
+}
+
+# Kills serve the way a crash would: no stop request, no close. Returns the
+# time of the kill.
+function Stop-ServeHard {
+    $s = $script:Serve
+    if (-not $s) { throw 'serve is not running' }
+    $used = Get-LogUsedMiB
+    $script:Serve = $null
+    Stop-Process -Id $s.Process.Id -Force
+    $at = Get-Date
+    $null = $s.Process.WaitForExit(15000)
+    Add-Note ('Killed serve ({0}) at {1:HH:mm:ss.fff}; its last statistics line had {2} MiB of the log in use' -f $s.Tag, $at,
+        $(if ($null -ne $used) { $used } else { 'unknown' }))
+    foreach ($l in @(Select-String -LiteralPath $s.Log -Pattern 'WARN|ERROR|refusing')) {
+        Add-Note ('serve {0}: {1}' -f $s.Tag, ($l.Line -replace '^\s*[\d.]+\s+', ''))
+    }
+    return $at
+}
+
+# Waits until the initiator is connected to the loopback target again.
+function Wait-Reconnected([int]$TimeoutSec = 90) {
+    $sw = [Diagnostics.Stopwatch]::StartNew()
+    while (@(Get-ConnectedSession $LoopIqn).Count -eq 0) {
+        if ($sw.Elapsed.TotalSeconds -gt $TimeoutSec) { throw "The initiator did not reconnect within $TimeoutSec s" }
+        Start-Sleep -Milliseconds 250
+    }
+}
+
+# The image header's dirty flag, from nasdisk image-info (serve stopped).
+function Test-ImageDirty {
+    $r = Invoke-Nasdisk @('image-info', '-c', $ConfPath)
+    $line = @($r.Output | Where-Object { $_ -match '^\s*dirty:\s*(true|false)' })
+    if ($line.Count -ne 1) { throw 'image-info did not show the dirty flag' }
+    return ($line[0] -match 'true')
+}
+
+# Start-Process joins its arguments with spaces and quotes none of them.
+function ConvertTo-Arg([string]$s) {
+    if ($s -match '[\s"]') { return '"' + ($s -replace '"', '\"') + '"' }
+    return $s
+}
+
+function Copy-Tree([string]$From, [string]$To, [string]$LogName) {
+    $log = Join-Path $OutDir $LogName
+    $a = @((ConvertTo-Arg $From), (ConvertTo-Arg $To), '/MIR', '/COPY:DAT', '/DCOPY:T', '/R:3', '/W:2', '/MT:8', '/NP',
+        '/NFL', '/NDL', (ConvertTo-Arg "/UNILOG:$log"))
+    $p = Start-Process -FilePath 'robocopy.exe' -ArgumentList $a -NoNewWindow -PassThru
+    $null = $p.Handle
+    $c = [pscustomobject]@{ Process = $p; Log = $log }
+    $script:Copies.Add($c)
+    return $c
+}
+
+function Wait-Copy($Copy, [string]$Label, [int]$TimeoutSec = 1800) {
+    if (-not $Copy.Process.WaitForExit($TimeoutSec * 1000)) {
+        Stop-Process -Id $Copy.Process.Id -Force -ErrorAction SilentlyContinue
+        throw "${Label}: robocopy did not finish within $TimeoutSec s"
+    }
+    $code = $Copy.Process.ExitCode
+    $tail = @(Get-Content -LiteralPath $Copy.Log -ErrorAction SilentlyContinue | Where-Object { $_ -match '\S' } | Select-Object -Last 8)
+    foreach ($l in $tail) { Write-Log "  $l" }
+    Add-Note "${Label}: robocopy exit code $code"
+    return $code
+}
+
+# Storage and iSCSI events in the System and Application logs since
+# $Since, into events.txt: how the initiator saw the kill (connection lost,
+# reconnected), programs that kept the drive from being removed, retrim
+# results and any disk or NTFS errors. Each kind gets a line in the notes.
+function Write-SystemEvents([datetime]$Since) {
+    $pattern = '^(iScsiPrt|MSiSCSI|disk|Ntfs|Microsoft-Windows-Ntfs|volmgr|partmgr|storport|Microsoft-Windows-StorPort|' +
+        'Microsoft-Windows-Kernel-PnP|Microsoft-Windows-Defrag|Defrag)$'
+    $ev = @(Get-WinEvent -FilterHashtable @{ LogName = 'System', 'Application'; StartTime = $Since } -ErrorAction SilentlyContinue |
+        Where-Object { $_.ProviderName -match $pattern } | Sort-Object TimeCreated)
+    $first = { param($e) if ($e.Message) { ($e.Message -split "`r?`n")[0] } else { '(no message text)' } }
+    $lines = foreach ($e in $ev) {
+        '{0:HH:mm:ss.fff}  {1} {2} ({3}): {4}' -f $e.TimeCreated, $e.ProviderName, $e.Id, $e.LevelDisplayName, (& $first $e)
+    }
+    Set-Content -LiteralPath (Join-Path $OutDir 'events.txt') -Value ($lines -join "`r`n")
+    foreach ($g in @($ev | Group-Object ProviderName, Id)) {
+        $e = $g.Group[0]
+        Add-Note ('System log: {0} event {1} x{2} ({3}, first at {4:HH:mm:ss}): {5}' -f $e.ProviderName, $e.Id, $g.Count,
+            $e.LevelDisplayName, $e.TimeCreated, (& $first $e))
+    }
+    if ($ev.Count -eq 0) { Add-Note 'System log: no storage or iSCSI events during the trial' }
 }

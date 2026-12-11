@@ -100,8 +100,10 @@ pub(crate) fn open_nas(cfg: &Config, any_bus: bool) -> Result<(Arc<dyn Storage>,
     }
 }
 
-/// Finds the iSCSI disk with this serial number, takes it offline if it is
-/// not, and opens it.
+/// Finds the iSCSI disk with this serial number, takes it offline and
+/// clears Windows' read-only mark if needed, and opens it. A disk that
+/// came back after a NAS outage can be marked read-only (Windows' SAN
+/// policy for disks it finds anew).
 #[cfg(windows)]
 pub(crate) fn open_serial_disk(
     serial: &str,
@@ -116,13 +118,18 @@ pub(crate) fn open_serial_disk(
             d.number, d.bus_type
         ));
     }
-    if d.read_only {
-        return Err(format!("disk {} is marked read-only in Windows", d.number));
-    }
-    if !d.offline {
-        iscsi_target::info!("taking disk {} offline so that Windows leaves it alone", d.number);
-        win::set_disk_offline(d.number, true)
-            .map_err(|e| format!("cannot take disk {} offline (run as administrator): {e}", d.number))?;
+    if d.read_only || !d.offline {
+        iscsi_target::info!(
+            "{} disk {} so that Windows leaves it alone",
+            match (d.offline, d.read_only) {
+                (false, true) => "taking offline and clearing the read-only mark of",
+                (false, false) => "taking offline",
+                (true, _) => "clearing the read-only mark of",
+            },
+            d.number
+        );
+        win::set_disk_offline_writable(d.number)
+            .map_err(|e| format!("cannot set disk {} offline and writable (run as administrator): {e}", d.number))?;
     }
     let f = win::open_disk(d.number, io)
         .map_err(|e| format!("cannot open disk {} (run as administrator): {e}", d.number))?;

@@ -76,8 +76,10 @@ fails that request.
 
 **Probes.** A probe reads both header copies through the current handle
 first. Only if that read fails with an error (a dead handle) does it find
-the disk again by serial number and open it; a probe that times out keeps
-the handle, since a new one would reach the NAS the same way. A new handle,
+the disk again by serial number and open it (taking it offline and clearing
+a read-only mark, which Windows can put on a disk it finds anew); a probe
+that times out keeps the handle, since a new one would reach the NAS the
+same way. A new handle,
 or a new connection identity (section 2), makes a new incarnation of the
 link: a foreground request that failed is tried once more if the link
 comes back as a new incarnation, and fails with its own error if it comes
@@ -331,8 +333,12 @@ still trims; that stays.
 
 1. **Safety**: the NAS link, the connection check, the header marker and
    rollback checks, the protective commands, the target's aborts and sense
-   codes. Trial: restart and then stop the NAS's iSCSI service during a
-   copy, and snapshot, write to, kill and roll back the test zvol.
+   codes. Trial (`scripts/trial-phase3.ps1`): restart the NAS's iSCSI
+   service during a copy; stop it for longer than Windows' 60 s hold while
+   a read of uncached data waits and writes go on; snapshot the test zvol,
+   write past the snapshot, kill serve and roll the zvol back. The script
+   changes the NAS with `midclt` over SSH and refuses if another computer
+   is logged in to the NAS's iSCSI service.
 2. **Speed**: sections 7 to 10. Trial: the Phase 2 benchmarks again, with
    writeback timing.
 3. **Service**: sections 5 and 6 and `detach`. Trial: install the service,
