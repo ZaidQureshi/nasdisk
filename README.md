@@ -87,6 +87,9 @@ The tests include end-to-end runs of `nasdisk serve` (Linux): a small
 initiator writes and reads at random against a model of the disk across clean
 restarts and kills.
 
+Release builds of `nasdisk.exe` are signed with Azure Artifact Signing; see
+[docs/signing.md](docs/signing.md).
+
 ## The Phase 0 spike target
 
 ```
