@@ -11,4 +11,6 @@
     NasSerial = '0123456789abcdef'
     # An SSH login on the NAS that may run zfs get, for the TRIM checks.
     NasSsh    = 'admin@192.0.2.10'
+    # setup-drive.ps1: the dataset under which it makes the drive's zvol.
+    NasParent = 'tank/nasdisk'
 }
