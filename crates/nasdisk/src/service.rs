@@ -13,6 +13,7 @@ use crate::shutdown::{self, Reason};
 use crate::status::{self, fmt_log_time, read_status, unix, unix_ms, State};
 use crate::value;
 use iscsi_target::{error, info, logging, warn};
+use std::cell::Cell;
 use std::ffi::{c_void, OsStr};
 use std::fs::{File, OpenOptions};
 use std::io::{self, Write as _};
@@ -778,6 +779,26 @@ impl LogFile {
 
 static LOG: Mutex<Option<LogFile>> = Mutex::new(None);
 
+thread_local! {
+    /// Set while a line is logged that gets an event of its own, so that
+    /// the log sink does not copy it to the event log as a second event.
+    static OWN_EVENT: Cell<bool> = const { Cell::new(false) };
+}
+
+/// Logs `text` and writes it to the event log as event `id`: one event,
+/// where the log sink alone would add a second one (200 or 300) for a
+/// warning or an error.
+fn log_event(level: Level, id: u32, text: &str) {
+    OWN_EVENT.with(|o| o.set(true));
+    match level {
+        Level::Info => info!("{text}"),
+        Level::Warning => warn!("{text}"),
+        Level::Error => error!("{text}"),
+    }
+    OWN_EVENT.with(|o| o.set(false));
+    events::report(level, id, text);
+}
+
 fn service_body() -> Result<(), String> {
     events::open_event_log();
     let path = CONFIG_PATH.get().cloned().unwrap_or_default();
@@ -796,8 +817,10 @@ fn service_body() -> Result<(), String> {
         }
         if level <= logging::WARN {
             status::note_problem(line);
-            let text = line.trim_start().split_once(' ').map_or(line, |(_, r)| r).trim();
-            events::report_log_line(if level == logging::ERROR { Level::Error } else { Level::Warning }, text);
+            if !OWN_EVENT.with(Cell::get) {
+                let text = line.trim_start().split_once(' ').map_or(line, |(_, r)| r).trim();
+                events::report_log_line(if level == logging::ERROR { Level::Error } else { Level::Warning }, text);
+            }
         }
     }));
     nasdisk_engine::set_warning_sink(|m| warn!("{}", m));
@@ -806,22 +829,19 @@ fn service_body() -> Result<(), String> {
     // thread of the engine or the target missing: say where first.
     std::panic::set_hook(Box::new(|p| {
         let text = format!("nasdisk stopped on an internal error and will be restarted: {p}");
-        error!("{text}");
-        events::report(Level::Error, events::ERROR, &text);
+        log_event(Level::Error, events::ERROR, &text);
         std::process::abort();
     }));
     info!("the {} service is starting (process {})", service_name(&cfg), std::process::id());
     if let Err(e) = shutdown::listen_for_stop(&cfg.name) {
-        error!("{e}");
-        events::report(Level::Error, events::START_REFUSED, &format!("nasdisk cannot start: {e}"));
+        log_event(Level::Error, events::START_REFUSED, &format!("nasdisk cannot start: {e}"));
         return Err(e);
     }
     report(SERVICE_RUNNING, 0);
     let mut host = match ServiceHost::new(&cfg) {
         Ok(h) => h,
         Err(e) => {
-            error!("{e}");
-            events::report(Level::Error, events::START_REFUSED, &format!("nasdisk cannot start: {e}"));
+            log_event(Level::Error, events::START_REFUSED, &format!("nasdisk cannot start: {e}"));
             return Err(e);
         }
     };
@@ -833,19 +853,17 @@ fn service_body() -> Result<(), String> {
             // process as a crash would, so that the Service Control Manager
             // starts the service again (a failed start is not retried).
             let text = format!("nasdisk stopped serving unexpectedly and will be restarted: {e}");
-            error!("{text}");
-            events::report(Level::Error, events::ERROR, &text);
+            log_event(Level::Error, events::ERROR, &text);
             std::process::exit(2);
         }
         Err(e) => {
-            error!("{e}");
             let (id, what) = if host.served {
                 (events::ERROR, "nasdisk stopped")
             } else {
                 (events::START_REFUSED, "nasdisk cannot start")
             };
             let text = format!("{what}: {e}");
-            events::report(Level::Error, id, &text);
+            log_event(Level::Error, id, &text);
             events::alert(Level::Error, &text);
         }
     }
@@ -902,14 +920,14 @@ impl Host for ServiceHost {
         self.drive.tick(cx);
         let (s, l) = (cx.engine.stats(), cx.engine.link_status());
         for (kind, text) in self.alerts.check(&s, &l, Instant::now()) {
-            warn!("alert: {text}");
-            events::report(kind.level(), kind.event_id(), &text);
-            events::alert(kind.level(), &text);
+            log_event(kind.level(), kind.event_id(), &text);
+            if kind.shows_box() {
+                events::alert(kind.level(), &text);
+            }
         }
         if TEST_ALERT.swap(false, Ordering::SeqCst) {
             let text = "nasdisk test alert: alerts reach this session.";
-            info!("{text}");
-            events::report(Level::Info, events::TEST_ALERT, text);
+            log_event(Level::Info, events::TEST_ALERT, text);
             if !events::alert(Level::Info, text) {
                 warn!("no one is signed in at the console to see the test alert");
             }
@@ -931,7 +949,7 @@ impl Host for ServiceHost {
 
     fn refused(&mut self, reason: Reason, why: &str) {
         let what = if reason == Reason::Detach { "detach" } else { "stop" };
-        events::report(Level::Warning, events::STOP_REFUSED, &format!("nasdisk refused to {what}: {why}"));
+        log_event(Level::Warning, events::STOP_REFUSED, &format!("nasdisk refused to {what}: {why}"));
     }
 
     fn detached(&mut self) {

@@ -2,6 +2,9 @@
 //! `nasdisk`) and alerts, message boxes in the console session for the
 //! problems someone should act on. A console `serve` prints instead.
 //!
+//! Each thing gets one event: a log line that has an event of its own is
+//! not also copied to the event log as a warning (200) or an error (300).
+//!
 //! The event source uses `EventCreate.exe`'s message table, whose ids 1 to
 //! 1000 each show their text as it is, so nasdisk needs no message DLL.
 
@@ -55,9 +58,18 @@ impl Alert {
 
     pub fn level(self) -> Level {
         match self {
-            Alert::NasDown | Alert::LogNearlyFull => Level::Warning,
+            Alert::LogNearlyFull => Level::Info,
+            Alert::NasDown => Level::Warning,
             Alert::Fenced | Alert::CacheErrors => Level::Error,
         }
+    }
+
+    /// Whether the alert also opens a message box. A nearly full log only
+    /// goes to the event log: a big copy fills it whenever the NAS takes
+    /// writes more slowly than the SSD, which needs no one to act, and a
+    /// box that takes the foreground would interrupt a game or the copy.
+    pub fn shows_box(self) -> bool {
+        self != Alert::LogNearlyFull
     }
 }
 
@@ -383,6 +395,12 @@ mod tests {
         assert!(a.check(&stats(60), &link(LinkState::Down, 40), t0).is_empty());
         let fired = a.check(&stats(95), &link(LinkState::Down, 45), t0);
         assert_eq!(fired.iter().map(|f| f.0).collect::<Vec<_>>(), vec![Alert::LogNearlyFull]);
+        // Only the event log hears of a nearly full log.
+        assert_eq!(
+            ALERTS.iter().filter(|a| a.shows_box()).copied().collect::<Vec<_>>(),
+            vec![Alert::NasDown, Alert::Fenced, Alert::CacheErrors]
+        );
+        assert_eq!(Alert::LogNearlyFull.level(), Level::Info);
         // Up again, then down again within the hour: quiet.
         assert!(a.check(&stats(40), &up, t0 + Duration::from_secs(60)).is_empty());
         assert!(a.check(&stats(60), &link(LinkState::Down, 31), t0 + Duration::from_secs(120)).is_empty());

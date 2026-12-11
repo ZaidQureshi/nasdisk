@@ -48,8 +48,11 @@ pub(crate) trait Host {
     /// Windows is shutting down: flush, dismount and log the drive out,
     /// forcing it.
     fn shutdown_drive(&mut self, _cx: &Cx) {}
-    /// A stop or detach was refused (`why` names what holds the drive).
-    fn refused(&mut self, _reason: Reason, _why: &str) {}
+    /// A stop or detach was refused (`why` names what holds the drive):
+    /// log it (the service also writes an event).
+    fn refused(&mut self, reason: Reason, why: &str) {
+        warn!("{} refused: {why}", if reason == Reason::Detach { "detach" } else { "stop" });
+    }
     /// The volume was released after a detach.
     fn detached(&mut self) {}
 }
@@ -174,7 +177,6 @@ fn open_nas_volume(cfg: &Config, host: &mut dyn Host, status: &mut StatusFile) -
                         let why = format!(
                             "the NAS volume is not there yet, and the log can only be written back to it ({e})"
                         );
-                        warn!("detach refused: {why}");
                         status.stop_refused(&why);
                         status.set_state(State::WaitingForNas, None);
                         host.refused(Reason::Detach, &why);
@@ -369,8 +371,6 @@ fn serve_disk(
                     }
                 }
                 Err(why) => {
-                    let what = if reason == Reason::Stop { "stop" } else { "detach" };
-                    warn!("{what} refused: {why}");
                     status.stop_refused(&why);
                     host.refused(reason, &why);
                     shutdown::clear(reason);

@@ -380,12 +380,17 @@ is not retried.
   201 stop refused, 202 NAS down with the log filling, 203 log nearly full,
   300 error, 301 start refused, 302 link fenced, 303 cache device errors.
   At most 30 warnings an hour reach the event log; the rest only the file.
+  A line that has an event of its own (an alert, a refused stop or start,
+  a crash) is written once, with its own id, not also as 200 or 300.
 - Alerts open a message box in the console session (`WTSSendMessageW`,
   not waiting for an answer), since a service cannot show notifications:
-  the NAS down for 30 s while the log is over half full, the log over 90%
-  full, the link fenced, a refused start, cache device errors. Each fires
-  at most once an hour and again only after its condition has cleared. A
-  tray icon remains a later extra.
+  the NAS down for 30 s while the log is over half full, the link fenced,
+  a refused start, cache device errors. Each fires at most once an hour
+  and again only after its condition has cleared. The log over 90% full
+  is only an information event (203): a big copy fills the log whenever
+  the NAS takes writes more slowly than the SSD, which needs no one to
+  act, and the first service trial showed its box taking the foreground
+  in the middle of a copy. A tray icon remains a later extra.
 
 ## 7. Faster writeback
 
@@ -571,4 +576,9 @@ point. Until Step 2 such TRIMs were only counted.
    back from the NAS. Then, with `-Reboot` and your OK, restart beast once:
    a one-time task that runs at the next sign-in checks that the drive was
    dismounted at shutdown and served again at boot, warm, with a clean
-   volume and every file intact, then removes the service.
+   volume and every file intact, then removes the service. Run 1
+   (December 11, without `-Reboot`): killed 1.2 s into a copy, with 711
+   MiB in the log, the service was started again by Windows 7 s later,
+   took over the drive's session (same disk) and the copy completed; the
+   script then stopped on its own bug (a single event has no `.Count`
+   under strict mode), fixed for run 2.

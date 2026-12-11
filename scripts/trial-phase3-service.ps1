@@ -66,8 +66,8 @@
 #>
 [CmdletBinding()]
 param(
-    # The release build of the worktree this script is in.
-    [string]$Nasdisk = [IO.Path]::GetFullPath((Join-Path $PSScriptRoot '..\target\release\nasdisk.exe')),
+    # Default: the release build of the worktree this script is in.
+    [string]$Nasdisk,
     [string]$OutDir = "$env:USERPROFILE\Documents\claude\nasdisk-trial\results\phase3-service-$(Get-Date -Format 'yyyyMMdd-HHmmss')",
     [string]$ConfigDir = "$env:ProgramData\nasdisk",
     [string]$Name = 'trial',
@@ -95,6 +95,11 @@ param(
 
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
+
+# Here rather than in param(): the first launch with powershell.exe -File
+# ended at once, before writing anything, and a $PSScriptRoot default in
+# param() is the one step before that which the other trial scripts lack.
+if (-not $Nasdisk) { $Nasdisk = [IO.Path]::GetFullPath((Join-Path $PSScriptRoot '..\target\release\nasdisk.exe')) }
 
 $principal = New-Object Security.Principal.WindowsPrincipal([Security.Principal.WindowsIdentity]::GetCurrent())
 if (-not $principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) {
@@ -281,7 +286,10 @@ function Invoke-Release([string]$Command) {
     return [pscustomobject]@{ Result = $r; Tries = $try }
 }
 
-# nasdisk events (Application log) with id $Id since $Since.
+# nasdisk events (Application log) with id $Id since $Since. Like every
+# function here, its array reaches the caller unrolled: one event comes as
+# the event itself, which has no Count under Set-StrictMode, so callers wrap
+# the call in @().
 function Get-NasdiskEvents([datetime]$Since, [int]$Id) {
     return @(Get-WinEvent -FilterHashtable @{ LogName = 'Application'; ProviderName = 'nasdisk'; Id = $Id; StartTime = $Since } `
             -ErrorAction SilentlyContinue)
@@ -598,7 +606,7 @@ try {
     Add-Check 'A: the drive kept its disk (no surprise removal)' ([string]$st['drive'] -eq "logged in, disk $diskBefore" -and
         @(Get-WinEvent -FilterHashtable @{ LogName = 'System'; ProviderName = 'disk'; Id = 157; StartTime = $killAt } -ErrorAction SilentlyContinue).Count -eq 0) `
         "drive: $($st['drive'])"
-    Add-Check 'A: Windows logged the crash and the restart (event 7031)' ((Get-ScmEvents $killAt 7031).Count -ge 1) ''
+    Add-Check 'A: Windows logged the crash and the restart (event 7031)' (@(Get-ScmEvents $killAt 7031).Count -ge 1) ''
 
     # B. A stop while a file is open, then once it is closed.
     Wait-TaskManagerClosed
@@ -626,7 +634,7 @@ try {
     $buf = New-Object byte[] 64
     $n = $script:Held.Read($buf, 0, 64)
     Add-Check 'B: the open file still worked' ($n -eq $bytes.Length) "read $n bytes"
-    Add-Check 'B: the refusal is in the event log (201)' ((Get-NasdiskEvents $t 201).Count -ge 1) ''
+    Add-Check 'B: the refusal is in the event log (201)' (@(Get-NasdiskEvents $t 201).Count -ge 1) ''
     $script:Held.Dispose()
     $script:Held = $null
     $markB = Get-ServiceLogMark
@@ -658,7 +666,7 @@ try {
     $markAlert = Get-ServiceLogMark
     $null = Invoke-Nasdisk @('service', 'test-alert', '-c', $ConfPath)
     Start-Sleep -Seconds 3
-    Add-Check 'C: the test alert reached the event log (400)' ((Get-NasdiskEvents $t 400).Count -ge 1) ''
+    Add-Check 'C: the test alert reached the event log (400)' (@(Get-NasdiskEvents $t 400).Count -ge 1) ''
     $nobody = @(Find-ServiceLog $markAlert 'no one is signed in at the console')
     Add-Note ('C: the test alert was {0}' -f $(if ($nobody.Count) { 'not shown: no one is signed in at the console' } else { 'sent to the console session as a message box' }))
 
@@ -678,7 +686,7 @@ try {
     Add-Check 'D: the service stopped, saying detached' ((Get-ServiceState) -eq 'Stopped' -and $st.ContainsKey('detached')) `
         "status: $($st['state']); $($st['detached'])"
     Add-Check 'D: the volume was released' (-not (Test-ImageDirty)) ''
-    Add-Check 'D: the detach is in the event log (102)' ((Get-NasdiskEvents $t 102).Count -ge 1) ''
+    Add-Check 'D: the detach is in the event log (102)' (@(Get-NasdiskEvents $t 102).Count -ge 1) ''
     $script:Drive = $null
     # Empty the cache, so that what follows reads the NAS.
     $r = Invoke-Nasdisk @('cache-discard', '-c', $ConfPath, '--yes')
