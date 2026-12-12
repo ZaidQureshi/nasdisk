@@ -566,7 +566,7 @@ fn install_from_where_it_was_unzipped() {
     h.get_by_label("Install nasdisk").click();
     h.run();
     assert!(has(&h, "nasdisk is installed"));
-    assert!(has(&h, r"Nasdisk 0.1.0 is installed in C:\Program Files\nasdisk, with an entry in the Start menu."));
+    assert!(has(&h, r"nasdisk 0.1.0 is installed in C:\Program Files\nasdisk, with an entry in the Start menu."));
     assert!(has(&h, "From now on, open nasdisk from the Start menu"));
     h.get_by_label("Open the installed app").click();
     h.run();
@@ -646,7 +646,7 @@ fn uninstall_waits_until_the_drives_are_removed() {
     assert!(has(&h, "nasdisk is uninstalled"));
     assert!(has(
         &h,
-        "Nasdisk is uninstalled; Windows deletes its last files when it restarts. You can close this window."
+        "nasdisk is uninstalled; Windows deletes its last files when it restarts. You can close this window."
     ));
 }
 

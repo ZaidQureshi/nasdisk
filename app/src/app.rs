@@ -1987,7 +1987,12 @@ fn list_names(names: &[&str]) -> String {
     }
 }
 
+/// The first letter in capitals, but for nasdisk's own name (and its
+/// services' names), which stays as it is written.
 fn capitalized(s: &str) -> String {
+    if s.starts_with("nasdisk") {
+        return s.to_string();
+    }
     let mut c = s.chars();
     match c.next() {
         Some(f) => f.to_uppercase().chain(c).collect(),
