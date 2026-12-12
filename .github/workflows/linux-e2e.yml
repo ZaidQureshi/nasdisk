@@ -1,5 +1,7 @@
 # nasdisk end to end on Linux through the kernel's NBD driver, with a RAM
-# disk iSCSI target standing in for the NAS: scripts/e2e-linux-nbd.sh.
+# disk iSCSI target standing in for the NAS: scripts/e2e-linux-nbd.sh, on
+# the runner itself and, through scripts/e2e-linux-docker.sh, in a
+# privileged container the way it runs on a machine that should stay clean.
 name: Linux end to end (NBD)
 
 on:
@@ -9,12 +11,14 @@ on:
       - 'crates/**'
       - 'Cargo.lock'
       - 'scripts/e2e-linux-nbd.sh'
+      - 'scripts/e2e-linux-docker.sh'
       - '.github/workflows/linux-e2e.yml'
   pull_request:
     paths:
       - 'crates/**'
       - 'Cargo.lock'
       - 'scripts/e2e-linux-nbd.sh'
+      - 'scripts/e2e-linux-docker.sh'
       - '.github/workflows/linux-e2e.yml'
   workflow_dispatch:
 
@@ -62,4 +66,21 @@ jobs:
           cat "$RUNNER_TEMP/nbd-e2e/summary.md" >> "$GITHUB_STEP_SUMMARY" || true
           cat "$RUNNER_TEMP/nbd-e2e/summary.md" || true
           for f in "$RUNNER_TEMP"/nbd-e2e/serve-*.log; do echo "== $f"; grep -vE 'INFO  last [0-9]+ s:' "$f" | tail -n 40; done || true
+          sudo dmesg | grep -iE 'nbd|ext4|I/O error' | tail -n 60 || true
+
+  docker:
+    name: NBD end to end in a container (ubuntu-24.04-arm)
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - name: End to end in a container
+        run: scripts/e2e-linux-docker.sh "$RUNNER_TEMP/nbd-e2e-docker"
+      - name: Summary and logs
+        if: always()
+        run: |
+          cat "$RUNNER_TEMP/nbd-e2e-docker/summary.md" >> "$GITHUB_STEP_SUMMARY" || true
+          for f in "$RUNNER_TEMP"/nbd-e2e-docker/serve-*.log; do echo "== $f"; grep -vE 'INFO  last [0-9]+ s:' "$f" | tail -n 40; done || true
           sudo dmesg | grep -iE 'nbd|ext4|I/O error' | tail -n 60 || true
