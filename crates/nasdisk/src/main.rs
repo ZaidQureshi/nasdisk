@@ -119,9 +119,13 @@ TCP segment of the loopback connection at once), tcp_send_buffer (auto,
 or 64K to 64M), tcp_send_each (no: send each response to the initiator
 on its own, not the ready ones together), tcp_idle_ping_us (0: never;
 50 to 1000000: ping the initiator once a pause between commands lasts
-that many microseconds, and log the times), timer_resolution (0:
-Windows' own; 1 to 15 milliseconds to ask for while serving) and
-priority (normal, above_normal or high).
+that many microseconds, and log the times), tcp_coalesce_us (0; up to
+10000: wait that long for the responses of the commands running and
+send them together), tcp_send_gap_us (0; up to 10000: leave that long
+between sends), tcp_in_order (no: send responses in the order their
+commands were run), timer_resolution (0: Windows' own; 1 to 15
+milliseconds to ask for while serving) and priority (normal,
+above_normal or high).
 
 serve options:
   --login               Log the initiator in to the disk once it is

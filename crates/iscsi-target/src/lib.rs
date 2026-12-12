@@ -76,6 +76,16 @@ pub struct TargetConfig {
     /// once per pause, and time the answer and the next command; `None`:
     /// never. For finding out where pauses come from.
     pub idle_ping: Option<std::time::Duration>,
+    /// Once a response is ready, wait up to this long (spinning) for the
+    /// responses of the other commands then running, and send them all
+    /// with one send call; `None`: send what is ready at once.
+    pub coalesce: Option<std::time::Duration>,
+    /// Leave at least this long between send calls, gathering the
+    /// responses that become ready meanwhile (spinning); `None`: no gap.
+    pub send_gap: Option<std::time::Duration>,
+    /// Send the SCSI responses in the order their commands were run, even
+    /// when parallel workers finish them in another order.
+    pub in_order: bool,
 }
 
 impl TargetConfig {
@@ -97,6 +107,9 @@ impl TargetConfig {
             send_buffer: None,
             send_each: false,
             idle_ping: None,
+            coalesce: None,
+            send_gap: None,
+            in_order: false,
         }
     }
 }

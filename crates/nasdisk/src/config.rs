@@ -151,6 +151,13 @@ pub struct Config {
     /// Ping the initiator once a pause between commands reaches this many
     /// microseconds, to time where pauses come from; 0: never.
     pub tcp_idle_ping_us: u32,
+    /// Wait up to this many microseconds for the responses of the commands
+    /// running and send them together; 0: send what is ready at once.
+    pub tcp_coalesce_us: u32,
+    /// Leave at least this many microseconds between sends; 0: no gap.
+    pub tcp_send_gap_us: u32,
+    /// Send responses in the order their commands were run.
+    pub tcp_in_order: bool,
     /// The timer resolution to ask Windows for while serving, in
     /// milliseconds; 0 leaves Windows' own.
     pub timer_resolution: u32,
@@ -212,6 +219,9 @@ impl Config {
         let mut tcp_send_buffer = None;
         let mut tcp_send_each = false;
         let mut tcp_idle_ping_us = 0u32;
+        let mut tcp_coalesce_us = 0u32;
+        let mut tcp_send_gap_us = 0u32;
+        let mut tcp_in_order = false;
         let mut timer_resolution = 0u32;
         let mut priority = Priority::Normal;
 
@@ -306,6 +316,19 @@ impl Config {
                 "log_path" => log_path = Some(PathBuf::from(v)),
                 "tcp_quick_ack" => tcp_quick_ack = yes_no(k, v).map_err(at)?,
                 "tcp_send_each" => tcp_send_each = yes_no(k, v).map_err(at)?,
+                "tcp_coalesce_us" => {
+                    tcp_coalesce_us = number(k, v).map_err(at)?;
+                    if tcp_coalesce_us > 10_000 {
+                        return Err(at("tcp_coalesce_us must be 0 (off) to 10000 microseconds".into()));
+                    }
+                }
+                "tcp_send_gap_us" => {
+                    tcp_send_gap_us = number(k, v).map_err(at)?;
+                    if tcp_send_gap_us > 10_000 {
+                        return Err(at("tcp_send_gap_us must be 0 (off) to 10000 microseconds".into()));
+                    }
+                }
+                "tcp_in_order" => tcp_in_order = yes_no(k, v).map_err(at)?,
                 "tcp_idle_ping_us" => {
                     tcp_idle_ping_us = number(k, v).map_err(at)?;
                     if tcp_idle_ping_us != 0 && !(50..=1_000_000).contains(&tcp_idle_ping_us) {
@@ -419,6 +442,9 @@ impl Config {
             tcp_send_buffer,
             tcp_send_each,
             tcp_idle_ping_us,
+            tcp_coalesce_us,
+            tcp_send_gap_us,
+            tcp_in_order,
             timer_resolution,
             priority,
         })
@@ -546,13 +572,16 @@ mod tests {
     fn speed_test_switches() {
         let base = "nas_serial = a\ncache_path = x\n";
         let c = parse(base).unwrap();
-        assert!(!c.tcp_quick_ack && !c.tcp_send_each && c.tcp_idle_ping_us == 0);
+        assert!(!c.tcp_quick_ack && !c.tcp_send_each && c.tcp_idle_ping_us == 0 && !c.tcp_in_order);
+        assert_eq!((c.tcp_coalesce_us, c.tcp_send_gap_us), (0, 0));
         assert_eq!((c.tcp_send_buffer, c.timer_resolution, c.priority), (None, 0, Priority::Normal));
         let c = parse(&format!(
-            "{base}tcp_quick_ack = yes\ntcp_send_buffer = 8M\ntimer_resolution = 1\npriority = above_normal\ntcp_send_each = yes\ntcp_idle_ping_us = 1000"
+            "{base}tcp_quick_ack = yes\ntcp_send_buffer = 8M\ntimer_resolution = 1\npriority = above_normal\ntcp_send_each = yes\ntcp_idle_ping_us = 1000\ntcp_coalesce_us = 100\ntcp_send_gap_us = 25\ntcp_in_order = yes"
         ))
         .unwrap();
-        assert!(c.tcp_quick_ack && c.tcp_send_each && c.tcp_idle_ping_us == 1000);
+        assert!(c.tcp_quick_ack && c.tcp_send_each && c.tcp_idle_ping_us == 1000 && c.tcp_in_order);
+        assert_eq!((c.tcp_coalesce_us, c.tcp_send_gap_us), (100, 25));
+        assert!(parse(&format!("{base}tcp_send_gap_us = 10001")).is_err());
         assert_eq!((c.tcp_send_buffer, c.timer_resolution, c.priority), (Some(8 << 20), 1, Priority::AboveNormal));
         assert_eq!(parse(&format!("{base}tcp_send_buffer = auto")).unwrap().tcp_send_buffer, None);
         assert_eq!(parse(&format!("{base}priority = HIGH")).unwrap().priority, Priority::High);

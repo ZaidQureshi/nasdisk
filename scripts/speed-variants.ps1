@@ -2,9 +2,10 @@
 .SYNOPSIS
     Measures a nasdisk drive's cached reads under each of the speed-test
     switches (tcp_quick_ack, tcp_send_buffer, tcp_send_each,
-    tcp_idle_ping_us, priority, timer_resolution, workers): a test build of
-    nasdisk serves the drive with one set of switches at a time while
-    DiskSpd reads a file on the drive that the cache holds.
+    tcp_idle_ping_us, tcp_coalesce_us, tcp_send_gap_us, tcp_in_order,
+    priority, timer_resolution, workers): a test build of nasdisk serves
+    the drive with one set of switches at a time while DiskSpd reads a
+    file on the drive that the cache holds.
 
 .DESCRIPTION
     Must run elevated. Written for Windows PowerShell 5.1. The drive is only
@@ -32,7 +33,12 @@
        restores <Name>.conf, and the saved nasdisk.exe's service install
        copies it back to Program Files and starts the service. With
        -KeepTestBuild, and only if every step passed, the test build stays
-       installed and just <Name>.conf goes back (with a restart).
+       installed and just <Name>.conf goes back (with a restart). With
+       -KeepBest, and only if every step passed, the test build stays
+       installed with the switches of the fastest variant that beat the
+       installed build (-Beat) on every test, with 4 KiB p99 latencies
+       within -MaxP99Ms, added to <Name>.conf; if none did, everything
+       goes back.
 
     With -CacheBench, -Exe's bench-read also reads the cache file itself
     (random 4K reads, 1 and then 8 threads, 5 s each): while the installed
@@ -67,7 +73,15 @@ param(
     # Also read the cache file itself with -Exe's bench-read.
     [switch]$CacheBench,
     # Keep the test build installed at the end, if every step passed.
-    [switch]$KeepTestBuild
+    [switch]$KeepTestBuild,
+    # Keep the test build with the fastest variant's switches, if one beat
+    # the installed build on every test and every step passed.
+    [switch]$KeepBest,
+    # The installed build's results to beat: 4K QD4 IOPS, 4K QD32 IOPS and
+    # 1M sequential MiB/s.
+    [double[]]$Beat = @(12135, 12194, 1011),
+    # The highest p99 latency in ms a kept variant may have: 4K QD4, 4K QD32.
+    [double[]]$MaxP99Ms = @(2, 5)
 )
 
 Set-StrictMode -Version Latest
@@ -86,6 +100,12 @@ $AllVariants = [ordered]@{
     ping        = [ordered]@{ tcp_idle_ping_us = '1000' }
     workers1    = [ordered]@{ workers = '1' }
     tcp_all     = [ordered]@{ tcp_quick_ack = 'yes'; tcp_send_buffer = '8M'; tcp_send_each = 'yes' }
+    buf8m       = [ordered]@{ tcp_send_buffer = '8M' }
+    coalesce    = [ordered]@{ tcp_send_buffer = '8M'; tcp_coalesce_us = '100' }
+    gap25       = [ordered]@{ tcp_send_buffer = '8M'; tcp_send_gap_us = '25' }
+    gap100      = [ordered]@{ tcp_send_buffer = '8M'; tcp_send_gap_us = '100' }
+    in_order    = [ordered]@{ tcp_send_buffer = '8M'; tcp_in_order = 'yes' }
+    coalesce_gap = [ordered]@{ tcp_send_buffer = '8M'; tcp_coalesce_us = '100'; tcp_send_gap_us = '25' }
 }
 # The tests each variant runs: reads only.
 $Tests = @(
@@ -97,6 +117,8 @@ $Tests = @(
 foreach ($v in $Variants) {
     if (-not $AllVariants.Contains($v)) { throw "Unknown variant '$v'; known: $($AllVariants.Keys -join ', ')" }
 }
+if ($KeepTestBuild -and $KeepBest) { throw 'Use only one of -KeepTestBuild and -KeepBest' }
+if ($Beat.Count -ne 3 -or $MaxP99Ms.Count -ne 2) { throw '-Beat takes 3 numbers and -MaxP99Ms 2' }
 if (-not $OutDir) { $OutDir = Join-Path $ConfigDir "results\speed-variants-$Name-$(Get-Date -Format 'yyyyMMdd-HHmmss')" }
 $principal = New-Object Security.Principal.WindowsPrincipal([Security.Principal.WindowsIdentity]::GetCurrent())
 if (-not $principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) {
@@ -116,6 +138,7 @@ $script:SavedHash = $null
 $script:Changed = $false
 $script:LogPath = $null
 $script:CachePath = $null
+$script:Best = $null
 
 function Write-Log([string]$Msg) {
     $line = '{0}  {1}' -f (Get-Date -Format 'HH:mm:ss'), $Msg
@@ -420,6 +443,54 @@ function Restore-Conf {
         (Get-Service -Name $ServiceName).Status)
 }
 
+# The fastest variant that beat the installed build on every test, within
+# the p99 limits, or $null. Notes each variant's verdict.
+function Select-Best {
+    $best = $null
+    $bestScore = 0.0
+    $i = 0
+    foreach ($v in $Variants) {
+        $i++
+        $rows = @($results | Where-Object { $_.Test -like "$i $v, *" -and $_.Test -notlike '*cache file*' })
+        if ($rows.Count -ne $Tests.Count) { Add-Note "  ${i} ${v}: incomplete, not a candidate"; continue }
+        $q4, $q32, $seq = $rows[0], $rows[1], $rows[2]
+        $score = [math]::Pow(($q4.IOPS / $Beat[0]) * ($q32.IOPS / $Beat[1]) * ($seq.'MiB/s' / $Beat[2]), 1.0 / 3)
+        $why = @()
+        if ($q4.IOPS -le $Beat[0]) { $why += "4K QD4 $($q4.IOPS) IOPS is not above $($Beat[0])" }
+        if ($q32.IOPS -le $Beat[1]) { $why += "4K QD32 $($q32.IOPS) IOPS is not above $($Beat[1])" }
+        if ($seq.'MiB/s' -le $Beat[2]) { $why += "1M $($seq.'MiB/s') MiB/s is not above $($Beat[2])" }
+        if ($null -eq $q4.P99Ms -or $q4.P99Ms -gt $MaxP99Ms[0]) { $why += "4K QD4 p99 $($q4.P99Ms) ms is above $($MaxP99Ms[0])" }
+        if ($null -eq $q32.P99Ms -or $q32.P99Ms -gt $MaxP99Ms[1]) { $why += "4K QD32 p99 $($q32.P99Ms) ms is above $($MaxP99Ms[1])" }
+        if ($why.Count) {
+            Add-Note ('  {0} {1}: {2:N2}x the installed build overall; not a candidate: {3}' -f $i, $v, $score, ($why -join '; '))
+        } else {
+            Add-Note ('  {0} {1}: {2:N2}x the installed build overall; a candidate' -f $i, $v, $score)
+            if ($score -gt $bestScore) { $best = $v; $bestScore = $score }
+        }
+    }
+    return $best
+}
+
+# Keeps the test build with variant $Variant's switches added to the saved
+# configuration (and its own stats_interval), and starts the service.
+function Keep-Variant([string]$Variant) {
+    Add-Note "Keeping the test build with the switches of variant $Variant"
+    Stop-Drive
+    $set = $AllVariants[$Variant]
+    $lines = @(foreach ($l in (Get-Content -LiteralPath $script:ConfBackup)) {
+            $m = [regex]::Match($l, '^\s*([A-Za-z_]+)\s*=')
+            if ($m.Success -and @($set.Keys) -contains $m.Groups[1].Value) { continue }
+            $l
+        })
+    $lines += "# speed-variants.ps1 kept variant $Variant on $(Get-Date -Format s). The configuration before: $($script:ConfBackup)"
+    foreach ($k in $set.Keys) { $lines += "$k = $($set[$k])" }
+    Set-Content -LiteralPath $ConfPath -Value $lines -Encoding ASCII
+    Start-Drive
+    Add-Note ('{0} is the test build (SHA256 {1}, signature: {2}); service {3}; {4} now has: {5}' -f $Installed,
+        (Get-FileHash -LiteralPath $Installed -Algorithm SHA256).Hash, (Get-AuthenticodeSignature -LiteralPath $Installed).Status,
+        (Get-Service -Name $ServiceName).Status, $ConfPath, (($set.Keys | ForEach-Object { "$_ = $($set[$_])" }) -join ', '))
+}
+
 function Write-Summary {
     $lines = @("nasdisk speed variants for '$Name' $(Get-Date -Format s)", '') + @($notes)
     if ($results.Count -gt 0) {
@@ -509,6 +580,12 @@ try {
         foreach ($t in $Tests) { Invoke-Test "$label, $($t.Name)" $t }
     }
     Add-Note 'All variants done'
+    if ($KeepBest) {
+        Add-Note ('Against the installed build ({0} / {1} IOPS, {2} MiB/s; p99 limits {3} / {4} ms):' -f
+            $Beat[0], $Beat[1], $Beat[2], $MaxP99Ms[0], $MaxP99Ms[1])
+        $script:Best = Select-Best
+        Add-Note $(if ($script:Best) { "Fastest candidate: $($script:Best)" } else { 'No variant beat the installed build on every test' })
+    }
 } catch {
     $failures.Add($_.Exception.Message)
     Write-Log "FAILED: $($_.Exception.Message)"
@@ -516,7 +593,18 @@ try {
 } finally {
     if ($script:Changed) {
         try {
-            if ($KeepTestBuild -and $failures.Count -eq 0) { Restore-Conf } else { Restore-Drive }
+            if ($KeepTestBuild -and $failures.Count -eq 0) {
+                Restore-Conf
+            } elseif ($KeepBest -and $failures.Count -eq 0 -and $script:Best) {
+                try {
+                    Keep-Variant $script:Best
+                } catch {
+                    $failures.Add("Keeping variant $($script:Best) failed: $($_.Exception.Message)")
+                    Restore-Drive
+                }
+            } else {
+                Restore-Drive
+            }
         } catch {
             $failures.Add("Putting things back failed: $($_.Exception.Message)")
             Write-Log "FAILED to put things back: $($_.Exception.Message)"

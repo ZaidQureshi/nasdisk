@@ -412,6 +412,9 @@ impl Served {
                 tc.send_buffer = cfg.tcp_send_buffer;
                 tc.send_each = cfg.tcp_send_each;
                 tc.idle_ping = (cfg.tcp_idle_ping_us > 0).then(|| Duration::from_micros(cfg.tcp_idle_ping_us.into()));
+                tc.coalesce = (cfg.tcp_coalesce_us > 0).then(|| Duration::from_micros(cfg.tcp_coalesce_us.into()));
+                tc.send_gap = (cfg.tcp_send_gap_us > 0).then(|| Duration::from_micros(cfg.tcp_send_gap_us.into()));
+                tc.in_order = cfg.tcp_in_order;
                 let target = Target::new(tc, Arc::new(EngineDevice(engine.clone())));
                 let listener = bind(cfg.listen)?;
                 info!(

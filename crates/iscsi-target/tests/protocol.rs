@@ -146,6 +146,128 @@ impl BlockDevice for HeldDisk {
     }
 }
 
+/// A disk whose reads each wait until their first block is let go, so that
+/// a test can finish them in any order.
+struct GateDisk {
+    mem: MemDisk,
+    open: Mutex<std::collections::HashSet<u64>>,
+    opened: Condvar,
+    waiting: AtomicUsize,
+}
+
+impl GateDisk {
+    fn new() -> Arc<GateDisk> {
+        Arc::new(GateDisk {
+            mem: MemDisk(Mutex::new(vec![0; 1 << 20])),
+            open: Mutex::new(Default::default()),
+            opened: Condvar::new(),
+            waiting: AtomicUsize::new(0),
+        })
+    }
+
+    /// Lets the reads that start at `lba` finish.
+    fn open(&self, lba: u64) {
+        self.open.lock().unwrap().insert(lba);
+        self.opened.notify_all();
+    }
+
+    /// Waits until `n` reads wait.
+    fn wait_waiting(&self, n: usize) {
+        HeldDisk::wait_for(&self.waiting, n, "the reads never reached the disk");
+    }
+}
+
+impl BlockDevice for GateDisk {
+    fn block_size(&self) -> u32 {
+        self.mem.block_size()
+    }
+    fn num_blocks(&self) -> u64 {
+        self.mem.num_blocks()
+    }
+    fn read(&self, lba: u64, buf: &mut [u8]) -> io::Result<()> {
+        let mut open = self.open.lock().unwrap();
+        self.waiting.fetch_add(1, Ordering::SeqCst);
+        while !open.contains(&lba) {
+            open = self.opened.wait(open).unwrap();
+        }
+        self.waiting.fetch_sub(1, Ordering::SeqCst);
+        drop(open);
+        self.mem.read(lba, buf)
+    }
+    fn write(&self, lba: u64, buf: &[u8], fua: bool) -> io::Result<()> {
+        self.mem.write(lba, buf, fua)
+    }
+    fn flush(&self) -> io::Result<()> {
+        Ok(())
+    }
+    fn unmap(&self, lba: u64, blocks: u64) -> io::Result<()> {
+        self.mem.unmap(lba, blocks)
+    }
+}
+
+/// A target on `dev` with 8 workers and `setup`'s changes; returns it
+/// with a logged-in initiator.
+fn gated_target(dev: Arc<GateDisk>, setup: impl FnOnce(&mut TargetConfig)) -> (Arc<Target>, Initiator) {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let mut cfg = TargetConfig::new(IQN, "TESTSERIAL0001");
+    cfg.workers = 8;
+    setup(&mut cfg);
+    let target = Target::new(cfg, dev);
+    let served = target.clone();
+    std::thread::spawn(move || iscsi_target::serve(listener, served));
+    let ini = Initiator::login(addr, &[]);
+    // A missing response fails the test instead of hanging it.
+    ini.s.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+    (target, ini)
+}
+
+/// Sends a READ(10) of one block at `lba`; returns its ITT.
+fn send_read1(ini: &mut Initiator, lba: u32) -> u32 {
+    let mut cdb = [0u8; 10];
+    cdb[0] = 0x28;
+    cdb[2..6].copy_from_slice(&lba.to_be_bytes());
+    cdb[8] = 1;
+    ini.command(&cdb, 0x80 | 0x40, BS as u32, &[])
+}
+
+/// Receives `n` PDUs; returns their (opcode, ITT).
+fn recv_n(ini: &mut Initiator, n: usize) -> Vec<(u8, u32)> {
+    (0..n)
+        .map(|_| {
+            let p = ini.recv().unwrap();
+            (p.opcode(), p.itt())
+        })
+        .collect()
+}
+
+/// Asserts that nothing arrives for `ms` milliseconds.
+fn nothing_for(ini: &mut Initiator, ms: u64) {
+    ini.s.set_read_timeout(Some(Duration::from_millis(ms))).unwrap();
+    let r = ini.recv();
+    ini.s.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+    match r {
+        Ok(p) => panic!("unexpected PDU {:#04x} (ITT {:#x})", p.opcode(), p.itt()),
+        Err(e) => assert!(matches!(e.kind(), io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut), "{e}"),
+    }
+}
+
+/// Polls the target's wire statistics since `before` until `done` holds.
+fn wire_since(
+    target: &Target,
+    before: &iscsi_target::wire::WireStats,
+    done: impl Fn(&iscsi_target::wire::WireStats) -> bool,
+) -> iscsi_target::wire::WireStats {
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        let d = target.wire_stats().since(before);
+        if done(&d) || Instant::now() > deadline {
+            return d;
+        }
+        std::thread::sleep(Duration::from_millis(1));
+    }
+}
+
 fn start_target_on(dev: Arc<dyn BlockDevice>) -> SocketAddr {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let addr = listener.local_addr().unwrap();
@@ -791,6 +913,82 @@ fn idle_ping_pings_once_per_pause_and_times_the_answer() {
     assert!(d.ping_to_command.at_least_us(32_768) >= 1, "the 40 ms from the ping to the TUR: {}", d.describe());
     assert!(d.ping_answer.sum_ns < d.ping_to_command.sum_ns);
     assert!(d.describe().contains("pings in pauses: "), "{}", d.describe());
+}
+
+/// With coalesce, the responses of commands running together go out with
+/// one send call, even when they finish at different times; a command
+/// running alone is not held.
+#[test]
+fn coalesce_sends_the_responses_of_running_commands_together() {
+    let disk = GateDisk::new();
+    let (target, mut ini) = gated_target(disk.clone(), |c| c.coalesce = Some(Duration::from_millis(500)));
+    let before = target.wire_stats();
+    let itts: Vec<u32> = (0..4).map(|i| send_read1(&mut ini, i)).collect();
+    disk.wait_waiting(4);
+    for lba in 0..4 {
+        disk.open(lba);
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let mut got = recv_n(&mut ini, 4);
+    got.sort();
+    assert_eq!(got, itts.iter().map(|&i| (0x25, i)).collect::<Vec<_>>());
+    let d = wire_since(&target, &before, |d| d.turnaround.count() >= 4);
+    assert_eq!((d.turnaround.count(), d.send.count()), (4, 1), "one send for the four: {}", d.describe());
+    // Alone: answered at once, not after the 500 ms.
+    disk.open(100);
+    let t = Instant::now();
+    let itt = send_read1(&mut ini, 100);
+    assert_eq!(recv_n(&mut ini, 1), vec![(0x25, itt)]);
+    assert!(t.elapsed() < Duration::from_millis(250), "{:?}", t.elapsed());
+}
+
+/// With send_gap, a response that is ready soon after a send waits for the
+/// gap.
+#[test]
+fn send_gap_spaces_the_sends() {
+    let disk = GateDisk::new();
+    let (_target, mut ini) = gated_target(disk.clone(), |c| c.send_gap = Some(Duration::from_millis(60)));
+    let a = send_read1(&mut ini, 0);
+    let b = send_read1(&mut ini, 1);
+    disk.wait_waiting(2);
+    disk.open(0);
+    assert_eq!(recv_n(&mut ini, 1), vec![(0x25, a)]);
+    let t = Instant::now();
+    disk.open(1);
+    assert_eq!(recv_n(&mut ini, 1), vec![(0x25, b)]);
+    assert!(t.elapsed() >= Duration::from_millis(45), "the second send came {:?} after the first", t.elapsed());
+}
+
+/// With in_order, responses go out in the order their commands were run,
+/// and an aborted command's missing response does not hold up the rest.
+#[test]
+fn in_order_sends_responses_in_command_order() {
+    let disk = GateDisk::new();
+    let (_target, mut ini) = gated_target(disk.clone(), |c| c.in_order = true);
+    let itts: Vec<u32> = (0..4).map(|i| send_read1(&mut ini, i)).collect();
+    disk.wait_waiting(4);
+    for lba in [3, 2, 1] {
+        disk.open(lba);
+    }
+    nothing_for(&mut ini, 50);
+    disk.open(0);
+    assert_eq!(recv_n(&mut ini, 4), itts.iter().map(|&i| (0x25, i)).collect::<Vec<_>>());
+
+    // ABORT TASK of a read that runs while a later one has finished: the
+    // later one goes once the aborted one ends, with no response for it.
+    let a_sn = ini.cmd_sn;
+    let a = send_read1(&mut ini, 10);
+    let b = send_read1(&mut ini, 11);
+    disk.wait_waiting(2);
+    disk.open(11);
+    nothing_for(&mut ini, 50);
+    let tmf = ini.send_tmf(1, a, a_sn);
+    nothing_for(&mut ini, 50);
+    disk.open(10);
+    let mut got = recv_n(&mut ini, 2);
+    got.sort();
+    assert_eq!(got, vec![(0x22, tmf), (0x25, b)], "the TMF response and the later read's data");
+    assert_eq!(ini.test_unit_ready(), 0);
 }
 
 #[test]
