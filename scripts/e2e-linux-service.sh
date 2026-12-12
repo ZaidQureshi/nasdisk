@@ -1,12 +1,18 @@
 #!/usr/bin/env bash
-# End-to-end test of the Linux service (systemd), with `nasdisk ram-target`
-# standing in for the NAS:
+# End-to-end test of the Linux service (systemd):
 #
 #   sudo scripts/e2e-linux-service.sh [path/to/nasdisk] [results dir]
 #
-# For a machine that runs systemd and can be changed freely (CI): it
-# installs nasdisk-e2esvc.service with a mount unit, a udev rule and
-# /usr/local/bin/nasdisk, and removes them all at the end. It checks:
+# By default `nasdisk ram-target` stands in for the NAS. With
+# NAS_SETTINGS=FILE the test runs against a real NAS volume instead: FILE
+# holds the nas_* lines of a nasdisk configuration, as for
+# e2e-linux-nbd.sh, and WIPE_NAS_VOLUME=yes must confirm that the volume
+# may be wiped. The script refuses a volume that holds anything but a
+# blank disk or an earlier run of these tests.
+#
+# It installs nasdisk-e2esvc.service with a mount unit, a udev rule and
+# /usr/local/bin/nasdisk, and removes them all at the end; it refuses to
+# run on a machine where nasdisk is installed already. It checks:
 #
 #   install   the unit starts, serves /dev/nasdisk/e2esvc, and mounts it
 #   refusals  a plain systemctl stop is refused; nasdisk stop is refused
@@ -20,25 +26,35 @@
 #             before verifies afterwards
 #   late NAS  the drive and its mount start while the NAS is away for
 #             longer than systemd waits for a device by default (90 s), as
-#             at a boot without the NAS: both wait, and the drive mounts
-#             once the NAS answers
+#             at a boot without the NAS (an iptables rule drops this
+#             machine's packets to the NAS portal, and is removed after):
+#             both wait, and the drive mounts once the NAS answers
 #   low memory  with swap off and all but about 1 GiB of memory held by
 #             another program, 768 MiB are written to the drive and synced:
 #             the kernel writes its dirty pages through serve while it is
-#             short of memory, and nothing hangs
+#             short of memory, and nothing hangs. Only with STRESS_TEST=yes,
+#             the default with the ram-target alone: it would squeeze
+#             whatever else the machine runs.
 #   detach    nasdisk detach writes everything back and the unit ends
 #             cleanly; uninstall removes everything
 #
-# Needs root, the nbd module, e2fsprogs. Results land in summary.md.
+# Needs root, the nbd module, e2fsprogs and iptables. Results land in
+# summary.md; OWNER=uid:gid hands the results dir to that user at the end.
 set -uo pipefail
 
 BIN=$(readlink -f "${1:-target/release/nasdisk}")
 OUT=$(mkdir -p "${2:-svc-e2e-results}" && readlink -f "${2:-svc-e2e-results}")
+NAS_SETTINGS=${NAS_SETTINGS:-}
 WATCHDOG_TEST=${WATCHDOG_TEST:-yes}
 LATE_NAS_SECS=${LATE_NAS_SECS:-100}
-STRESS_TEST=${STRESS_TEST:-yes}
+if [ -n "$NAS_SETTINGS" ]; then STRESS_TEST=${STRESS_TEST:-no}; else STRESS_TEST=${STRESS_TEST:-yes}; fi
+CACHE_SIZE=${CACHE_SIZE:-1536M}
+LOG_SIZE=${LOG_SIZE:-256M}
+OWNER=${OWNER:-}
+LABEL=e2e-trial
 NAME=e2esvc
 CONF=/etc/nasdisk/$NAME.conf
+SECRET=/etc/nasdisk/$NAME-nas-chap.txt
 STATE=/var/lib/nasdisk-e2e
 # Not under /mnt: GitHub's runners list a disk for /mnt in fstab that
 # some of them lack, and a mount below it needs that mount.
@@ -53,13 +69,36 @@ SUMMARY="$OUT/summary.md"
 LOG="$OUT/log.txt"
 NAS_PID=
 NAS_BLOCKED=
+NBD_LOADED=
 PASSED=0
 FAILED=0
 T0=$(date '+%Y-%m-%d %H:%M:%S')
 
+if [ "$(id -u)" != 0 ]; then
+  echo "run as root (sudo)" >&2
+  exit 2
+fi
+if [ -n "$NAS_SETTINGS" ]; then
+  NAS_SETTINGS=$(readlink -f "$NAS_SETTINGS")
+  if [ "${WIPE_NAS_VOLUME:-}" != yes ]; then
+    echo "NAS_SETTINGS names a real NAS volume, which this test wipes: set WIPE_NAS_VOLUME=yes" >&2
+    exit 2
+  fi
+fi
+# The test installs nasdisk and removes it at the end: not where it is
+# installed for real.
+if [ -e /usr/local/bin/nasdisk ] || compgen -G "/etc/systemd/system/nasdisk-*.service" > /dev/null; then
+  echo "nasdisk is installed on this machine already (/usr/local/bin/nasdisk or a nasdisk-*.service); this test" \
+    "would replace it" >&2
+  exit 2
+fi
+
 : > "$LOG"
+touch "$OUT/.started"
 {
   echo "# nasdisk service end to end on $(uname -m), kernel $(uname -r), $(systemctl --version | head -1)"
+  echo
+  echo "$("$BIN" --version 2>&1); NAS: $([ -n "$NAS_SETTINGS" ] && echo "a real NAS volume" || echo "ram-target")"
   echo
   echo "| Step | Result | Detail |"
   echo "|---|---|---|"
@@ -119,8 +158,24 @@ make_data() {
   (cd "$OUT/src" && find . -type f -print0 | sort -z | xargs -0 sha256sum) > "$OUT/manifest.txt"
 }
 verify() { (cd "$1" && timeout -k 5 900 sha256sum --quiet -c "$OUT/manifest.txt"); }
-# The NAS goes away, or comes back: its port on the loopback is blocked.
-nas_rule() { iptables "$1" OUTPUT -o lo -p tcp --dport "$NAS_PORT" -j DROP -m comment --comment nasdisk-e2esvc; }
+# The NAS portal's address and port (one per line), from the configuration.
+portal() {
+  local p
+  p=$(sed -n 's/^ *nas_portal *= *//p' "$CONF" | tr -d ' ')
+  case "$p" in
+    \[*\]:*) echo "${p%:*}" | tr -d '[]'; echo "${p##*:}" ;;
+    \[*\]) echo "$p" | tr -d '[]'; echo 3260 ;;
+    *:*) echo "${p%:*}"; echo "${p##*:}" ;;
+    *) echo "$p"; echo 3260 ;;
+  esac
+}
+# The NAS goes away, or comes back: this machine's packets to its portal
+# are dropped.
+nas_rule() {
+  local addr port
+  { read -r addr; read -r port; } < <(portal)
+  iptables "$1" OUTPUT -p tcp -d "$addr" --dport "$port" -j DROP -m comment --comment nasdisk-e2esvc
+}
 # A fresh mount, so that the reads reach the drive.
 remount() { systemctl restart "$MOUNT_UNIT" && wait_for 30 mountpoint -q "$MNT"; }
 # copy_during NAME ACTION...: copies the data to $MNT/NAME while ACTION
@@ -148,43 +203,70 @@ cleanup() {
       systemctl daemon-reload
     }
   fi
-  [ -n "$NAS_PID" ] && kill "$NAS_PID" 2> /dev/null
-  rm -rf "$STATE" "$OUT/src" /usr/local/bin/nasdisk "/etc/nasdisk/$NAME".* "/etc/nasdisk/$NAME-nas-chap.txt"
+  [ -n "$NAS_PID" ] && kill "$NAS_PID" 2> /dev/null && rm -f "$OUT/nas-chap.txt"
+  rm -rf "$STATE" "$OUT/src" /usr/local/bin/nasdisk "/etc/nasdisk/$NAME".* "$SECRET"
   rmdir "$MNT" /etc/nasdisk 2> /dev/null
+  # Core dumps of the serve the watchdog step ended, if the system keeps
+  # them there.
+  find /var/lib/apport/coredump /var/lib/systemd/coredump /var/crash -maxdepth 1 -type f -name '*nasdisk*' \
+    -newer "$OUT/.started" -print -delete 2> /dev/null | sed 's/^/removed core dump /' >> "$LOG"
+  if [ -n "$NBD_LOADED" ]; then sleep 1 && rmmod nbd 2> /dev/null && log "unloaded the nbd module"; fi
   journalctl -u "$UNIT" -u "$MOUNT_UNIT" -u "$DEV_UNIT" --since "$T0" --no-pager > "$OUT/journal.txt" 2>&1
+  rm -f "$OUT/.started"
+  [ -n "$OWNER" ] && chown -R "$OWNER" "$OUT"
 }
 trap cleanup EXIT
 
-if [ "$(id -u)" != 0 ]; then
-  echo "run as root (sudo)" >&2
-  exit 2
-fi
-modprobe nbd 2> /dev/null || true
+if [ ! -d /sys/module/nbd ]; then modprobe nbd 2> /dev/null && NBD_LOADED=yes; fi
 
-# The NAS, the configuration, the cache and the volume.
+# The NAS (or the ram-target), the configuration, the cache and the volume.
 mkdir -p /etc/nasdisk "$STATE"
 chmod 755 /etc/nasdisk
-(umask 077 && printf 'e2e-nas-secret02\n' > "/etc/nasdisk/$NAME-nas-chap.txt")
-"$BIN" ram-target --listen "127.0.0.1:$NAS_PORT" --size 1537M --block-size 4096 --serial NASDISKSVC0001 \
-  --iqn iqn.2026-12.local.nasdisk:svc-nas --chap-user nas --chap-secret-file "/etc/nasdisk/$NAME-nas-chap.txt" \
-  > "$OUT/ram-target.log" 2>&1 &
-NAS_PID=$!
-wait_for 10 grep -q "serving a" "$OUT/ram-target.log" || { result FAIL setup "ram-target did not start"; exit 1; }
-cat > "$CONF" << EOF
+if [ -z "$NAS_SETTINGS" ]; then
+  # The ram-target, and settings for it as a real NAS would have them.
+  (umask 077 && printf 'e2e-nas-secret02\n' > "$OUT/nas-chap.txt")
+  "$BIN" ram-target --listen "127.0.0.1:$NAS_PORT" --size 1537M --block-size 4096 --serial NASDISKSVC0001 \
+    --iqn iqn.2026-12.local.nasdisk:svc-nas --chap-user nas --chap-secret-file "$OUT/nas-chap.txt" \
+    > "$OUT/ram-target.log" 2>&1 &
+  NAS_PID=$!
+  wait_for 10 grep -q "serving a" "$OUT/ram-target.log" || { result FAIL setup "ram-target did not start"; exit 1; }
+  NAS_SETTINGS=$OUT/nas-settings.conf
+  cat > "$NAS_SETTINGS" << EOF
 nas_serial = NASDISKSVC0001
 nas_target = iqn.2026-12.local.nasdisk:svc-nas
 nas_portal = 127.0.0.1:$NAS_PORT
 nas_chap_user = nas
-nas_chap_secret_file = /etc/nasdisk/$NAME-nas-chap.txt
+nas_chap_secret_file = $OUT/nas-chap.txt
 nas_initiator_name = iqn.2026-12.local.nasdisk.client:svc
+EOF
+fi
+# The service's configuration, with a copy of the CHAP secret beside it:
+# the service runs as root, so only root may change either.
+grep -E '^ *nas_' "$NAS_SETTINGS" | grep -vE '^ *nas_chap_secret_file *=' > "$CONF"
+secret=$(sed -n 's/^ *nas_chap_secret_file *= *//p' "$NAS_SETTINGS" | sed 's/ *$//')
+if [ -n "$secret" ]; then
+  if ! (umask 077 && cat "$secret" > "$SECRET"); then
+    result FAIL setup "cannot read the CHAP secret file $secret"
+    exit 1
+  fi
+  echo "nas_chap_secret_file = $SECRET" >> "$CONF"
+fi
+cat >> "$CONF" << EOF
 cache_path = $STATE/cache.bin
-cache_size = 1536M
-log_size = 256M
+cache_size = $CACHE_SIZE
+log_size = $LOG_SIZE
 name = $NAME
 stats_interval = 10
 EOF
 chmod 644 "$CONF"
-check setup "cache and volume created" sh -c "'$BIN' cache-create -c '$CONF' && '$BIN' image-format -c '$CONF' --yes-destroy-data --label svc"
+info=$("$BIN" image-info -c "$CONF" 2>&1)
+rc=$?
+echo "$info" >> "$LOG"
+if [ $rc != 0 ] || ! echo "$info" | grep -qE "^(blank \(not formatted\)|label: *\"$LABEL\")"; then
+  result FAIL setup "refusing to wipe the NAS volume: it is neither blank nor an earlier run of these tests"
+  exit 1
+fi
+check setup "cache and volume created" sh -c "'$BIN' cache-create -c '$CONF' && '$BIN' image-format -c '$CONF' --yes-destroy-data --label $LABEL"
 make_data
 
 # install: the unit starts and serves /dev/nasdisk/NAME, then mounts it.

@@ -179,5 +179,21 @@ outage it causes never touches the machine's firewall.
 refused stops, a crash, a restart in place, the watchdog, a shutdown with
 a file open on the drive, a start while the NAS is away for longer than
 systemd waits for a device, detach and uninstall. It installs into `/etc`
-and `/usr/local/bin` and removes everything at the end, so run it only on
-a machine that may be changed freely (CI does).
+and `/usr/local/bin` and removes everything at the end, and refuses a
+machine where nasdisk is installed already. It takes `NAS_SETTINGS` and
+`WIPE_NAS_VOLUME=yes` as the first test does; its low-memory step (swap
+off, nearly all memory held) runs only with the stand-in NAS, or with
+`STRESS_TEST=yes`.
+
+`scripts/e2e-linux-reboot.sh` restarts the machine with the drive mounted
+and in use: `prepare` installs the service, writes data (some of it left
+unsynced in the page cache), starts programs that use the drive, and asks
+systemd to restart; `check`, after the restart, looks at how serve
+released the drive at the shutdown, waits for the drive and its mount to
+come back by themselves, checks every file and the file system, and
+removes everything. It needs a NAS volume on another machine
+(`NAS_SETTINGS`). CI runs it in a virtual machine that really restarts,
+with `scripts/e2e-linux-reboot-vm.sh`.
+
+`scripts/build-linux-docker.sh` builds nasdisk in a throwaway Docker
+container, for a machine without Rust.
