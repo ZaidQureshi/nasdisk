@@ -505,9 +505,9 @@ mod tests {
         assert!(parse(&format!("{base}nas_target = t\nnas_portal = 192.0.2.10:0")).is_err());
         assert!(parse(&format!("{base}nas_target = t\nnas_portal = 192.0.2.10:x")).is_err());
         assert_eq!(parse(base).unwrap().nas_initiator_name, None);
-        let c = parse(&format!("{base}nas_initiator_name = IQN.2026-12.local.nasdisk.client:Spark")).unwrap();
-        assert_eq!(c.nas_initiator_name.as_deref(), Some("iqn.2026-12.local.nasdisk.client:spark"));
-        assert!(parse(&format!("{base}nas_initiator_name = spark")).unwrap_err().contains("iSCSI name"));
+        let c = parse(&format!("{base}nas_initiator_name = IQN.2026-12.local.nasdisk.client:MyBox")).unwrap();
+        assert_eq!(c.nas_initiator_name.as_deref(), Some("iqn.2026-12.local.nasdisk.client:mybox"));
+        assert!(parse(&format!("{base}nas_initiator_name = mybox")).unwrap_err().contains("iSCSI name"));
         assert!(parse(&format!("{base}nas_initiator_name = iqn.x y")).is_err());
         assert!(parse(&format!("{base}nas_initiator_name = iqn.")).is_err());
     }
