@@ -137,6 +137,13 @@ jobs:
       - name: Licences of the app's crates
         if: runner.os == 'Linux'
         run: python3 scripts/check-licences.py app/Cargo.toml
+      - name: Third-party notices, as the release writes them (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          python scripts\third-party-notices.py THIRD-PARTY-NOTICES.txt app\Cargo.toml x86_64-pc-windows-msvc "the Inter 4.0 font" OFL-1.1 app\fonts\LICENSE-Inter.txt
+          if ($LASTEXITCODE -ne 0) { throw 'third-party-notices.py failed' }
+          Get-Content THIRD-PARTY-NOTICES.txt -TotalCount 6
       - name: Build nasdisk, for the app to run
         run: cargo build --locked -p nasdisk
       - name: Build

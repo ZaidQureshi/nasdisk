@@ -2,13 +2,17 @@
 
 Pushing a tag `vX.Y.Z` runs `.github/workflows/release.yml`. It:
 
-1. checks that the tag matches `version` in `Cargo.toml`;
-2. on a GitHub Windows runner, runs the tests and builds `nasdisk.exe`;
-3. signs it with Azure Artifact Signing, timestamped, and checks the
-   signature;
-4. packages `nasdisk-vX.Y.Z-windows-x64.zip` (the program, README,
-   INSTALL.md, licences, changelog), the bare `nasdisk.exe` and its `.pdb`,
-   with a GitHub build provenance attestation;
+1. checks that the tag matches `version` in `Cargo.toml` and in
+   `app/Cargo.toml` (bump both together);
+2. on a GitHub Windows runner, runs the tests and builds `nasdisk.exe` and
+   the app, `nasdisk-app.exe` (from `app/`, a workspace of its own);
+3. signs both with Azure Artifact Signing, timestamped, and checks the
+   signatures;
+4. packages `nasdisk-vX.Y.Z-windows-x64.zip` (the program, the app,
+   README, INSTALL.md, licences, changelog, and THIRD-PARTY-NOTICES.txt:
+   the licences of the crates and the font the app is built from, written
+   by `scripts/third-party-notices.py`), the bare `nasdisk.exe` and its
+   `.pdb`, with a GitHub build provenance attestation;
 5. on GitHub Linux runners (x86_64 and arm64), in an Ubuntu 22.04
    container, runs the tests, builds `nasdisk`, checks that it needs no
    glibc newer than 2.34 (`scripts/check-glibc.sh`), and packages

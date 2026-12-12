@@ -1,6 +1,6 @@
 //! The window, clicked through: the Drives screen, Mount and Unmount,
-//! Manage, and the five steps of Add a drive, against the demo (whose
-//! clock stands still). Screenshots of each screen are compared with
+//! Manage, the five steps of Add a drive, Install and Uninstall, against the
+//! demo (whose clock stands still). Screenshots of each screen are compared with
 //! tests/snapshots on Linux, where they were made (`UPDATE_SNAPSHOTS=1
 //! cargo test` makes them again); other systems draw text slightly
 //! differently.
@@ -8,9 +8,11 @@
 use eframe::egui::{self, accesskit::Role, Theme};
 use egui_kittest::kittest::{NodeT, Queryable};
 use egui_kittest::{Harness, SnapshotOptions};
-use nasdisk_app::backend::{Backend, CacheChange, Demo, NasAddress, NasVolume, Plan};
+use nasdisk_app::app::Screen;
+use nasdisk_app::backend::{Backend, CacheChange, Demo, Install, NasAddress, NasVolume, Plan};
 use nasdisk_app::model::{DriveInfo, LocalDisk, Status};
 use nasdisk_app::{theme, App};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
 /// 2026-12-12 14:00 UTC.
@@ -461,4 +463,200 @@ fn an_error_says_what_went_wrong() {
     h.get_by_label("Try again").click();
     h.run();
     assert!(has(&h, "Cannot list the drives"));
+}
+
+/// The demo, as a copy of the app run from where it was unzipped.
+struct Unzipped {
+    demo: Demo,
+    state: Install,
+    install_fails: bool,
+    opened: Arc<AtomicBool>,
+}
+
+impl Unzipped {
+    fn new(installed_version: Option<&str>, version: &str) -> Unzipped {
+        Unzipped {
+            demo: Demo::at(NOW, true),
+            state: Install {
+                here: r"C:\Users\sam\Downloads\nasdisk-v0.2.0-windows-x64".into(),
+                folder: r"C:\Program Files\nasdisk".into(),
+                is_installed: false,
+                version: Some(version.into()),
+                installed_version: installed_version.map(Into::into),
+                app_installed: installed_version.is_some(),
+            },
+            install_fails: false,
+            opened: Arc::new(AtomicBool::new(false)),
+        }
+    }
+}
+
+impl Backend for Unzipped {
+    fn drives(&self) -> Result<Vec<DriveInfo>, String> {
+        self.demo.drives()
+    }
+    fn status(&self, path: &str) -> Result<Status, String> {
+        self.demo.status(path)
+    }
+    fn local_disks(&self) -> Result<Vec<LocalDisk>, String> {
+        self.demo.local_disks()
+    }
+    fn mount(&self, d: &DriveInfo) -> Result<String, String> {
+        self.demo.mount(d)
+    }
+    fn unmount(&self, d: &DriveInfo) -> Result<String, String> {
+        self.demo.unmount(d)
+    }
+    fn allow_mount(&self, d: &DriveInfo) -> Result<String, String> {
+        self.demo.allow_mount(d)
+    }
+    fn find_volumes(&self, nas: &NasAddress) -> Result<Vec<NasVolume>, String> {
+        self.demo.find_volumes(nas)
+    }
+    fn set_up(&self, plan: &Plan, progress: &dyn Fn(&str)) -> Result<String, String> {
+        self.demo.set_up(plan, progress)
+    }
+    fn remove(&self, d: &DriveInfo, delete_cache: bool, progress: &dyn Fn(&str)) -> Result<String, String> {
+        self.demo.remove(d, delete_cache, progress)
+    }
+    fn resize_cache(&self, d: &DriveInfo, change: &CacheChange, progress: &dyn Fn(&str)) -> Result<String, String> {
+        self.demo.resize_cache(d, change, progress)
+    }
+    fn grow(&self, d: &DriveInfo, progress: &dyn Fn(&str)) -> Result<String, String> {
+        self.demo.grow(d, progress)
+    }
+    fn install_state(&self) -> Option<Install> {
+        Some(self.state.clone())
+    }
+    fn install(&self, progress: &dyn Fn(&str)) -> Result<String, String> {
+        if self.install_fails {
+            progress("Checking the files");
+            progress(r"Copying nasdisk and the app to C:\Program Files\nasdisk");
+            return Err(r"cannot move C:\Program Files\nasdisk\nasdisk.exe aside: The process cannot access the file \
+                         because it is being used by another process. (os error 32)"
+                .into());
+        }
+        self.demo.install(progress)
+    }
+    fn uninstall(&self, progress: &dyn Fn(&str)) -> Result<String, String> {
+        self.demo.uninstall(progress)
+    }
+    fn open_installed(&self) -> Result<(), String> {
+        self.opened.store(true, Ordering::SeqCst);
+        Ok(())
+    }
+    fn now(&self) -> u64 {
+        self.demo.now()
+    }
+    fn windows(&self) -> bool {
+        true
+    }
+}
+
+#[test]
+fn install_from_where_it_was_unzipped() {
+    let backend = Unzipped::new(None, "0.2.0");
+    let opened = backend.opened.clone();
+    let mut h = harness_with(Arc::new(backend), Theme::Light);
+    h.run();
+    assert!(has(&h, "Install nasdisk on this PC"));
+    assert!(has(&h, r"This copy runs from C:\Users\sam\Downloads\nasdisk-v0.2.0-windows-x64."));
+    assert!(has(&h, r"Install puts nasdisk and this app in C:\Program Files\nasdisk"));
+    snapshot(&mut h, "drives-install");
+    h.get_by_label("Install nasdisk").click();
+    h.run();
+    assert!(has(&h, "nasdisk is installed"));
+    assert!(has(&h, r"Nasdisk 0.1.0 is installed in C:\Program Files\nasdisk, with an entry in the Start menu."));
+    assert!(has(&h, "From now on, open nasdisk from the Start menu"));
+    h.get_by_label("Open the installed app").click();
+    h.run();
+    assert!(opened.load(Ordering::SeqCst));
+}
+
+#[test]
+fn install_over_another_version_says_what_changes() {
+    let mut backend = Unzipped::new(Some("0.1.0"), "0.2.0");
+    backend.install_fails = true;
+    let mut h = harness_with(Arc::new(backend), Theme::Light);
+    h.run();
+    assert!(has(&h, "nasdisk 0.1.0 is there now: Install replaces it with nasdisk 0.2.0."));
+    // games is mounted.
+    assert!(has(
+        &h,
+        "Drives that are mounted keep running nasdisk 0.1.0 until they are unmounted or Windows restarts."
+    ));
+    h.get_by_label("Install nasdisk").click();
+    h.run();
+    assert!(has(&h, r"Copying nasdisk and the app to C:\Program Files\nasdisk: failed"));
+    assert!(has(&h, "being used by another process"));
+    assert!(!h.get_by_label("Try again").accesskit_node().is_disabled());
+    // Not now: the card goes until the app opens again.
+    h.get_by_label("Not now").click();
+    h.run();
+    assert!(!has(&h, "Install nasdisk on this PC"));
+    assert!(has(&h, "NAS connected"));
+}
+
+#[test]
+fn the_same_version_installed_opens_from_the_start_menu() {
+    let mut h = harness_with(Arc::new(Unzipped::new(Some("0.2.0"), "0.2.0")), Theme::Light);
+    h.run();
+    assert!(has(&h, "nasdisk is installed on this PC"));
+    assert!(has(&h, "The installed one is the same version, and opens from the Start menu."));
+    assert!(h.query_by_label("Install nasdisk").is_none());
+}
+
+#[test]
+fn the_installed_app_offers_no_install() {
+    let mut backend = Unzipped::new(Some("0.2.0"), "0.2.0");
+    backend.state.is_installed = true;
+    let mut h = harness_with(Arc::new(backend), Theme::Light);
+    h.run();
+    assert!(!has(&h, "Install nasdisk"));
+    assert!(!has(&h, "nasdisk is installed"));
+}
+
+#[test]
+fn uninstall_waits_until_the_drives_are_removed() {
+    let mut h = harness();
+    h.state_mut().screen = Screen::Uninstall;
+    h.run();
+    assert!(has(&h, "Uninstall nasdisk"));
+    assert!(has(&h, "Remove the drives first: games and scratch."));
+    assert!(h.query_by_role_and_label(Role::Button, "Uninstall nasdisk").is_none());
+    snapshot(&mut h, "uninstall-drives-left");
+    h.get_by_label("Go to the drives").click();
+    h.run();
+    assert!(has(&h, "Once the drives are removed, nasdisk can be uninstalled."));
+    for _ in 0..2 {
+        h.query_all_by_label("Manage").next().unwrap().click();
+        h.run();
+        h.get_by_label("Remove\u{2026}").click();
+        h.run();
+        h.get_by_label("Remove the drive").click();
+        h.run();
+    }
+    assert!(has(&h, "No drives yet"));
+    h.get_by_label("Back to Uninstall").click();
+    h.run();
+    assert!(has(&h, r"the programs in C:\Program Files\nasdisk"));
+    snapshot(&mut h, "uninstall");
+    h.get_by_role_and_label(Role::Button, "Uninstall nasdisk").click();
+    h.run();
+    assert!(has(&h, "nasdisk is uninstalled"));
+    assert!(has(
+        &h,
+        "Nasdisk is uninstalled; Windows deletes its last files when it restarts. You can close this window."
+    ));
+}
+
+#[test]
+fn cancel_leaves_uninstall() {
+    let mut h = harness();
+    h.state_mut().screen = Screen::Uninstall;
+    h.run();
+    h.get_by_label("Cancel").click();
+    h.run();
+    assert!(has(&h, "NAS connected"));
+    assert!(!has(&h, "Back to Uninstall"));
 }

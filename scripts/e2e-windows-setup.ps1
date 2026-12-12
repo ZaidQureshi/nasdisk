@@ -15,13 +15,17 @@
     the account that set it up mounts and unmounts it without administrator
     rights (and allow-mount lets an account do that), remove writes
     everything back and deletes what setup made, and setup on the same
-    volume again keeps its files.
+    volume again keeps its files. app-install puts nasdisk and the app in
+    Program Files (over a nasdisk.exe that a drive runs) with a Start menu
+    entry and an entry under Installed apps, and app-uninstall takes them
+    away once no drives are left.
 
     Needs administrator rights and the Microsoft iSCSI Initiator. It changes
     the computer: it installs and removes the services nasdisk-e2e and
-    nasdisk-e2e-again, copies nasdisk.exe to Program Files\nasdisk, and
-    writes to ProgramData\nasdisk. For CI runners and test machines, not a
-    PC in use.
+    nasdisk-e2e-again, installs and uninstalls nasdisk in Program
+    Files\nasdisk (leaving a file there for Windows to delete when it
+    restarts), and writes to ProgramData\nasdisk. For CI runners and test
+    machines, not a PC in use.
 
 .PARAMETER Exe
     nasdisk.exe to test.
@@ -54,8 +58,8 @@ function Result([bool] $Ok, [string] $Check, [string] $Detail = '') {
 }
 
 # Runs nasdisk with a request on standard input; keeps its output in $Out.
-function Invoke-Nasdisk([string] $Name, [string[]] $Arguments, [string] $InputText = '') {
-    $psi = [System.Diagnostics.ProcessStartInfo]::new($Exe)
+function Invoke-Nasdisk([string] $Name, [string[]] $Arguments, [string] $InputText = '', [string] $Program = $Exe) {
+    $psi = [System.Diagnostics.ProcessStartInfo]::new($Program)
     foreach ($a in $Arguments) { $psi.ArgumentList.Add($a) }
     $psi.UseShellExecute = $false
     $psi.RedirectStandardInput = $true
@@ -301,6 +305,19 @@ $MountAce = "(A;;CCLCSWRPLOCRRC;;;$Written)"
 Write-Host "This account: $Sid, written as $Written"
 $StdDir = Join-Path $Out 'standard-user'
 New-Item -ItemType Directory -Force -Path $StdDir | Out-Null
+$Installed = Join-Path $env:ProgramFiles 'nasdisk'
+$Link = Join-Path ([Environment]::GetFolderPath('CommonPrograms')) 'nasdisk.lnk'
+$UninstallKey = 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\nasdisk'
+# A download of another build: nasdisk.exe with a byte after its end, and a
+# stand-in for the app.
+$Download = Join-Path $Out 'download'
+$NewExe = Join-Path $Download 'nasdisk.exe'
+
+# The files of $Dir that Windows deletes when it restarts.
+function Get-DeletedAtRestart([string] $Dir) {
+    $pending = (Get-ItemProperty 'HKLM:\SYSTEM\CurrentControlSet\Control\Session Manager' -Name PendingFileRenameOperations -ErrorAction SilentlyContinue).PendingFileRenameOperations
+    @(Get-ChildItem $Dir -Filter '*.old' -ErrorAction SilentlyContinue | Where-Object { $n = $_.Name; $pending | Where-Object { $_ -like "*\$n" } } | ForEach-Object Name)
+}
 
 try {
     & $Exe --version
@@ -469,6 +486,30 @@ try {
     $after = (Get-Volume -DriveLetter $L1[0]).Size
     Result ($r.Code -eq 0 -and (Outcome $r) -match '^done: ' -and $back -and (Get-FileHash $file).Hash -eq $hash -and $after -gt $before + 1.5GB) 'grow makes the drive and its file system fill the bigger volume, with the file' "$(Outcome $r) (file system $before to $after bytes)"
 
+    # Install, as the app's Install does it: the drive's service runs the
+    # nasdisk.exe in Program Files, so the new one takes its place and the
+    # old one moves aside until Windows restarts.
+    New-Item -ItemType Directory -Force -Path $Download | Out-Null
+    [IO.File]::WriteAllBytes($NewExe, [IO.File]::ReadAllBytes($Exe) + [byte[]](0))
+    Copy-Item $Exe (Join-Path $Download 'nasdisk-app.exe')
+    $r = Invoke-Nasdisk 'app-install' @('app-install') -Program $NewExe
+    $ok = $r.Code -eq 0 -and (Outcome $r) -match '^done: nasdisk \S+ is installed' -and
+        (Get-FileHash (Join-Path $Installed 'nasdisk.exe')).Hash -eq (Get-FileHash $NewExe).Hash -and
+        (Test-Path (Join-Path $Installed 'nasdisk-app.exe'))
+    Result $ok 'app-install puts nasdisk and the app in Program Files, over the nasdisk.exe a drive runs' (Outcome $r)
+    $later = Get-DeletedAtRestart $Installed
+    Result ($later.Count -eq 1 -and $later[0] -like 'nasdisk.exe.*.old') 'the nasdisk.exe in use moved aside, for Windows to delete when it restarts' ($later -join ', ')
+    $target = if (Test-Path $Link) { (New-Object -ComObject WScript.Shell).CreateShortcut($Link).TargetPath } else { '(no entry)' }
+    Result ($target -eq (Join-Path $Installed 'nasdisk-app.exe')) 'the Start menu entry opens the installed app' $target
+    $entry = Get-ItemProperty $UninstallKey -ErrorAction SilentlyContinue
+    $ok = $entry -and $entry.DisplayName -eq 'nasdisk' -and $entry.DisplayVersion -match '^\d+\.\d+\.\d+' -and
+        $entry.UninstallString -eq "`"$(Join-Path $Installed 'nasdisk-app.exe')`" --uninstall"
+    Result $ok 'Installed apps lists nasdisk, and its Uninstall opens the app' $(if ($entry) { "$($entry.DisplayName) $($entry.DisplayVersion): $($entry.UninstallString)" })
+    $svc = Get-Service 'nasdisk-e2e'
+    Result ($svc.Status -eq 'Running' -and (Get-FileHash $file).Hash -eq $hash) 'the drive keeps running the old nasdisk.exe, with the file' "$($svc.Status)"
+    $r = Invoke-Nasdisk 'app-uninstall-drives-left' @('app-uninstall')
+    Result ($r.Code -ne 0 -and (Outcome $r) -match 'remove the drives first: e2e' -and (Test-Path $Link)) 'app-uninstall is refused while a drive is left' (Outcome $r)
+
     # Refused while the drive exists, and nothing changes.
     $r = Invoke-Nasdisk 'setup-same-name' @('setup') (Request $req)
     Result ($r.Code -ne 0 -and (Outcome $r) -match 'already') 'a second drive of the same name is refused' (Outcome $r)
@@ -507,6 +548,24 @@ try {
     $cache2 = Join-Path $(if ($cacheDisk.root.TrimEnd('\') -eq $env:SystemDrive) { $ProgramData } else { Join-Path $cacheDisk.root 'nasdisk' }) 'e2e-again-cache.bin'
     Result ($r.Code -eq 0 -and (Test-Path $cache2) -and -not (Test-Path (Join-Path $ProgramData 'e2e-again.conf'))) 'delete_cache = no keeps the cache' (Outcome $r)
     Remove-Item $cache2 -ErrorAction SilentlyContinue
+
+    # Uninstall, once no drives are left: run from the download, nothing
+    # runs the files in Program Files.
+    $r = Invoke-Nasdisk 'app-uninstall' @('app-uninstall') -Program $NewExe
+    $left = @(Get-ChildItem $Installed -ErrorAction SilentlyContinue | Where-Object { $_.Name -notlike '*.old' } | ForEach-Object Name)
+    $ok = $r.Code -eq 0 -and (Outcome $r) -match '^done: nasdisk is uninstalled' -and -not (Test-Path $Link) -and
+        -not (Test-Path $UninstallKey) -and $left.Count -eq 0
+    Result $ok 'app-uninstall takes nasdisk, the app and their entries away' "$(Outcome $r); left: $($left -join ', ')"
+    # As Installed apps does it: the installed nasdisk runs the uninstall,
+    # so its own file moves aside until Windows restarts.
+    $r = Invoke-Nasdisk 'app-install-again' @('app-install') -Program $NewExe
+    Result ($r.Code -eq 0) 'app-install again' (Outcome $r)
+    $r = Invoke-Nasdisk 'app-uninstall-installed' @('app-uninstall') -Program (Join-Path $Installed 'nasdisk.exe')
+    $names = @(Get-ChildItem $Installed -ErrorAction SilentlyContinue | ForEach-Object Name)
+    $later = Get-DeletedAtRestart $Installed
+    $ok = $r.Code -eq 0 -and (Outcome $r) -match 'deletes its last files when it restarts' -and
+        $names -notcontains 'nasdisk.exe' -and $names -notcontains 'nasdisk-app.exe' -and $later.Count -ge 1
+    Result $ok 'run from Program Files, app-uninstall moves its own file aside until Windows restarts' "$(Outcome $r); left: $($names -join ', ')"
 } catch {
     Result $false 'the script ran to the end' "$($_.Exception.Message) at line $($_.InvocationInfo.ScriptLineNumber)"
 } finally {
@@ -521,6 +580,7 @@ try {
     Get-IscsiSession -ErrorAction SilentlyContinue | Where-Object { $_.TargetNodeAddress -eq $NasTarget } |
         ForEach-Object { Disconnect-IscsiTarget -SessionIdentifier $_.SessionIdentifier -Confirm:$false -ErrorAction SilentlyContinue }
     if ($nas) { Stop-Process -Id $nas.Id -Force -ErrorAction SilentlyContinue }
+    if (Test-Path $UninstallKey) { & $Exe app-uninstall 2>&1 | Write-Host }
     Copy-Item (Join-Path $ProgramData '*.log') $Out -ErrorAction SilentlyContinue
 }
 

@@ -17,6 +17,7 @@ mod device;
 mod drive;
 mod drives;
 mod events;
+mod install;
 mod json;
 #[cfg(target_os = "macos")]
 mod launchd;
@@ -104,6 +105,11 @@ Commands:
   allow-mount    Let the account that asks mount and unmount a drive
                  without administrator rights (setup does this for the
                  account that sets the drive up; Windows)
+  app-install    Install nasdisk and the app beside it in Program Files,
+                 with an entry in the Start menu and one under Installed
+                 apps (Windows; the app's Install button runs it)
+  app-uninstall  Take them away again, once no drives are left (Windows;
+                 Installed apps runs it through the app)
   cache-create   Create the cache file and initialize it
   cache-info     Show the cache's state
   cache-discard  Empty the cache, dropping writes its write log has not yet
@@ -129,9 +135,10 @@ Commands:
                  threads, as a game loads its files (only reads)
 
 All commands but drives, local-disks, nas-find, setup, remove,
-resize-cache, grow, mount, unmount, allow-mount, list-disks, ram-target,
-probe-flush, bench-read and read-tree need --config FILE (or -c FILE), the
-configuration file. Example:
+resize-cache, grow, mount, unmount, allow-mount, app-install,
+app-uninstall, list-disks, ram-target, probe-flush, bench-read and
+read-tree need --config FILE (or -c FILE), the configuration file.
+Example:
 
   nas_serial = 0123456789abcdef    # the NAS volume's SCSI serial number
   cache_path = C:\\ProgramData\\nasdisk\\cache.bin
@@ -194,7 +201,8 @@ nas-find options:
                         Windows initiator's, else nas_initiator_name's
                         default)
 
-setup, remove, resize-cache, grow, mount, unmount and allow-mount options:
+setup, remove, resize-cache, grow, mount, unmount, allow-mount, app-install
+and app-uninstall options:
   --pipe NAME           Read the request from, and write progress to, the
                         pipe the nasdisk app made (Windows)
   The request is key = value lines, up to a line \"end\". setup needs name,
@@ -206,8 +214,9 @@ setup, remove, resize-cache, grow, mount, unmount and allow-mount options:
   data), label (the name) and at_startup (yes). remove needs name and takes
   delete_cache (yes). resize-cache needs name and cache_size, and takes
   log_size (the one it has) and cache_dir (where it is). mount, unmount and
-  allow-mount need name, and so does grow. Progress comes as \"step:\"
-  lines, then \"done:\" or \"error:\".
+  allow-mount need name, and so does grow. app-install and app-uninstall
+  take no request, and read none without --pipe. Progress comes as
+  \"step:\" lines, then \"done:\" or \"error:\".
 
 cache-create options:
   --size SIZE           Cache size (default: cache_size)
@@ -319,6 +328,8 @@ fn main() -> ExitCode {
         Some("allow-mount") => setup::allow_mount(&args[1..]),
         Some("resize-cache") => setup::resize_cache(&args[1..]),
         Some("grow") => setup::grow(&args[1..]),
+        Some("app-install") => install::app_install(&args[1..]),
+        Some("app-uninstall") => install::app_uninstall(&args[1..]),
         #[cfg(windows)]
         Some("service") => service::command(&args[1..]),
         #[cfg(windows)]

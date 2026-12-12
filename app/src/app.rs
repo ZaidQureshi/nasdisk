@@ -1,10 +1,11 @@
-//! The window: the Drives screen, Add a drive (five steps) and Manage.
+//! The window: the Drives screen, Add a drive (five steps), Manage, and
+//! Uninstall (which Installed apps opens).
 //!
 //! Everything slow (running nasdisk, waiting for the system's permission
 //! prompt) happens on threads of its own; the window keeps drawing, and
 //! picks the answers up as they come.
 
-use crate::backend::{Backend, CacheChange, Contents, NasAddress, NasVolume, Plan};
+use crate::backend::{Backend, CacheChange, Contents, Install, NasAddress, NasVolume, Plan};
 use crate::model::{DriveInfo, LocalDisk, Status};
 use crate::theme;
 use crate::view::{self, drive_view, Bar, DriveView, Health};
@@ -36,6 +37,9 @@ enum Job {
     Remove(Box<DriveInfo>, bool),
     ResizeCache(Box<DriveInfo>, CacheChange),
     Grow(Box<DriveInfo>),
+    InstallState,
+    Install,
+    Uninstall,
 }
 
 /// What comes back.
@@ -61,7 +65,11 @@ enum Reply {
         drive: String,
         result: Result<String, String>,
     },
-    /// A step of a set up, remove, resize or grow has started.
+    InstallState(Option<Install>),
+    Installed(Result<String, String>),
+    Uninstalled(Result<String, String>),
+    /// A step of a set up, remove, resize, grow, install or uninstall has
+    /// started.
     Progress(String),
 }
 
@@ -78,6 +86,9 @@ fn run_job(b: &dyn Backend, job: Job, progress: &dyn Fn(&str)) -> Reply {
         Job::Remove(d, delete_cache) => Reply::Removed { result: b.remove(&d, delete_cache, progress), drive: d.name },
         Job::ResizeCache(d, change) => Reply::Resized { result: b.resize_cache(&d, &change, progress), drive: d.name },
         Job::Grow(d) => Reply::Grown { result: b.grow(&d, progress), drive: d.name },
+        Job::InstallState => Reply::InstallState(b.install_state()),
+        Job::Install => Reply::Installed(b.install(progress)),
+        Job::Uninstall => Reply::Uninstalled(b.uninstall(progress)),
     }
 }
 
@@ -121,6 +132,8 @@ pub enum Screen {
     Add,
     /// Manage the drive of this name.
     Manage(String),
+    /// Take nasdisk off this computer (Installed apps opens the app here).
+    Uninstall,
 }
 
 /// What a button on a card asks for.
@@ -212,6 +225,15 @@ struct Growing {
     shown: bool,
 }
 
+/// Installing or uninstalling nasdisk: under way, failed, or done.
+#[derive(Default)]
+struct AppChange {
+    running: bool,
+    error: Option<String>,
+    /// What it said, once it is done.
+    done: Option<String>,
+}
+
 /// A line under the top bar: what the last change did.
 struct Message {
     text: String,
@@ -244,6 +266,15 @@ pub struct App {
     removal: Option<Removal>,
     resizing: Option<Resizing>,
     growing: Option<Growing>,
+    /// Where nasdisk is installed, once asked.
+    install: Option<Install>,
+    install_asked: bool,
+    /// Not now: no Install card until the app opens again.
+    install_hidden: bool,
+    installing: AppChange,
+    uninstalling: AppChange,
+    /// The Uninstall screen was shown: the Drives screen leads back to it.
+    uninstall_seen: bool,
 }
 
 impl App {
@@ -282,6 +313,12 @@ impl App {
             removal: None,
             resizing: None,
             growing: None,
+            install: None,
+            install_asked: false,
+            install_hidden: false,
+            installing: AppChange::default(),
+            uninstalling: AppChange::default(),
+            uninstall_seen: false,
         }
     }
 
@@ -343,6 +380,32 @@ impl App {
                             w.step = 1;
                         }
                         Err(e) => w.error = Some(e),
+                    }
+                }
+                Reply::InstallState(i) => self.install = i,
+                Reply::Installed(r) => {
+                    self.installing.running = false;
+                    match r {
+                        Ok(t) => {
+                            self.installing.done = Some(t);
+                            self.progress.clear();
+                        }
+                        Err(e) => self.installing.error = Some(e),
+                    }
+                }
+                Reply::Uninstalled(r) => {
+                    self.uninstalling.running = false;
+                    match r {
+                        Ok(t) => {
+                            self.uninstalling.done = Some(t);
+                            self.progress.clear();
+                        }
+                        Err(e) => {
+                            self.uninstalling.error = Some(e);
+                            // Drives may have been set up meanwhile.
+                            self.drives_pending = false;
+                            self.refresh();
+                        }
                     }
                 }
                 Reply::Progress(step) => self.progress.push(step),
@@ -421,6 +484,14 @@ impl App {
     /// Asks for what is due: the drive list every 5 s, the status files of
     /// the drives that are running every second.
     fn schedule(&mut self, now: f64) {
+        if self.uninstalling.done.is_some() {
+            // nasdisk is gone: nothing to ask.
+            return;
+        }
+        if !self.install_asked {
+            self.install_asked = true;
+            self.worker.send(Job::InstallState);
+        }
         if !self.loaded && !self.drives_pending {
             self.refresh();
         }
@@ -471,6 +542,7 @@ impl App {
                         Screen::Drives => self.drives_screen(ui, theme),
                         Screen::Add => self.add_screen(ui, theme),
                         Screen::Manage(name) => self.manage_screen(ui, theme, &name),
+                        Screen::Uninstall => self.uninstall_screen(ui, theme),
                     }
                     ui.add_space(16.0);
                 });
@@ -499,6 +571,7 @@ impl App {
                 Screen::Drives => "nasdisk".to_string(),
                 Screen::Add => "Add a drive".to_string(),
                 Screen::Manage(name) => format!("Manage {name}"),
+                Screen::Uninstall => "Uninstall nasdisk".to_string(),
             };
             ui.label(RichText::new(title).family(theme::semibold()).size(18.0));
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
@@ -540,6 +613,21 @@ impl App {
     // ------------------------------------------------------------ drives --
 
     fn drives_screen(&mut self, ui: &mut Ui, theme: Theme) {
+        if self.uninstall_seen && self.uninstalling.done.is_none() {
+            let mut back = false;
+            note_frame(ui, theme::accent(theme), |ui| {
+                ui.horizontal_wrapped(|ui| {
+                    ui.label("Once the drives are removed, nasdisk can be uninstalled.");
+                    back = ui.button("Back to Uninstall").clicked();
+                });
+            });
+            if back {
+                self.screen = Screen::Uninstall;
+                return;
+            }
+        } else {
+            self.install_card(ui, theme);
+        }
         if let Some(e) = self.error.clone() {
             card(ui, theme, |ui| {
                 ui.label(RichText::new("Cannot list the drives").family(theme::semibold()).size(16.0));
@@ -1048,6 +1136,168 @@ impl App {
             self.message = None;
             self.busy.insert(d.name.clone());
             self.worker.send(Job::Grow(Box::new(d.clone())));
+        }
+    }
+
+    // ----------------------------------------------------------- install --
+
+    /// Install, for a copy that runs from where it was unzipped: nasdisk and
+    /// the app go to Program Files, with a Start menu entry.
+    fn install_card(&mut self, ui: &mut Ui, theme: Theme) {
+        let Some(i) = self.install.clone() else { return };
+        if i.is_installed || self.install_hidden {
+            return;
+        }
+        let c = &self.installing;
+        let same_installed = i.app_installed && i.version.is_some() && i.installed_version == i.version;
+        let (mut install, mut open, mut hide) = (false, false, false);
+        card(ui, theme, |ui| {
+            if let Some(done) = &c.done {
+                ui.label(RichText::new("nasdisk is installed").family(theme::semibold()).size(16.0));
+                ui.label(format!(
+                    "{}. From now on, open nasdisk from the Start menu; this copy in {} is no longer needed.",
+                    capitalized(done),
+                    i.here
+                ));
+            } else if same_installed && c.error.is_none() && !c.running {
+                ui.label(RichText::new("nasdisk is installed on this PC").family(theme::semibold()).size(16.0));
+                ui.label(format!(
+                    "This copy runs from {}. The installed one is the same version, and opens from the Start menu.",
+                    i.here
+                ));
+            } else {
+                ui.label(RichText::new("Install nasdisk on this PC").family(theme::semibold()).size(16.0));
+                ui.label(format!(
+                    "This copy runs from {}. Install puts nasdisk and this app in {}, and adds nasdisk to the Start \
+                     menu and to Installed apps. Windows asks for an administrator's permission once.",
+                    i.here, i.folder
+                ));
+                if let Some(old) = &i.installed_version {
+                    let text = match &i.version {
+                        Some(new) if new == old => {
+                            format!("nasdisk {old} is there already: Install adds the app beside it.")
+                        }
+                        Some(new) => {
+                            let mut t = format!("nasdisk {old} is there now: Install replaces it with nasdisk {new}.");
+                            if self.drives.iter().any(|d| d.service_state != "stopped") {
+                                t += &format!(
+                                    " Drives that are mounted keep running nasdisk {old} until they are unmounted or \
+                                     Windows restarts."
+                                );
+                            }
+                            t
+                        }
+                        None => format!("nasdisk {old} is there now: Install replaces it with this copy's."),
+                    };
+                    ui.label(text);
+                }
+                steps(ui, theme, &self.progress, c.running, c.error.is_some());
+                if let Some(e) = &c.error {
+                    ui.colored_label(theme::danger(theme), capitalized(e));
+                }
+            }
+            ui.add_space(6.0);
+            ui.horizontal(|ui| {
+                if c.done.is_some() || (same_installed && c.error.is_none() && !c.running) {
+                    open = primary(ui, theme, "Open the installed app").clicked();
+                } else {
+                    let label = if c.error.is_some() { "Try again" } else { "Install nasdisk" };
+                    install = ui.add_enabled(!c.running, primary_button(theme, label)).clicked();
+                }
+                hide = ui.add_enabled(!c.running, Button::new("Not now")).clicked();
+                if c.running && self.progress.is_empty() {
+                    ui.spinner();
+                    ui.label("Waiting for permission\u{2026}");
+                }
+            });
+        });
+        ui.add_space(10.0);
+        if install {
+            self.installing = AppChange { running: true, ..AppChange::default() };
+            self.progress.clear();
+            self.message = None;
+            self.worker.send(Job::Install);
+        } else if open {
+            match self.worker.backend.open_installed() {
+                Ok(()) => ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close),
+                Err(e) => self.message = Some(Message { text: capitalized(&e), error: true }),
+            }
+        } else if hide {
+            self.install_hidden = true;
+        }
+    }
+
+    /// Takes nasdisk off this computer, once its drives are removed.
+    fn uninstall_screen(&mut self, ui: &mut Ui, theme: Theme) {
+        self.uninstall_seen = true;
+        let folder = self.install.as_ref().map_or_else(crate::backend::install_folder_text, |i| i.folder.clone());
+        let c = &self.uninstalling;
+        let (mut go, mut cancel, mut close, mut to_drives) = (false, false, false, false);
+        card(ui, theme, |ui| {
+            if let Some(done) = &c.done {
+                ui.label(RichText::new("nasdisk is uninstalled").family(theme::semibold()).size(17.0));
+                ui.label(format!("{}. You can close this window.", capitalized(done)));
+                ui.add_space(6.0);
+                close = primary(ui, theme, "Close").clicked();
+                return;
+            }
+            ui.label(RichText::new("Uninstall nasdisk").family(theme::semibold()).size(17.0));
+            ui.label(format!(
+                "This takes nasdisk and this app off this PC: the programs in {folder}, the entry in the Start menu \
+                 and the one under Installed apps. Windows asks for an administrator's permission."
+            ));
+            if !self.loaded {
+                ui.horizontal(|ui| {
+                    ui.spinner();
+                    ui.label("Looking for drives\u{2026}");
+                });
+                return;
+            }
+            if !self.drives.is_empty() && !c.running {
+                let names: Vec<&str> = self.drives.iter().map(|d| d.name.as_str()).collect();
+                ui.add_space(4.0);
+                note_frame(ui, theme::danger(theme), |ui| {
+                    ui.label(format!(
+                        "Remove the drives first: {}. Removing a drive writes everything its cache holds back to the \
+                         NAS, and its volume there keeps all it holds.",
+                        list_names(&names)
+                    ));
+                });
+                ui.add_space(6.0);
+                ui.horizontal(|ui| {
+                    cancel = ui.button("Cancel").clicked();
+                    to_drives = primary(ui, theme, "Go to the drives").clicked();
+                });
+                return;
+            }
+            steps(ui, theme, &self.progress, c.running, c.error.is_some());
+            if let Some(e) = &c.error {
+                ui.colored_label(theme::danger(theme), capitalized(e));
+            }
+            ui.add_space(6.0);
+            ui.horizontal(|ui| {
+                cancel = ui.add_enabled(!c.running, Button::new("Cancel")).clicked();
+                go = ui.add_enabled(!c.running, danger_button(theme, "Uninstall nasdisk")).clicked();
+                if c.running && self.progress.is_empty() {
+                    ui.spinner();
+                    ui.label("Waiting for permission\u{2026}");
+                }
+            });
+        });
+        if go {
+            self.uninstalling = AppChange { running: true, ..AppChange::default() };
+            self.progress.clear();
+            self.message = None;
+            self.worker.send(Job::Uninstall);
+        } else if cancel {
+            self.uninstall_seen = false;
+            self.uninstalling = AppChange::default();
+            self.progress.clear();
+            self.screen = Screen::Drives;
+        } else if to_drives {
+            self.screen = Screen::Drives;
+        } else if close {
+            ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close);
         }
     }
 

@@ -106,6 +106,24 @@ pub struct CacheChange {
     pub write_log: u64,
 }
 
+/// Where nasdisk is installed, and whether this copy of the app is the
+/// installed one (Windows).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Install {
+    /// The folder this copy runs from.
+    pub here: String,
+    /// Where nasdisk installs itself: `C:\Program Files\nasdisk`.
+    pub folder: String,
+    /// This copy runs from there.
+    pub is_installed: bool,
+    /// The version of the nasdisk beside this copy: what Install puts there.
+    pub version: Option<String>,
+    /// The version of the nasdisk there now, if there is one.
+    pub installed_version: Option<String>,
+    /// The app is there too.
+    pub app_installed: bool,
+}
+
 /// Where facts come from and changes go.
 pub trait Backend: Send + Sync {
     /// The drives installed on this computer.
@@ -134,6 +152,25 @@ pub trait Backend: Send + Sync {
     /// Makes the drive and its file system fill its volume on the NAS, once
     /// the volume is bigger there. What it holds stays.
     fn grow(&self, d: &DriveInfo, progress: &dyn Fn(&str)) -> Result<String, String>;
+    /// Where nasdisk is installed and whether this copy is that one; `None`
+    /// where the app does not install itself (the demo; Linux and macOS for
+    /// now).
+    fn install_state(&self) -> Option<Install> {
+        None
+    }
+    /// Puts nasdisk and the app in Program Files, with an entry in the Start
+    /// menu and one under Installed apps.
+    fn install(&self, _progress: &dyn Fn(&str)) -> Result<String, String> {
+        Err("the app installs itself on Windows only, for now".into())
+    }
+    /// Takes nasdisk and the app off this computer, once no drives are left.
+    fn uninstall(&self, _progress: &dyn Fn(&str)) -> Result<String, String> {
+        Err("the app uninstalls itself on Windows only, for now".into())
+    }
+    /// Opens the installed app.
+    fn open_installed(&self) -> Result<(), String> {
+        Err("there is no installed app to open".into())
+    }
     /// The time, in Unix seconds.
     fn now(&self) -> u64 {
         SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs())
@@ -271,6 +308,50 @@ pub fn find_nasdisk() -> PathBuf {
     }
 }
 
+/// Where nasdisk installs itself on Windows.
+pub fn install_folder() -> PathBuf {
+    PathBuf::from(install_folder_text())
+}
+
+/// The same, as Windows writes it (also where the demo runs).
+pub fn install_folder_text() -> String {
+    match std::env::var("ProgramFiles") {
+        Ok(p) if !p.is_empty() => format!(r"{}\nasdisk", p.trim_end_matches('\\')),
+        _ => r"C:\Program Files\nasdisk".into(),
+    }
+}
+
+/// Whether two paths name the same folder.
+fn same_folder(a: &Path, b: &Path) -> bool {
+    match (std::fs::canonicalize(a), std::fs::canonicalize(b)) {
+        (Ok(a), Ok(b)) => a == b,
+        _ => a.as_os_str().eq_ignore_ascii_case(b.as_os_str()),
+    }
+}
+
+/// A nasdisk program's version, from `nasdisk --version`.
+fn version_of(program: &Path) -> Option<String> {
+    if !program.is_file() {
+        return None;
+    }
+    let mut cmd = Command::new(program);
+    cmd.arg("--version").stdin(Stdio::null()).stderr(Stdio::null());
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+    let out = cmd.output().ok().filter(|o| o.status.success())?;
+    version_in(&String::from_utf8_lossy(&out.stdout))
+}
+
+/// The version in what `nasdisk --version` printed: `nasdisk 0.1.0`.
+pub fn version_in(text: &str) -> Option<String> {
+    let v = text.trim().strip_prefix("nasdisk ")?.trim();
+    (!v.is_empty() && !v.contains(char::is_whitespace)).then(|| v.to_string())
+}
+
 /// `host:port`, an IPv6 address in brackets.
 fn portal(host: &str, port: u16) -> String {
     let host = host.trim();
@@ -367,6 +448,43 @@ impl Backend for System {
 
     fn grow(&self, d: &DriveInfo, progress: &dyn Fn(&str)) -> Result<String, String> {
         crate::elevate::run_with_request(&self.nasdisk, "grow", &format!("name = {}\n", d.name), progress)
+    }
+
+    fn install_state(&self) -> Option<Install> {
+        if !cfg!(windows) {
+            return None;
+        }
+        let here = std::env::current_exe().ok()?.parent()?.to_path_buf();
+        // Install copies this copy and the nasdisk beside it: without one
+        // beside it, there is nothing to install.
+        if !self.nasdisk.parent().is_some_and(|d| same_folder(d, &here)) {
+            return None;
+        }
+        let folder = install_folder();
+        let is_installed = same_folder(&here, &folder);
+        let version = version_of(&self.nasdisk);
+        let installed_version = if is_installed { version.clone() } else { version_of(&folder.join("nasdisk.exe")) };
+        Some(Install {
+            here: here.display().to_string(),
+            folder: folder.display().to_string(),
+            is_installed,
+            version,
+            installed_version,
+            app_installed: folder.join("nasdisk-app.exe").is_file(),
+        })
+    }
+
+    fn install(&self, progress: &dyn Fn(&str)) -> Result<String, String> {
+        crate::elevate::run_with_request(&self.nasdisk, "app-install", "", progress)
+    }
+
+    fn uninstall(&self, progress: &dyn Fn(&str)) -> Result<String, String> {
+        crate::elevate::run_with_request(&self.nasdisk, "app-uninstall", "", progress)
+    }
+
+    fn open_installed(&self) -> Result<(), String> {
+        let app = install_folder().join("nasdisk-app.exe");
+        Command::new(&app).spawn().map(|_| ()).map_err(|e| format!("cannot open {}: {e}", app.display()))
     }
 }
 
@@ -874,6 +992,40 @@ impl Backend for Demo {
         })
     }
 
+    fn install(&self, progress: &dyn Fn(&str)) -> Result<String, String> {
+        for s in [
+            "Checking the files",
+            r"Copying nasdisk and the app to C:\Program Files\nasdisk",
+            "Adding nasdisk to the Start menu and to Installed apps",
+        ] {
+            progress(s);
+            self.pause();
+        }
+        Ok(format!(
+            r"nasdisk {} is installed in C:\Program Files\nasdisk, with an entry in the Start menu",
+            env!("CARGO_PKG_VERSION")
+        ))
+    }
+
+    fn uninstall(&self, progress: &dyn Fn(&str)) -> Result<String, String> {
+        progress("Checking that no drives are left");
+        self.pause();
+        let names: Vec<String> = self.lock().drives.iter().map(|d| d.name.clone()).collect();
+        if !names.is_empty() {
+            return Err(format!(
+                "remove the drives first: {} (in the app: Manage, then Remove); a drive's volume on the NAS keeps \
+                 everything it holds",
+                names.join(", ")
+            ));
+        }
+        for s in ["Removing nasdisk from the Start menu and from Installed apps", r"Deleting C:\Program Files\nasdisk"]
+        {
+            progress(s);
+            self.pause();
+        }
+        Ok("nasdisk is uninstalled; Windows deletes its last files when it restarts".into())
+    }
+
     fn now(&self) -> u64 {
         self.fixed_time.unwrap_or_else(|| SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs()))
     }
@@ -1001,6 +1153,14 @@ mod tests {
         let e = system.grow(&d, &|s| steps.borrow_mut().push(s.to_string())).unwrap_err();
         assert_eq!(e, "there is no drive called no-such-drive");
         assert_eq!(steps.borrow().as_slice(), ["Finding the drive"]);
+
+        // The nasdisk built for the tests has no app beside it: install
+        // stops before it changes anything. (Uninstall is not tried: it
+        // would take an installed nasdisk away.)
+        steps.borrow_mut().clear();
+        let e = system.install(&|s| steps.borrow_mut().push(s.to_string())).unwrap_err();
+        assert!(e.starts_with("there is no nasdisk-app.exe beside "), "{e}");
+        assert_eq!(steps.borrow().as_slice(), ["Checking the files"]);
     }
 
     #[test]
@@ -1142,6 +1302,29 @@ mod tests {
         assert_eq!(steps.borrow().last().unwrap(), "Growing its file system");
         let games = demo.drives().unwrap().into_iter().find(|d| d.name == "games").unwrap();
         assert_eq!(games.volumes[0].size_bytes, Some(12 * TIB));
+    }
+
+    #[test]
+    fn the_demo_uninstalls_once_no_drives_are_left() {
+        let demo = Demo::at(1_000, true);
+        let steps = std::cell::RefCell::new(Vec::new());
+        let e = demo.uninstall(&|s| steps.borrow_mut().push(s.to_string())).unwrap_err();
+        assert!(e.starts_with("remove the drives first: games, "), "{e}");
+        for d in demo.drives().unwrap() {
+            demo.remove(&d, true, &|_| {}).unwrap();
+        }
+        steps.borrow_mut().clear();
+        let done = demo.uninstall(&|s| steps.borrow_mut().push(s.to_string())).unwrap();
+        assert!(done.starts_with("nasdisk is uninstalled"), "{done}");
+        assert_eq!(steps.borrow().len(), 3);
+    }
+
+    #[test]
+    fn versions_are_read_from_what_nasdisk_prints() {
+        assert_eq!(version_in("nasdisk 0.1.0\n").as_deref(), Some("0.1.0"));
+        assert_eq!(version_in("nasdisk-app 0.1.0"), None);
+        assert_eq!(version_in("nasdisk "), None);
+        assert_eq!(version_in("nasdisk 0.1.0 extra"), None);
     }
 
     #[test]

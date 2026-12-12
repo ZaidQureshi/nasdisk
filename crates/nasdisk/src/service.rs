@@ -451,13 +451,6 @@ pub fn command(args: &[String]) -> Result<(), String> {
     }
 }
 
-fn same_file(a: &Path, b: &Path) -> bool {
-    match (std::fs::canonicalize(a), std::fs::canonicalize(b)) {
-        (Ok(a), Ok(b)) => a == b,
-        _ => false,
-    }
-}
-
 fn install(args: &[String]) -> Result<(), String> {
     let mut start_after = false;
     let cfg = parse_args(args, |a, _| {
@@ -482,14 +475,13 @@ fn install(args: &[String]) -> Result<(), String> {
     }
     let config = std::path::absolute(&cfg.file).map_err(|e| format!("{}: {e}", cfg.file.display()))?;
     let exe = std::env::current_exe().map_err(|e| format!("cannot find this program's path: {e}"))?;
-    let dir =
-        PathBuf::from(std::env::var_os("ProgramFiles").unwrap_or_else(|| r"C:\Program Files".into())).join("nasdisk");
+    let dir = crate::install::folder();
     std::fs::create_dir_all(&dir).map_err(|e| format!("cannot create {}: {e}", dir.display()))?;
     let dest = dir.join("nasdisk.exe");
-    if !same_file(&exe, &dest) {
-        std::fs::copy(&exe, &dest).map_err(|e| {
-            format!("cannot copy the program to {} ({e}); is another nasdisk service running from it?", dest.display())
-        })?;
+    // Another drive's service may run the one there: it moves aside, and
+    // that service runs the new one from its next start.
+    if crate::install::install_program(&exe, &dest, &crate::install::delete_at_restart)? {
+        println!("Drives that run the nasdisk.exe that was there keep running it until they are unmounted.");
     }
     events::register_source().map_err(|e| format!("cannot register the event log source: {e}"))?;
 

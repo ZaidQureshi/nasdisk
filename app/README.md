@@ -19,6 +19,23 @@ with `--demo`, which shows made-up drives and changes nothing.
 cargo run --release -- --demo
 ```
 
+## Installing
+
+The Windows release has the app beside `nasdisk.exe`. Run from where it
+was unzipped, the app offers **Install nasdisk**: one run of `nasdisk
+app-install` with administrator rights copies nasdisk and the app to
+`C:\Program Files\nasdisk`, adds nasdisk to the Start menu and to
+Installed apps, and the app offers to switch to the installed copy. Over
+an older version, a nasdisk.exe that a mounted drive still runs moves
+aside (Windows lets a running program's file be renamed, not replaced):
+the drive keeps running it until it is unmounted, and Windows deletes it
+when it restarts.
+
+Uninstall in Installed apps opens the app at Uninstall nasdisk
+(`nasdisk-app --uninstall`). Once the drives are removed, it runs `nasdisk
+app-uninstall`, which takes the entries away and deletes the programs (the
+ones in use, the app and nasdisk itself, when Windows restarts).
+
 ## How it works
 
 The app never has administrator rights. It reads through nasdisk commands
@@ -97,5 +114,10 @@ appears), another sends `nasdisk setup`, `remove`, `mount`, `unmount` and
 Windows iSCSI initiator, is tested end to end by
 `scripts/e2e-windows-setup.ps1`, which also mounts and unmounts the drive
 as the same account without its administrator rights, resizes its cache
-and moves it to another disk, and grows it after the stand-in NAS's
-volume grows.
+and moves it to another disk, grows it after the stand-in NAS's volume
+grows, installs nasdisk over the nasdisk.exe the drive runs (checking the
+Start menu and Installed apps entries) and uninstalls it.
+
+Releases carry THIRD-PARTY-NOTICES.txt beside the app: the licence texts of
+every crate it is built from, and of the font, from
+`scripts/third-party-notices.py`.

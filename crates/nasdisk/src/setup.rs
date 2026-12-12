@@ -176,6 +176,14 @@ fn pairs(text: &str) -> Result<BTreeMap<String, String>, String> {
     Ok(m)
 }
 
+/// A request that takes no keys (an empty one, or just `end`).
+pub(crate) fn no_keys(text: &str) -> Result<(), String> {
+    match pairs(text)?.keys().next() {
+        Some(k) => Err(format!("the request has an unknown key {k:?}")),
+        None => Ok(()),
+    }
+}
+
 fn yes_no(k: &str, v: &str) -> Result<bool, String> {
     match v.to_ascii_lowercase().as_str() {
         "yes" | "true" | "1" => Ok(true),
@@ -338,7 +346,7 @@ pub(crate) fn step(text: &str) {
 
 /// Where the request comes from: `--pipe NAME` (the app), else standard
 /// input. With a pipe, everything this run prints goes into it.
-fn read_request(args: &[String]) -> Result<String, String> {
+pub(crate) fn read_request(args: &[String]) -> Result<String, String> {
     let mut it = args.iter();
     let mut pipe = None;
     while let Some(a) = it.next() {
@@ -375,7 +383,7 @@ fn read_request(args: &[String]) -> Result<String, String> {
 }
 
 /// Runs a request and reports how it ended.
-fn finish(r: Result<String, String>) -> Result<(), String> {
+pub(crate) fn finish(r: Result<String, String>) -> Result<(), String> {
     match r {
         Ok(text) => {
             println!("done: {text}");
@@ -471,7 +479,7 @@ mod imp {
 }
 
 #[cfg(windows)]
-mod imp {
+pub(crate) mod imp {
     use super::*;
     use crate::config::{Config, NasSource};
     use crate::drives::Installed;
@@ -661,7 +669,7 @@ mod imp {
 
     /// Runs a PowerShell script; values go in through the environment, so
     /// that none of them can change the script.
-    fn powershell(script: &str, env: &[(&str, &str)]) -> Result<String, String> {
+    pub(crate) fn powershell(script: &str, env: &[(&str, &str)]) -> Result<String, String> {
         let ps = system_program(r"WindowsPowerShell\v1.0\powershell.exe");
         let args = ["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-Command", script].map(OsStr::new);
         run(&ps, &args, env)
@@ -677,7 +685,7 @@ mod imp {
         run(&icacls, &args, &[]).map(|_| ())
     }
 
-    fn program_data() -> PathBuf {
+    pub(crate) fn program_data() -> PathBuf {
         PathBuf::from(std::env::var_os("ProgramData").unwrap_or_else(|| r"C:\ProgramData".into())).join("nasdisk")
     }
 
@@ -1402,6 +1410,13 @@ name = ignored after end
         assert!(!RemoveRequest::parse("name = games\ndelete_cache = no").unwrap().delete_cache);
         assert!(RemoveRequest::parse("delete_cache = no").unwrap_err().contains("no name"));
         assert!(RemoveRequest::parse("name = games\nforce = yes").unwrap_err().contains("unknown key"));
+    }
+
+    #[test]
+    fn requests_without_keys() {
+        assert_eq!(no_keys(""), Ok(()));
+        assert_eq!(no_keys("# nothing\nend\n"), Ok(()));
+        assert!(no_keys("name = games\n").unwrap_err().contains("unknown key"));
     }
 
     #[test]
