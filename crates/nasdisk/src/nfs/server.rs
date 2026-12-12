@@ -408,7 +408,29 @@ impl Drop for Server {
     }
 }
 
+/// Socket buffers for each connection: macOS gives local sockets 8 KiB,
+/// so a 1 MiB read or write would move in 128 steps, and a reply would
+/// wait whenever the client had not yet read the ones before it.
+const SOCKET_BUFFER: i32 = 4 << 20;
+
+fn big_buffers(s: &UnixStream) {
+    use std::os::unix::io::AsRawFd;
+    extern "C" {
+        fn setsockopt(fd: i32, level: i32, name: i32, value: *const std::ffi::c_void, len: u32) -> i32;
+    }
+    #[cfg(target_os = "linux")]
+    const OPTS: (i32, [i32; 2]) = (1, [7, 8]);
+    #[cfg(not(target_os = "linux"))]
+    const OPTS: (i32, [i32; 2]) = (0xffff, [0x1001, 0x1002]);
+    for name in OPTS.1 {
+        // SAFETY: an open descriptor and a pointer to an int of the length
+        // given. A smaller limit than asked for is fine.
+        unsafe { setsockopt(s.as_raw_fd(), OPTS.0, name, (&SOCKET_BUFFER as *const i32).cast(), 4) };
+    }
+}
+
 fn start_reader(sh: &Arc<Shared>, s: UnixStream) -> io::Result<JoinHandle<()>> {
+    big_buffers(&s);
     let conn = Arc::new(Conn { sock: s.try_clone()?, writer: Mutex::new(()) });
     sh.n.connections.fetch_add(1, Relaxed);
     lock(&sh.conns).push(conn.clone());
@@ -1230,6 +1252,8 @@ mod tests {
 
     fn connect(srv: &Server) -> Client {
         let (a, b) = UnixStream::pair().unwrap();
+        // As the kernel's NFS client does: room for many replies at once.
+        big_buffers(&a);
         srv.connection(b).unwrap();
         Client { s: a, xid: 0, uid: Some(0) }
     }

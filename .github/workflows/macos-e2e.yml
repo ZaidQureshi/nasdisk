@@ -6,7 +6,7 @@ name: macOS end to end (NFS)
 
 on:
   push:
-    branches: [main, 'claude/project-thread-n6xjt3']
+    branches: [main]
     paths:
       - 'crates/**'
       - 'Cargo.lock'
@@ -47,6 +47,7 @@ jobs:
       - name: Build
         run: cargo build --release --locked -p nasdisk
       - name: Unit tests of the NFS frontend
+        timeout-minutes: 10
         run: "cargo test --release --locked -p nasdisk -- nfs::"
       - name: End to end
         timeout-minutes: 32

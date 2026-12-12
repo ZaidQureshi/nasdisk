@@ -241,7 +241,8 @@ verify() {
 
 # A fresh mount, so that what follows reads the drive, not the file cache.
 remount() {
-  tmo 120 diskutil unmountDisk "$DEV" >> "$LOG" 2>&1 && tmo 120 diskutil mountDisk "$DEV" >> "$LOG" 2>&1 &&
+  # purge empties the file cache, the NFS client's copy of disk.img too.
+  tmo 120 diskutil unmountDisk "$DEV" >> "$LOG" 2>&1 && purge && tmo 120 diskutil mountDisk "$DEV" >> "$LOG" 2>&1 &&
     wait_mounted 30
 }
 

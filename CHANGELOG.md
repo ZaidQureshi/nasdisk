@@ -12,3 +12,9 @@ First public release.
   reboots and network drops, clean preshutdown, detach, status command,
   event log and alerts.
 - TRIM passed through to the NAS.
+- Linux client (experimental): an iSCSI initiator built into nasdisk, the
+  drive as `/dev/nbdN` through the kernel's NBD driver, and a systemd
+  service; builds for x86_64 and arm64.
+- macOS client (experimental): the drive as a disk image that macOS
+  attaches from serve's own NFS server on a private socket, and a
+  LaunchDaemon; one build for Apple silicon and Intel.

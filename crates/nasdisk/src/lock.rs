@@ -72,12 +72,20 @@ fn lock_file(path: &Path) -> io::Result<Lock> {
 
 /// A lock file for the NAS volume with this serial number (the volume has
 /// no file of its own here), in /run/lock where it exists (shared by every
-/// user and kept out of systemd's private /tmp), else in /tmp.
+/// user and kept out of systemd's private /tmp), else in /tmp; on macOS in
+/// /var/tmp, since macOS deletes what /tmp has not read for three days, a
+/// held lock file too.
 #[cfg(unix)]
 fn lock_name(serial: &str) -> Result<Lock, String> {
     use std::os::unix::fs::OpenOptionsExt;
     let clean: String = serial.chars().filter(|c| c.is_ascii_alphanumeric()).collect::<String>().to_lowercase();
-    let dir = if Path::new("/run/lock").is_dir() { Path::new("/run/lock") } else { Path::new("/tmp") };
+    let dir = if cfg!(target_os = "macos") {
+        Path::new("/private/var/tmp")
+    } else if Path::new("/run/lock").is_dir() {
+        Path::new("/run/lock")
+    } else {
+        Path::new("/tmp")
+    };
     let path = dir.join(format!("nasdisk-nas-{clean}.lock"));
     let what = format!("the NAS volume {serial}");
     // Created readable by all, so that any user's nasdisk can lock it; a

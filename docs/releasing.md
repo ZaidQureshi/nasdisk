@@ -15,10 +15,15 @@ Pushing a tag `vX.Y.Z` runs `.github/workflows/release.yml`. It:
    `nasdisk-vX.Y.Z-linux-x86_64.tar.gz` and `nasdisk-vX.Y.Z-linux-arm64.tar.gz`
    (the program, README, INSTALL.md from `docs/linux.md`, licences,
    changelog), attested the same way;
-6. creates a **draft** release with all of those and `SHA256SUMS.txt`.
+6. on a GitHub macOS runner, runs the tests, builds `nasdisk` for Apple
+   silicon and Intel, joins the two into one program (`lipo`, signed ad
+   hoc; there is no Apple Developer ID) and packages
+   `nasdisk-vX.Y.Z-macos-universal.tar.gz` (INSTALL.md from
+   `docs/macos.md`), attested the same way;
+7. creates a **draft** release with all of those and `SHA256SUMS.txt`.
 
-CI builds the Linux programs the same way on every pull request, so a
-release does not find a glibc problem first.
+CI builds the Linux and macOS programs the same way on every pull request,
+so a release does not find a glibc or linking problem first.
 
 A maintainer then reads the draft, edits its notes and publishes it.
 
@@ -91,4 +96,11 @@ On Linux:
 ```
 sha256sum --ignore-missing -c SHA256SUMS.txt
 gh attestation verify nasdisk-vX.Y.Z-linux-arm64.tar.gz --repo ZaidQureshi/nasdisk
+```
+
+On macOS:
+
+```
+grep macos-universal SHA256SUMS.txt | shasum -a 256 -c
+gh attestation verify nasdisk-vX.Y.Z-macos-universal.tar.gz --repo ZaidQureshi/nasdisk
 ```

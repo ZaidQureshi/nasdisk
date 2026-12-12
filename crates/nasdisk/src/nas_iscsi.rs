@@ -43,8 +43,24 @@ pub(crate) fn default_initiator_name() -> String {
     format!("iqn.2026-12.local.nasdisk.client:{label}")
 }
 
-#[cfg(unix)]
+/// On macOS the local host name (System Settings, Sharing), which stays
+/// put: the host name proper can come from the network the Mac is on.
+#[cfg(target_os = "macos")]
 fn hostname() -> Option<String> {
+    let out = std::process::Command::new("/usr/sbin/scutil").args(["--get", "LocalHostName"]).output().ok();
+    match out.filter(|o| o.status.success()).map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string()) {
+        Some(name) if !name.is_empty() => Some(name),
+        _ => unix_hostname(),
+    }
+}
+
+#[cfg(all(unix, not(target_os = "macos")))]
+fn hostname() -> Option<String> {
+    unix_hostname()
+}
+
+#[cfg(unix)]
+fn unix_hostname() -> Option<String> {
     extern "C" {
         fn gethostname(name: *mut std::ffi::c_char, len: usize) -> i32;
     }
@@ -97,11 +113,19 @@ fn login_error(o: &LoginOptions, e: LoginError) -> io::Error {
         _ => String::new(),
     };
     let kind = match &e {
+        // A socket timeout reads as EAGAIN on macOS.
+        LoginError::Io(x) if x.kind() == io::ErrorKind::WouldBlock => io::ErrorKind::TimedOut,
         LoginError::Io(x) => x.kind(),
         LoginError::Refused { .. } if e.is_transient() => io::ErrorKind::TimedOut,
         _ => io::ErrorKind::Other,
     };
-    io::Error::new(kind, format!("cannot log in to {} at {}: {e}.{hint}", o.target, o.portal))
+    let what = match &e {
+        LoginError::Io(x) if x.kind() == io::ErrorKind::WouldBlock => {
+            format!("no answer within {} s", o.login_timeout.as_secs())
+        }
+        _ => e.to_string(),
+    };
+    io::Error::new(kind, format!("cannot log in to {} at {}: {what}.{hint}", o.target, o.portal))
 }
 
 /// Logs in and checks that the LUN is the volume the configuration names.

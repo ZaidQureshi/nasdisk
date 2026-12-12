@@ -211,7 +211,8 @@ verify() {
   return $rc
 }
 remount() {
-  tmo 120 diskutil unmountDisk "$DEV" >> "$LOG" 2>&1 && tmo 120 diskutil mountDisk "$DEV" >> "$LOG" 2>&1 &&
+  # purge empties the file cache, the NFS client's copy of disk.img too.
+  tmo 120 diskutil unmountDisk "$DEV" >> "$LOG" 2>&1 && purge && tmo 120 diskutil mountDisk "$DEV" >> "$LOG" 2>&1 &&
     wait_for 30 vol_mounted
 }
 # verify_dirs STEP DETAIL DIR...: a fresh mount, then every file of each DIR.
@@ -435,7 +436,7 @@ START=$!
 sleep "$LATE_SECS"
 said=$(st state)
 if job_running && [ "$said" = "waiting for the NAS volume" ] && kill -0 "$START" 2> /dev/null; then
-  result PASS "late NAS wait" "after $LATE_SECS s the service still waits: $(st last_problem | sed 's/^[^:]*:[^:]*:[^:]*: //')"
+  result PASS "late NAS wait" "after $LATE_SECS s the service still waits: $(grep 'waiting for the NAS volume:' "$SVC_LOG" | tail -n 1 | sed 's/.*INFO  //')"
 else
   result FAIL "late NAS wait" "job $(job_state), state $said"
 fi
