@@ -1,7 +1,8 @@
 # nasdisk end to end on Linux through the kernel's NBD driver, with a RAM
 # disk iSCSI target standing in for the NAS: scripts/e2e-linux-nbd.sh, on
 # the runner itself and, through scripts/e2e-linux-docker.sh, in a
-# privileged container the way it runs on a machine that should stay clean.
+# privileged container the way it runs on a machine that should stay clean;
+# and the systemd service: scripts/e2e-linux-service.sh.
 name: Linux end to end (NBD)
 
 on:
@@ -12,6 +13,7 @@ on:
       - 'Cargo.lock'
       - 'scripts/e2e-linux-nbd.sh'
       - 'scripts/e2e-linux-docker.sh'
+      - 'scripts/e2e-linux-service.sh'
       - '.github/workflows/linux-e2e.yml'
   pull_request:
     paths:
@@ -19,6 +21,7 @@ on:
       - 'Cargo.lock'
       - 'scripts/e2e-linux-nbd.sh'
       - 'scripts/e2e-linux-docker.sh'
+      - 'scripts/e2e-linux-service.sh'
       - '.github/workflows/linux-e2e.yml'
   workflow_dispatch:
 
@@ -83,4 +86,37 @@ jobs:
         run: |
           cat "$RUNNER_TEMP/nbd-e2e-docker/summary.md" >> "$GITHUB_STEP_SUMMARY" || true
           for f in "$RUNNER_TEMP"/nbd-e2e-docker/serve-*.log; do echo "== $f"; grep -vE 'INFO  last [0-9]+ s:' "$f" | tail -n 40; done || true
+          sudo dmesg | grep -iE 'nbd|ext4|I/O error' | tail -n 60 || true
+
+  service:
+    name: systemd service end to end (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, ubuntu-24.04-arm]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - name: Rust toolchain
+        run: |
+          if ! command -v rustup > /dev/null; then
+            curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal
+            echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+            export PATH="$HOME/.cargo/bin:$PATH"
+          fi
+          rustup toolchain install stable --profile minimal && rustup default stable
+      - name: Build
+        run: cargo build --release --locked -p nasdisk
+      - name: Kernel NBD driver
+        run: sudo modprobe nbd
+      - name: Service end to end
+        run: sudo scripts/e2e-linux-service.sh target/release/nasdisk "$RUNNER_TEMP/svc-e2e"
+      - name: Summary and logs
+        if: always()
+        run: |
+          cat "$RUNNER_TEMP/svc-e2e/summary.md" >> "$GITHUB_STEP_SUMMARY" || true
+          sudo grep -vE 'INFO  last [0-9]+ s:' "$RUNNER_TEMP/svc-e2e/journal.txt" | tail -n 150 || true
           sudo dmesg | grep -iE 'nbd|ext4|I/O error' | tail -n 60 || true

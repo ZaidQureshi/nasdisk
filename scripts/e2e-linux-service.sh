@@ -1,0 +1,332 @@
+#!/usr/bin/env bash
+# End-to-end test of the Linux service (systemd), with `nasdisk ram-target`
+# standing in for the NAS:
+#
+#   sudo scripts/e2e-linux-service.sh [path/to/nasdisk] [results dir]
+#
+# For a machine that runs systemd and can be changed freely (CI): it
+# installs nasdisk-e2esvc.service with a mount unit, a udev rule and
+# /usr/local/bin/nasdisk, and removes them all at the end. It checks:
+#
+#   install   the unit starts, serves /dev/nasdisk/e2esvc, and mounts it
+#   refusals  a plain systemctl stop is refused; nasdisk stop is refused
+#             while the drive is mounted
+#   crash     serve killed during a copy: systemd starts it again, it takes
+#             the device back, the copy finishes, every file verifies
+#   restart   nasdisk service restart during a copy: the same, in place
+#   watchdog  serve frozen: systemd's watchdog ends it and starts it again
+#   shutdown  SIGTERM, as at shutdown, with a file open on the drive: serve
+#             syncs the file system and detaches anyway; what was written
+#             before verifies afterwards
+#   late NAS  the drive and its mount start while the NAS is away for
+#             longer than systemd waits for a device by default (90 s), as
+#             at a boot without the NAS: both wait, and the drive mounts
+#             once the NAS answers
+#   detach    nasdisk detach writes everything back and the unit ends
+#             cleanly; uninstall removes everything
+#
+# Needs root, the nbd module, e2fsprogs. Results land in summary.md.
+set -uo pipefail
+
+BIN=$(readlink -f "${1:-target/release/nasdisk}")
+OUT=$(mkdir -p "${2:-svc-e2e-results}" && readlink -f "${2:-svc-e2e-results}")
+WATCHDOG_TEST=${WATCHDOG_TEST:-yes}
+LATE_NAS_SECS=${LATE_NAS_SECS:-100}
+NAME=e2esvc
+CONF=/etc/nasdisk/$NAME.conf
+STATE=/var/lib/nasdisk-e2e
+MNT=/mnt/nasdisk-e2e
+UNIT=nasdisk-$NAME.service
+MOUNT_UNIT=$(systemd-escape --path --suffix=mount "$MNT")
+DEV=/dev/nasdisk/$NAME
+DEV_UNIT=$(systemd-escape --path --suffix=device "$DEV")
+DROPIN_DIR=/etc/systemd/system/$DEV_UNIT.d
+NAS_PORT=3272
+SUMMARY="$OUT/summary.md"
+LOG="$OUT/log.txt"
+NAS_PID=
+NAS_BLOCKED=
+PASSED=0
+FAILED=0
+T0=$(date '+%Y-%m-%d %H:%M:%S')
+
+: > "$LOG"
+{
+  echo "# nasdisk service end to end on $(uname -m), kernel $(uname -r), $(systemctl --version | head -1)"
+  echo
+  echo "| Step | Result | Detail |"
+  echo "|---|---|---|"
+} > "$SUMMARY"
+
+log() { echo "[$(date +%T)] $*" | tee -a "$LOG"; }
+result() { # result PASS|FAIL step detail
+  echo "| $2 | $1 | $3 |" >> "$SUMMARY"
+  log "$1: $2: $3"
+  if [ "$1" = PASS ]; then PASSED=$((PASSED + 1)); else
+    FAILED=$((FAILED + 1))
+    journalctl -u "$UNIT" --since "$T0" --no-pager -o cat | grep -vE 'INFO  last [0-9]+ s:' | tail -n 15 | tee -a "$LOG"
+  fi
+}
+check() { # check step detail command...
+  local step=$1 detail=$2
+  shift 2
+  if "$@" >> "$LOG" 2>&1; then result PASS "$step" "$detail"; else result FAIL "$step" "$detail"; fi
+}
+main_pid() { systemctl show -p MainPID --value "$UNIT"; }
+# wait_for SECONDS command...: until the command succeeds.
+wait_for() {
+  local n=$(($1 * 10))
+  shift
+  for _ in $(seq "$n"); do
+    "$@" > /dev/null 2>&1 && return 0
+    sleep 0.1
+  done
+  return 1
+}
+# A new serve process (not $1) runs and systemd calls the unit active.
+new_serve() { local p; p=$(main_pid); [ "$p" != 0 ] && [ "$p" != "$1" ] && [ "$(systemctl is-active "$UNIT")" = active ]; }
+journal_has() { journalctl -u "$UNIT" --since "$1" --no-pager -o cat | grep -q "$2"; }
+
+make_data() {
+  rm -rf "$OUT/src"
+  mkdir -p "$OUT/src/small"
+  for i in $(seq 24); do head -c $((8 << 20)) /dev/urandom > "$OUT/src/big-$i.bin"; done
+  for i in $(seq 300); do head -c $((RANDOM * 3 + 1)) /dev/urandom > "$OUT/src/small/f-$i.bin"; done
+  (cd "$OUT/src" && find . -type f -print0 | sort -z | xargs -0 sha256sum) > "$OUT/manifest.txt"
+}
+verify() { (cd "$1" && timeout -k 5 900 sha256sum --quiet -c "$OUT/manifest.txt"); }
+# The NAS goes away, or comes back: its port on the loopback is blocked.
+nas_rule() { iptables "$1" OUTPUT -o lo -p tcp --dport "$NAS_PORT" -j DROP -m comment --comment nasdisk-e2esvc; }
+# A fresh mount, so that the reads reach the drive.
+remount() { systemctl restart "$MOUNT_UNIT" && wait_for 30 mountpoint -q "$MNT"; }
+# copy_during NAME ACTION...: copies the data to $MNT/NAME while ACTION
+# runs; the copy's exit status.
+copy_during() {
+  local name=$1 cp
+  shift
+  (cp -r "$OUT/src" "$MNT/$name" && sync -f "$MNT/$name") > "$OUT/copy-$name.log" 2>&1 &
+  cp=$!
+  sleep 1
+  "$@"
+  wait "$cp"
+}
+
+cleanup() {
+  [ -n "${HOLDER:-}" ] && kill "$HOLDER" 2> /dev/null
+  [ -n "$NAS_BLOCKED" ] && nas_rule -D
+  if [ -f "/etc/systemd/system/$UNIT" ]; then
+    systemctl stop "$MOUNT_UNIT" 2> /dev/null || umount -l "$MNT" 2> /dev/null
+    "$BIN" service uninstall -c "$CONF" >> "$LOG" 2>&1 || {
+      systemctl kill -s KILL "$UNIT" 2> /dev/null
+      rm -f "/etc/systemd/system/$UNIT" "/etc/systemd/system/$MOUNT_UNIT" "/etc/udev/rules.d/61-nasdisk-$NAME.rules"
+      rm -rf "$DROPIN_DIR"
+      systemctl daemon-reload
+    }
+  fi
+  [ -n "$NAS_PID" ] && kill "$NAS_PID" 2> /dev/null
+  rm -rf "$STATE" "$OUT/src" /usr/local/bin/nasdisk "/etc/nasdisk/$NAME".* "/etc/nasdisk/$NAME-nas-chap.txt"
+  rmdir "$MNT" /etc/nasdisk 2> /dev/null
+  journalctl -u "$UNIT" -u "$MOUNT_UNIT" --since "$T0" --no-pager > "$OUT/journal.txt" 2>&1
+}
+trap cleanup EXIT
+
+if [ "$(id -u)" != 0 ]; then
+  echo "run as root (sudo)" >&2
+  exit 2
+fi
+modprobe nbd 2> /dev/null || true
+
+# The NAS, the configuration, the cache and the volume.
+mkdir -p /etc/nasdisk "$STATE"
+chmod 755 /etc/nasdisk
+(umask 077 && printf 'e2e-nas-secret02\n' > "/etc/nasdisk/$NAME-nas-chap.txt")
+"$BIN" ram-target --listen "127.0.0.1:$NAS_PORT" --size 1537M --block-size 4096 --serial NASDISKSVC0001 \
+  --iqn iqn.2026-12.local.nasdisk:svc-nas --chap-user nas --chap-secret-file "/etc/nasdisk/$NAME-nas-chap.txt" \
+  > "$OUT/ram-target.log" 2>&1 &
+NAS_PID=$!
+wait_for 10 grep -q "serving a" "$OUT/ram-target.log" || { result FAIL setup "ram-target did not start"; exit 1; }
+cat > "$CONF" << EOF
+nas_serial = NASDISKSVC0001
+nas_target = iqn.2026-12.local.nasdisk:svc-nas
+nas_portal = 127.0.0.1:$NAS_PORT
+nas_chap_user = nas
+nas_chap_secret_file = /etc/nasdisk/$NAME-nas-chap.txt
+nas_initiator_name = iqn.2026-12.local.nasdisk.client:svc
+cache_path = $STATE/cache.bin
+cache_size = 1536M
+log_size = 256M
+name = $NAME
+stats_interval = 10
+EOF
+chmod 644 "$CONF"
+check setup "cache and volume created" sh -c "'$BIN' cache-create -c '$CONF' && '$BIN' image-format -c '$CONF' --yes-destroy-data --label svc"
+make_data
+
+# install: the unit starts and serves /dev/nasdisk/NAME, then mounts it.
+if out=$("$BIN" service install -c "$CONF" --start 2>&1) && [ "$(systemctl is-active "$UNIT")" = active ] &&
+  wait_for 10 test -b "$DEV"; then
+  result PASS "install" "$(echo "$out" | tail -n 1) $DEV -> $(readlink -f "$DEV")"
+else
+  result FAIL "install" "$(echo "$out" | tail -n 3 | tr '\n' ' ')"
+  exit 1
+fi
+echo "$out" >> "$LOG"
+check mkfs "ext4 on $DEV" timeout -k 5 300 mkfs.ext4 -q -F "$DEV"
+if out=$("$BIN" service install -c "$CONF" --mount "$MNT" 2>&1) && mountpoint -q "$MNT"; then
+  result PASS "mount" "$MOUNT_UNIT mounted $DEV at $MNT"
+else
+  result FAIL "mount" "$(echo "$out" | tail -n 3 | tr '\n' ' ')"
+  exit 1
+fi
+echo "$out" >> "$LOG"
+t=$(systemctl show -p JobRunningTimeoutUSec --value "$DEV_UNIT")
+if [ "$t" = infinity ]; then result PASS "device wait" "$DEV_UNIT: JobRunningTimeoutUSec=$t"; else
+  result FAIL "device wait" "$DEV_UNIT: JobRunningTimeoutUSec=$t, not infinity"
+fi
+"$BIN" status -c "$CONF" >> "$LOG" 2>&1
+systemctl status "$UNIT" --no-pager >> "$LOG" 2>&1
+
+# refusals
+if out=$(systemctl stop "$UNIT" 2>&1); then
+  result FAIL "systemctl stop" "was not refused"
+elif [ "$(systemctl is-active "$UNIT")" = active ]; then
+  result PASS "systemctl stop" "refused: $(echo "$out" | head -n 1)"
+else
+  result FAIL "systemctl stop" "$out"
+fi
+if out=$("$BIN" stop -c "$CONF" 2>&1); then
+  result FAIL "stop while mounted" "stop succeeded"
+elif echo "$out" | grep -q "mounted at $MNT" && [ "$(systemctl is-active "$UNIT")" = active ]; then
+  result PASS "stop while mounted" "refused: $(echo "$out" | tail -n 1)"
+else
+  result FAIL "stop while mounted" "$out"
+fi
+
+# crash: kill -9 during a copy; systemd starts serve again.
+crash() {
+  local old t
+  old=$(main_pid)
+  t=$(date '+%Y-%m-%d %H:%M:%S')
+  kill -9 "$old"
+  if wait_for 30 new_serve "$old" && journal_has "$t" "took back"; then
+    result PASS "crash restart" "systemd started serve again (pid $old -> $(main_pid)); it took the device back"
+  else
+    result FAIL "crash restart" "no new serve took the device back"
+  fi
+}
+if copy_during a crash; then result PASS "crash copy" "the copy finished"; else
+  result FAIL "crash copy" "$(tail -n 2 "$OUT/copy-a.log" | tr '\n' ' ')"
+fi
+remount
+check "crash verify" "every file reads back intact" verify "$MNT/a"
+
+# restart in place during a copy.
+restart_in_place() {
+  local old
+  old=$(main_pid)
+  if out=$("$BIN" service restart -c "$CONF" 2>&1) && new_serve "$old"; then
+    result PASS "restart" "$(echo "$out" | tail -n 1)"
+  else
+    result FAIL "restart" "$(echo "$out" | tail -n 2 | tr '\n' ' ')"
+  fi
+}
+if copy_during b restart_in_place; then result PASS "restart copy" "the copy finished"; else
+  result FAIL "restart copy" "$(tail -n 2 "$OUT/copy-b.log" | tr '\n' ' ')"
+fi
+remount
+check "restart verify" "every file reads back intact" verify "$MNT/b"
+
+# watchdog: a frozen serve is ended and started again.
+if [ "$WATCHDOG_TEST" = yes ]; then
+  old=$(main_pid)
+  t=$(date '+%Y-%m-%d %H:%M:%S')
+  kill -STOP "$old"
+  # WatchdogSec, then SIGABRT, which a stopped process does not take, then
+  # SIGKILL after TimeoutStopSec: about 120 s.
+  log "serve $old frozen; waiting for the watchdog"
+  if wait_for 200 new_serve "$old" && journal_has "$t" "took back"; then
+    result PASS "watchdog" "systemd ended the frozen serve $old and started $(main_pid), which took the device back"
+  else
+    result FAIL "watchdog" "no new serve within 200 s"
+    kill -CONT "$old" 2> /dev/null
+  fi
+  remount
+  check "watchdog verify" "every file reads back intact" verify "$MNT/a"
+fi
+
+# shutdown: SIGTERM with a file open on the drive.
+mkdir -p "$MNT/c" && cp -r "$OUT/src/." "$MNT/c/" && sync -f "$MNT/c"
+sleep 1000 > "$MNT/held" &
+HOLDER=$!
+t=$(date '+%Y-%m-%d %H:%M:%S')
+kill -TERM "$(main_pid)"
+if wait_for 60 sh -c "[ \"\$(systemctl is-active $UNIT)\" != active ] && [ \"\$(systemctl is-active $UNIT)\" != deactivating ]" &&
+  journal_has "$t" "syncing, then detaching it anyway" && journal_has "$t" "detached /dev/nbd"; then
+  result PASS "shutdown in use" "serve synced $MNT and detached the drive with a file open; unit $(systemctl is-active "$UNIT")"
+else
+  result FAIL "shutdown in use" "unit $(systemctl is-active "$UNIT")"
+fi
+kill "$HOLDER" 2> /dev/null
+HOLDER=
+wait 2> /dev/null
+systemctl stop "$MOUNT_UNIT" 2> /dev/null || umount -l "$MNT"
+# The service alone first, so that the file system is checked before it
+# is mounted again.
+systemctl start "$UNIT"
+if wait_for 60 test -b "$DEV" && [ "$(systemctl is-active "$UNIT")" = active ]; then
+  timeout -k 5 300 fsck.ext4 -fy "$DEV" >> "$LOG" 2>&1
+  rc=$?
+  if [ $rc -le 1 ]; then result PASS "shutdown fsck" "fsck exit $rc (0 clean, 1 fixed)"; else
+    result FAIL "shutdown fsck" "fsck exit $rc"
+  fi
+else
+  result FAIL "shutdown restart" "the unit did not start again"
+fi
+systemctl start "$MOUNT_UNIT" && wait_for 30 mountpoint -q "$MNT"
+check "shutdown verify" "a, b and c read back intact" sh -c "cd '$MNT/a' && sha256sum --quiet -c '$OUT/manifest.txt' && cd '$MNT/b' && sha256sum --quiet -c '$OUT/manifest.txt' && cd '$MNT/c' && sha256sum --quiet -c '$OUT/manifest.txt'"
+
+# late NAS: start the mount (it wants the service) with the NAS away for
+# longer than systemd waits for a device by default, as at a boot without
+# the NAS. Nothing may fail meanwhile; the drive mounts once it answers.
+systemctl stop "$MOUNT_UNIT"
+"$BIN" stop -c "$CONF" >> "$LOG" 2>&1
+nas_rule -I && NAS_BLOCKED=yes
+systemctl start --no-block "$MOUNT_UNIT"
+log "the NAS is away; waiting $LATE_NAS_SECS s"
+sleep "$LATE_NAS_SECS"
+jobs=$(systemctl list-jobs --no-legend 2>&1)
+echo "$jobs" >> "$LOG"
+if systemctl is-failed -q "$MOUNT_UNIT" "$UNIT" || ! echo "$jobs" | grep -qF "$MOUNT_UNIT"; then
+  result FAIL "late NAS wait" "after $LATE_NAS_SECS s: mount $(systemctl is-active "$MOUNT_UNIT"), unit $(systemctl is-active "$UNIT"); jobs: $(echo "$jobs" | tr '\n' ' ')"
+else
+  result PASS "late NAS wait" "after $LATE_NAS_SECS s the mount still waits; the unit says: $(systemctl show -p StatusText --value "$UNIT")"
+fi
+nas_rule -D && NAS_BLOCKED=
+if wait_for 90 mountpoint -q "$MNT" && [ "$(systemctl is-active "$UNIT")" = active ]; then
+  result PASS "late NAS mount" "$MOUNT_UNIT mounted the drive once the NAS answered"
+else
+  result FAIL "late NAS mount" "mount $(systemctl is-active "$MOUNT_UNIT"), unit $(systemctl is-active "$UNIT")"
+fi
+check "late NAS verify" "c reads back intact" verify "$MNT/c"
+
+# detach, then uninstall.
+systemctl stop "$MOUNT_UNIT"
+if out=$("$BIN" detach -c "$CONF" 2>&1) && echo "$out" | grep -q "^Detached" &&
+  wait_for 30 sh -c "[ \"\$(systemctl is-active $UNIT)\" = inactive ]"; then
+  result PASS "detach" "$(echo "$out" | tail -n 1); unit inactive, not failed"
+else
+  result FAIL "detach" "$(echo "$out" | tail -n 2 | tr '\n' ' '); unit $(systemctl is-active "$UNIT")"
+fi
+if out=$("$BIN" service uninstall -c "$CONF" 2>&1) && [ ! -e "/etc/systemd/system/$UNIT" ] &&
+  [ ! -e "/etc/systemd/system/$MOUNT_UNIT" ] && [ ! -e "/etc/udev/rules.d/61-nasdisk-$NAME.rules" ] &&
+  [ ! -e "$DROPIN_DIR" ]; then
+  result PASS "uninstall" "$(echo "$out" | tail -n 1)"
+else
+  result FAIL "uninstall" "$(echo "$out" | tail -n 2 | tr '\n' ' ')"
+fi
+
+dmesg | grep -iE "nbd|EXT4-fs (error|warning)|I/O error" | tail -n 30 >> "$LOG"
+echo >> "$SUMMARY"
+echo "Passed $PASSED, failed $FAILED." >> "$SUMMARY"
+log "passed $PASSED, failed $FAILED"
+[ "$FAILED" = 0 ]

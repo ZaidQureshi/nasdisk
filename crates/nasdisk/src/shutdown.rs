@@ -1,7 +1,8 @@
-//! Stop requests: Ctrl+C, console close and SIGTERM, `nasdisk stop` (a
-//! named event on Windows) and the Service Control Manager. They record a
-//! request that the main thread polls; the console handlers wait (on
-//! Windows, briefly) for it to finish shutting down.
+//! Stop requests: Ctrl+C, console close and signals, `nasdisk stop` (a
+//! named event on Windows, a signal elsewhere), the Service Control Manager
+//! and systemd. They record a request that the main thread polls; the
+//! console handlers wait (on Windows, briefly) for it to finish shutting
+//! down.
 
 use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::time::Duration;
@@ -11,9 +12,24 @@ use std::time::Duration;
 pub enum Reason {
     /// Write everything back, release the volume, then stop.
     Detach = 1,
-    Stop = 2,
-    /// Windows is shutting down: stop now, whatever holds the drive.
-    Shutdown = 3,
+    /// Stop serving, but leave the device attached for the next serve to
+    /// take back: the Linux service restarts in place this way, so that a
+    /// new binary takes over without an unmount.
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    Restart = 2,
+    Stop = 3,
+    /// The system is shutting down: stop now, whatever holds the drive.
+    Shutdown = 4,
+}
+
+/// How a serve takes signals: SIGTERM asks a console serve to stop, and
+/// tells a service that the system is shutting down (systemd refuses a
+/// manual stop of the unit).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Mode {
+    Console,
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    Service,
 }
 
 /// The pending request (a `Reason`), or 0.
@@ -30,7 +46,8 @@ pub fn reason() -> Option<Reason> {
     match STOP.load(Ordering::SeqCst) {
         0 => None,
         1 => Some(Reason::Detach),
-        2 => Some(Reason::Stop),
+        2 => Some(Reason::Restart),
+        3 => Some(Reason::Stop),
         _ => Some(Reason::Shutdown),
     }
 }
@@ -62,36 +79,59 @@ pub fn sleep(d: Duration) {
     }
 }
 
-/// SIGINT and SIGTERM stop; SIGUSR1 detaches (`nasdisk detach` sends it).
+/// Signal numbers that differ between Linux and the BSDs (macOS).
 #[cfg(unix)]
-pub fn install() {
-    extern "C" fn on_signal(_: i32) {
+mod sig {
+    pub const SIGHUP: i32 = 1;
+    pub const SIGINT: i32 = 2;
+    pub const SIGTERM: i32 = 15;
+    #[cfg(any(target_os = "macos", target_os = "freebsd", target_os = "openbsd", target_os = "netbsd"))]
+    pub const SIGUSR1: i32 = 30;
+    #[cfg(any(target_os = "macos", target_os = "freebsd", target_os = "openbsd", target_os = "netbsd"))]
+    pub const SIGUSR2: i32 = 31;
+    #[cfg(not(any(target_os = "macos", target_os = "freebsd", target_os = "openbsd", target_os = "netbsd")))]
+    pub const SIGUSR1: i32 = 10;
+    #[cfg(not(any(target_os = "macos", target_os = "freebsd", target_os = "openbsd", target_os = "netbsd")))]
+    pub const SIGUSR2: i32 = 12;
+}
+
+/// SIGINT and SIGUSR2 (`nasdisk stop`) stop; SIGUSR1 (`nasdisk detach`)
+/// detaches. SIGTERM stops a console serve, and shuts a service down. A
+/// service also takes SIGHUP (`nasdisk service restart`): restart in place.
+#[cfg(unix)]
+pub fn install(mode: Mode) {
+    extern "C" fn on_stop(_: i32) {
         request(Reason::Stop);
     }
     extern "C" fn on_detach(_: i32) {
         request(Reason::Detach);
     }
+    extern "C" fn on_shutdown(_: i32) {
+        request(Reason::Shutdown);
+    }
+    extern "C" fn on_restart(_: i32) {
+        request(Reason::Restart);
+    }
     extern "C" {
         fn signal(signum: i32, handler: usize) -> usize;
     }
-    const SIGINT: i32 = 2;
-    #[cfg(any(target_os = "macos", target_os = "freebsd", target_os = "openbsd", target_os = "netbsd"))]
-    const SIGUSR1: i32 = 30;
-    #[cfg(not(any(target_os = "macos", target_os = "freebsd", target_os = "openbsd", target_os = "netbsd")))]
-    const SIGUSR1: i32 = 10;
-    const SIGTERM: i32 = 15;
-    let handler = on_signal as extern "C" fn(i32) as usize;
+    let h = |f: extern "C" fn(i32)| f as usize;
     // SAFETY: the handlers only store to an atomic, which is
     // async-signal-safe.
     unsafe {
-        signal(SIGINT, handler);
-        signal(SIGTERM, handler);
-        signal(SIGUSR1, on_detach as extern "C" fn(i32) as usize);
+        signal(sig::SIGINT, h(on_stop));
+        signal(sig::SIGUSR2, h(on_stop));
+        signal(sig::SIGUSR1, h(on_detach));
+        signal(sig::SIGTERM, if mode == Mode::Service { h(on_shutdown) } else { h(on_stop) });
+        if mode == Mode::Service {
+            signal(sig::SIGHUP, h(on_restart));
+        }
     }
 }
 
-/// Signals the `nasdisk serve` of this configuration: SIGTERM to stop,
-/// SIGUSR1 to detach. Returns false if none is running. The process is the
+/// Signals the `nasdisk serve` of this configuration: SIGUSR2 to stop,
+/// SIGUSR1 to detach, SIGHUP to restart in place. Returns false if none is
+/// running. The process is the
 /// one the status file names, and it must hold the cache's lock (on Linux
 /// it must also be a nasdisk serve), so a stale status file never gets
 /// another process signalled.
@@ -100,11 +140,6 @@ pub fn signal_serve(cfg: &crate::config::Config, r: Reason) -> Result<bool, Stri
     extern "C" {
         fn kill(pid: i32, sig: i32) -> i32;
     }
-    #[cfg(any(target_os = "macos", target_os = "freebsd", target_os = "openbsd", target_os = "netbsd"))]
-    const SIGUSR1: i32 = 30;
-    #[cfg(not(any(target_os = "macos", target_os = "freebsd", target_os = "openbsd", target_os = "netbsd")))]
-    const SIGUSR1: i32 = 10;
-    const SIGTERM: i32 = 15;
     match crate::lock::lock_cache(cfg) {
         Ok(_) => return Ok(false),
         Err(e) if e.contains("in use") => {}
@@ -121,7 +156,8 @@ pub fn signal_serve(cfg: &crate::config::Config, r: Reason) -> Result<bool, Stri
     {
         let cmdline = std::fs::read(format!("/proc/{pid}/cmdline")).unwrap_or_default();
         let args: Vec<&[u8]> = cmdline.split(|&b| b == 0).collect();
-        let is_serve = args.first().is_some_and(|a| a.ends_with(b"nasdisk")) && args.iter().any(|a| *a == b"serve");
+        let is_serve = args.first().is_some_and(|a| a.ends_with(b"nasdisk"))
+            && args.iter().any(|a| *a == b"serve" || *a == b"service-run");
         if !is_serve {
             return Err(format!(
                 "process {pid}, which the status file names, is not a nasdisk serve; the cache is held by another \
@@ -129,7 +165,11 @@ pub fn signal_serve(cfg: &crate::config::Config, r: Reason) -> Result<bool, Stri
             ));
         }
     }
-    let sig = if r == Reason::Detach { SIGUSR1 } else { SIGTERM };
+    let sig = match r {
+        Reason::Detach => sig::SIGUSR1,
+        Reason::Restart => sig::SIGHUP,
+        Reason::Stop | Reason::Shutdown => sig::SIGUSR2,
+    };
     // SAFETY: kill(2) with plain integers.
     if unsafe { kill(pid, sig) } != 0 {
         let e = std::io::Error::last_os_error();
@@ -141,7 +181,7 @@ pub fn signal_serve(cfg: &crate::config::Config, r: Reason) -> Result<bool, Stri
 }
 
 #[cfg(windows)]
-pub fn install() {
+pub fn install(_mode: Mode) {
     const CTRL_CLOSE_EVENT: u32 = 2;
     const CTRL_LOGOFF_EVENT: u32 = 5;
     const CTRL_SHUTDOWN_EVENT: u32 = 6;
@@ -272,5 +312,11 @@ mod tests {
         assert_eq!(reason(), Some(Reason::Shutdown));
         clear(Reason::Shutdown);
         assert_eq!(reason(), None);
+        request(Reason::Restart);
+        request(Reason::Detach);
+        assert_eq!(reason(), Some(Reason::Restart));
+        request(Reason::Stop);
+        assert_eq!(reason(), Some(Reason::Stop));
+        clear(Reason::Stop);
     }
 }

@@ -131,9 +131,9 @@ pub fn serve(args: &[String]) -> Result<(), String> {
     // Before any thread starts: the flag is inherited, not shared.
     #[cfg(target_os = "linux")]
     if cfg.frontend == Frontend::Nbd {
-        crate::nbd::mark_io_flusher();
+        crate::nbd::harden();
     }
-    shutdown::install();
+    shutdown::install(shutdown::Mode::Console);
     #[cfg(windows)]
     shutdown::listen_for_stop(&cfg.name)?;
     #[cfg(windows)]
@@ -465,6 +465,17 @@ impl Served {
         }
     }
 
+    /// The system is shutting down: whatever still uses the disk, push what
+    /// it has written to the cache, then take the disk away. (On Windows the
+    /// host dismounts the drive and logs it out.)
+    fn shutdown(&mut self) {
+        match self {
+            Served::Iscsi { .. } => {}
+            #[cfg(target_os = "linux")]
+            Served::Nbd(n) => n.shutdown(),
+        }
+    }
+
     /// What the status file says about the drive, when the host says
     /// nothing.
     fn drive(&self) -> Option<String> {
@@ -559,11 +570,18 @@ fn serve_disk(
         }
         if let Some(reason) = shutdown::reason() {
             if reason == Reason::Shutdown {
-                info!("Windows is shutting down: dismounting the drive");
+                info!("the system is shutting down: releasing the drive, whatever holds it");
                 status.set_state(State::Stopping, None);
                 host.state(State::Stopping);
                 host.shutdown_drive(&cx);
+                served.shutdown();
                 status.set_drive(&drive(host, &served));
+                break;
+            }
+            if reason == Reason::Restart {
+                info!("restarting in place: the drive stays attached for the next serve to take back");
+                status.set_state(State::Stopping, None);
+                host.state(State::Stopping);
                 break;
             }
             let released = if detaching { Ok(()) } else { served.release().and_then(|()| host.release_drive(&cx)) };
@@ -855,26 +873,37 @@ pub fn stop(args: &[String]) -> Result<(), String> {
     }
     #[cfg(unix)]
     {
-        let asked = status::unix_ms(std::time::SystemTime::now());
-        if !shutdown::signal_serve(&cfg, Reason::Stop)? {
+        if stop_and_wait(&cfg)? {
+            println!("Stopped.");
+        } else {
             println!("nasdisk serve for {:?} is not running.", cfg.name);
-            return Ok(());
         }
-        // serve holds the cache lock until it exits.
-        let t = Instant::now();
-        loop {
-            if lock::lock_cache(&cfg).is_ok() {
-                println!("Stopped.");
-                return Ok(());
-            }
-            if let Some(why) = refusal(&cfg, asked) {
-                return Err(format!("serve refused to stop: {why}"));
-            }
-            if t.elapsed() > Duration::from_secs(120) {
-                return Err("serve was asked to stop two minutes ago and is still running; see nasdisk status".into());
-            }
-            std::thread::sleep(Duration::from_millis(100));
+        Ok(())
+    }
+}
+
+/// Asks the serve of this configuration (console or service) to stop and
+/// waits until it has; false if none was running. Fails, saying why, when
+/// the drive is in use.
+#[cfg(unix)]
+pub(crate) fn stop_and_wait(cfg: &Config) -> Result<bool, String> {
+    let asked = status::unix_ms(std::time::SystemTime::now());
+    if !shutdown::signal_serve(cfg, Reason::Stop)? {
+        return Ok(false);
+    }
+    // serve holds the cache lock until it exits.
+    let t = Instant::now();
+    loop {
+        if lock::lock_cache(cfg).is_ok() {
+            return Ok(true);
         }
+        if let Some(why) = refusal(cfg, asked) {
+            return Err(format!("serve refused to stop: {why}"));
+        }
+        if t.elapsed() > Duration::from_secs(120) {
+            return Err("serve was asked to stop two minutes ago and is still running; see nasdisk status".into());
+        }
+        std::thread::sleep(Duration::from_millis(100));
     }
 }
 

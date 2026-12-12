@@ -48,6 +48,10 @@ const DRAIN_WAIT: Duration = Duration::from_secs(10);
 /// How long a stop waits for an open of the device to go away.
 const IN_USE_WAIT: Duration = Duration::from_secs(3);
 
+/// How long the file systems on the device get, at a shutdown, to write
+/// what they hold (their writes come to this serve).
+const SHUTDOWN_SYNC_WAIT: Duration = Duration::from_secs(30);
+
 /// The served disk as /dev/nbdN.
 pub(crate) struct Nbd {
     index: u32,
@@ -87,10 +91,48 @@ fn set_queue(index: u32, what: &str, value: u32) {
     }
 }
 
+/// Guards serve against the low-memory deadlock of any disk served from
+/// user space, where the kernel writes to the disk to free memory and
+/// serve needs memory to take the writes: it is marked as an I/O flusher,
+/// its memory is locked (the program fully, what it allocates later as it
+/// is used), and the OOM killer leaves it alone. Call before any thread
+/// starts.
+pub(crate) fn harden() {
+    mark_io_flusher();
+    lock_memory();
+    if let Err(e) = fs::write("/proc/self/oom_score_adj", "-1000") {
+        warn!("cannot keep the OOM killer away from nasdisk: {e}");
+    }
+}
+
+/// Locks the pages mapped now into memory, and every page mapped later
+/// once it is first used (Linux 4.4).
+fn lock_memory() {
+    extern "C" {
+        fn mlockall(flags: i32) -> i32;
+    }
+    const MCL_CURRENT: i32 = 1;
+    const MCL_FUTURE: i32 = 2;
+    const MCL_ONFAULT: i32 = 4;
+    // SAFETY: mlockall with flags only. The second call sets the rule for
+    // later mappings and leaves the current ones locked.
+    let r = unsafe {
+        if mlockall(MCL_CURRENT) != 0 {
+            -1
+        } else {
+            mlockall(MCL_FUTURE | MCL_ONFAULT)
+        }
+    };
+    if r != 0 {
+        let e = io::Error::last_os_error();
+        warn!("cannot lock nasdisk's memory ({e}): under memory pressure the drive may stall");
+    }
+}
+
 /// Marks this process as one the kernel's memory reclaim must not wait on
 /// (PR_SET_IO_FLUSHER, Linux 5.6): serve answers the block I/O that reclaim
 /// itself may be waiting for. Call before any thread starts.
-pub(crate) fn mark_io_flusher() {
+fn mark_io_flusher() {
     extern "C" {
         fn prctl(option: i32, arg2: u64, arg3: u64, arg4: u64, arg5: u64) -> i32;
     }
@@ -188,6 +230,10 @@ impl Nbd {
             set_queue(index, "io_timeout", IO_TIMEOUT_MS);
             set_queue(index, "max_sectors_kb", MAX_SECTORS_KB);
         }
+        // The kernel announces a new device before its backend file exists:
+        // announce it again, so that udev rules that match the backend (the
+        // service's /dev/nasdisk/NAME) see it.
+        let _ = fs::write(format!("{}/uevent", sys(index)), "change");
         Ok(Nbd { index, backend, server: Some(server), released: false })
     }
 
@@ -250,25 +296,41 @@ impl Nbd {
         // Claim the device while detaching it, so that nothing mounts it
         // between the check and the detach.
         let claim = fs::OpenOptions::new().read(true).custom_flags(O_EXCL).open(&dev).ok();
-        if let Some(server) = &self.server {
-            let t = Instant::now();
-            loop {
-                let (n, held) = server.in_flight();
-                if n == 0 {
-                    break;
-                }
-                if t.elapsed() >= DRAIN_WAIT {
-                    return Err(format!(
-                        "{n} request(s) to {dev} are still in flight{}",
-                        if held > 0 { format!(", {held} of them waiting for the NAS") } else { String::new() }
-                    ));
-                }
-                std::thread::sleep(Duration::from_millis(20));
+        self.drain()?;
+        self.detach_now("detached")?;
+        drop(claim);
+        // The kernel announces the detach just before it removes the
+        // backend and pid files: announce it again, so that udev drops the
+        // service's /dev/nasdisk link and systemd sees the device go.
+        let _ = fs::write(format!("{}/uevent", sys(self.index)), "change");
+        Ok(())
+    }
+
+    /// Waits up to DRAIN_WAIT for the requests in flight to be answered.
+    fn drain(&self) -> Result<(), String> {
+        let Some(server) = &self.server else { return Ok(()) };
+        let t = Instant::now();
+        loop {
+            let (n, held) = server.in_flight();
+            if n == 0 {
+                return Ok(());
             }
+            if t.elapsed() >= DRAIN_WAIT {
+                return Err(format!(
+                    "{n} request(s) to {} are still in flight{}",
+                    self.device(),
+                    if held > 0 { format!(", {held} of them waiting for the NAS") } else { String::new() }
+                ));
+            }
+            std::thread::sleep(Duration::from_millis(20));
         }
+    }
+
+    /// Detaches the device from the kernel and stops serving it.
+    fn detach_now(&mut self, why: &str) -> Result<(), String> {
+        let dev = self.device();
         netlink::disconnect(self.index).map_err(|e| e.to_string())?;
         self.released = true;
-        drop(claim);
         if let Some(server) = self.server.take() {
             let (errors, holds) = server.errors_and_holds();
             if errors + holds > 0 {
@@ -279,10 +341,44 @@ impl Nbd {
             while server.ended().is_none() && t.elapsed() < Duration::from_secs(5) {
                 std::thread::sleep(Duration::from_millis(10));
             }
-            server.stop("detached");
+            server.stop(why);
         }
         info!("detached {dev}");
         Ok(())
+    }
+
+    /// The system is shutting down, and something may still use the
+    /// device: every file system on it writes what it holds (through this
+    /// serve, into the cache), then the device is detached whatever uses
+    /// it. Writes that come later fail; nothing acknowledged is lost, and a
+    /// file system that stayed mounted replays its journal at its next
+    /// mount.
+    pub(crate) fn shutdown(&mut self) {
+        if self.released {
+            return;
+        }
+        let dev = self.device();
+        let mounts = mount_points(self.index);
+        if mounts.is_empty() {
+            match self.release() {
+                Ok(()) => return,
+                Err(why) => warn!("{why}; detaching {dev} anyway, as the system is shutting down"),
+            }
+        } else {
+            warn!("{dev} is still mounted at {}; syncing, then detaching it anyway", mounts.join(", "));
+            for m in &mounts {
+                match sync_file_system(m, SHUTDOWN_SYNC_WAIT) {
+                    Ok(()) => info!("synced {m}"),
+                    Err(e) => warn!("{e}"),
+                }
+            }
+        }
+        if let Err(e) = self.drain() {
+            warn!("{e}; they fail");
+        }
+        if let Err(e) = self.detach_now("the system is shutting down") {
+            warn!("cannot detach {dev}: {e}");
+        }
     }
 
     /// Stops serving. A device that was not detached stays attached, with
@@ -309,6 +405,29 @@ impl Nbd {
 }
 
 const O_EXCL: i32 = 0o200;
+
+/// Makes the file system mounted at `at` write what it holds (syncfs),
+/// waiting up to `wait` for it.
+fn sync_file_system(at: &str, wait: Duration) -> Result<(), String> {
+    extern "C" {
+        fn syncfs(fd: i32) -> i32;
+    }
+    let dir = fs::File::open(at).map_err(|e| format!("cannot open {at} to sync it: {e}"))?;
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::Builder::new()
+        .name("syncfs".into())
+        .spawn(move || {
+            // SAFETY: a valid descriptor, open for the whole call.
+            let r = unsafe { syncfs(dir.as_raw_fd()) };
+            let _ = tx.send(if r == 0 { Ok(()) } else { Err(io::Error::last_os_error()) });
+        })
+        .map_err(|e| format!("cannot sync {at}: {e}"))?;
+    match rx.recv_timeout(wait) {
+        Ok(Ok(())) => Ok(()),
+        Ok(Err(e)) => Err(format!("syncing {at} failed: {e}")),
+        Err(_) => Err(format!("{at} did not finish syncing within {} s", wait.as_secs())),
+    }
+}
 
 /// Whether the other end of a stream socket was closed.
 fn peer_closed(sock: &UnixStream) -> bool {

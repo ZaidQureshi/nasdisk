@@ -30,6 +30,8 @@ mod serve;
 mod service;
 mod shutdown;
 mod status;
+#[cfg(target_os = "linux")]
+mod systemd;
 
 use iscsi_target::params::Prefs;
 use iscsi_target::{info, logging, Target, TargetConfig};
@@ -45,8 +47,10 @@ Commands:
   serve          Serve the cached disk until stopped (Ctrl+C, or nasdisk
                  stop): over iSCSI on the loopback address, or on Linux
                  as /dev/nbdN (see frontend)
-  service        install, uninstall or start the Windows service that
-                 serves the disk from boot, or test-alert (Windows)
+  service        install, uninstall or start the service that serves the
+                 disk from boot: on Windows a Windows service (also
+                 test-alert), on Linux a systemd unit (also restart: a new
+                 program takes the drive over without an unmount)
   stop           Stop the service, or a running serve, and wait until it
                  has stopped; refused while a program has the drive open
                  (on Linux: while /dev/nbdN is mounted or open)
@@ -119,8 +123,12 @@ serve options:
 
 service install options:
   --start               Start the service once installed
+  --mount DIR           Also mount the drive at DIR once it is served, with
+                        a systemd mount unit (Linux)
+  --mount-options OPTS  Mount options for --mount (default: defaults)
 service start options:
-  --wait SECONDS        How long to wait for the drive (default 180)
+  --wait SECONDS        How long to wait for the drive (default 180;
+                        Windows)
 
 cache-create options:
   --size SIZE           Cache size (default: cache_size)
@@ -223,8 +231,12 @@ fn main() -> ExitCode {
         Some("detach") => service::detach(&args[1..]),
         #[cfg(unix)]
         Some("detach") => serve::detach(&args[1..]),
-        #[cfg(not(windows))]
-        Some("service" | "service-run") => Err("the service works on Windows only (for now)".into()),
+        #[cfg(target_os = "linux")]
+        Some("service") => systemd::command(&args[1..]),
+        #[cfg(target_os = "linux")]
+        Some("service-run") => systemd::run(&args[1..]),
+        #[cfg(not(any(windows, target_os = "linux")))]
+        Some("service" | "service-run") => Err("the service works on Windows and Linux only (for now)".into()),
         Some("cache-create") => admin::cache_create(&args[1..]),
         Some("cache-info") => admin::cache_info(&args[1..]),
         Some("cache-discard") => admin::cache_discard(&args[1..]),
