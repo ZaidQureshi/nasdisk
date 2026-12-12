@@ -73,10 +73,10 @@ pub enum NasSource {
 
 /// The loopback connection's send buffer on Windows unless the
 /// configuration says otherwise (`tcp_send_buffer`).
-const DEFAULT_SEND_BUFFER: usize = 8 << 20;
+pub(crate) const DEFAULT_SEND_BUFFER: usize = 8 << 20;
 /// How long the writer waits to send responses together on Windows unless
 /// the configuration says otherwise (`tcp_coalesce_us`).
-const DEFAULT_COALESCE_US: u32 = 100;
+pub(crate) const DEFAULT_COALESCE_US: u32 = 100;
 
 #[derive(Clone, Debug)]
 pub struct Config {

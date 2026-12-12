@@ -30,6 +30,19 @@ pub enum SessionType {
     Discovery,
 }
 
+/// A connection's place in a session that several connections may share.
+struct SessionMember {
+    target: Arc<Target>,
+    tsih: u16,
+    leading: bool,
+}
+
+impl Drop for SessionMember {
+    fn drop(&mut self) {
+        self.target.leave_session(self.tsih, self.leading);
+    }
+}
+
 /// Outcome of a successful login.
 pub struct LoginResult {
     pub session_type: SessionType,
@@ -40,6 +53,13 @@ pub struct LoginResult {
     /// CmdSN of the first command in the full feature phase.
     pub cmd_sn: u32,
     pub tsih: u16,
+    /// The connection's CID.
+    pub cid: u16,
+    /// Whether this connection joined a session another connection leads
+    /// (see [`crate::Joinable`]).
+    pub joined: bool,
+    /// Whether this connection leads a session that others may join.
+    pub joinable: bool,
 }
 
 /// Command sequence numbers, shared by reader and writer.
@@ -264,19 +284,36 @@ pub fn run(stream: TcpStream, target: Arc<Target>) -> io::Result<()> {
             return Ok(());
         }
     };
-    info!(
-        "{}: {:?} session from {} (TSIH {}), burst {}/{}, data segments {}/{}, InitialR2T {}, ImmediateData {}",
-        peer,
-        login.session_type,
-        login.initiator,
-        login.tsih,
-        login.params.first_burst_length,
-        login.params.max_burst_length,
-        login.params.target_mrdsl,
-        login.params.initiator_mrdsl,
-        login.params.initial_r2t,
-        login.params.immediate_data,
-    );
+    if login.joined {
+        info!(
+            "{}: connection {} joins session TSIH {} of {}, data segments {}/{}",
+            peer, login.cid, login.tsih, login.initiator, login.params.target_mrdsl, login.params.initiator_mrdsl,
+        );
+    } else {
+        info!(
+            "{}: {:?} session from {} (TSIH {}), burst {}/{}, data segments {}/{}, InitialR2T {}, ImmediateData {}",
+            peer,
+            login.session_type,
+            login.initiator,
+            login.tsih,
+            login.params.first_burst_length,
+            login.params.max_burst_length,
+            login.params.target_mrdsl,
+            login.params.initiator_mrdsl,
+            login.params.initial_r2t,
+            login.params.immediate_data,
+        );
+    }
+    if login.joinable {
+        info!("{}: session TSIH {} may have {} connections", peer, login.tsih, login.params.max_connections);
+    }
+    // Keeps the session's count of its connections right however this
+    // connection ends.
+    let _member = (login.joinable || login.joined).then(|| SessionMember {
+        target: target.clone(),
+        tsih: login.tsih,
+        leading: login.joinable,
+    });
 
     let seq = Arc::new(Seq {
         exp_cmd_sn: AtomicU32::new(login.cmd_sn),
@@ -391,6 +428,10 @@ pub fn login<R: Read, W: Write>(rd: &mut R, wr: &mut W, target: &Target) -> io::
     let mut sent_alias = false;
     let mut text_accum: Vec<u8> = Vec::new();
     let mut auth = Auth::Pending;
+    let mut isid = [0u8; 6];
+    let mut cid: u16 = 0;
+    // The session a connection being added joins: its TSIH and state.
+    let mut joining: Option<(u16, crate::Joinable)> = None;
 
     loop {
         let bhs = pdu::read_bhs(rd)?;
@@ -424,8 +465,29 @@ pub fn login<R: Read, W: Write>(rd: &mut R, wr: &mut W, target: &Target) -> io::
             if version_min > 0 {
                 fail!(0x02, 0x05); // unsupported version
             }
-            if bhs.u16_at(14) != 0 {
-                fail!(0x02, 0x0a); // session does not exist
+            isid.copy_from_slice(&bhs.0[8..14]);
+            cid = bhs.u16_at(20);
+            let tsih = bhs.u16_at(14);
+            if tsih != 0 {
+                // A connection being added to a session.
+                let found = target.sessions.lock().unwrap_or_else(|e| e.into_inner()).get(&tsih).cloned();
+                info!(
+                    "login adds connection {} to session TSIH {} (ISID {:02x?}): {}",
+                    cid,
+                    tsih,
+                    isid,
+                    match &found {
+                        None => "no such session open to more connections",
+                        Some(s) if s.isid != isid => "the session has another ISID",
+                        Some(s) if s.connections >= s.params.max_connections => "the session has all its connections",
+                        Some(_) => "joining",
+                    }
+                );
+                match found {
+                    Some(s) if s.isid == isid && s.connections < s.params.max_connections => joining = Some((tsih, s)),
+                    Some(s) if s.isid == isid => fail!(0x02, 0x06), // too many connections
+                    _ => fail!(0x02, 0x0a),                         // session does not exist
+                }
             }
         }
 
@@ -440,7 +502,7 @@ pub fn login<R: Read, W: Write>(rd: &mut R, wr: &mut W, target: &Target) -> io::
                     stat_sn,
                     cmd_sn,
                     window,
-                    tsih: 0,
+                    tsih: joining.as_ref().map_or(0, |(t, _)| *t),
                     status_class: 0,
                     status_detail: 0,
                 },
@@ -463,6 +525,9 @@ pub fn login<R: Read, W: Write>(rd: &mut R, wr: &mut W, target: &Target) -> io::
                 continue;
             }
             trace!("login key {}={}", k, v);
+            if k == "MaxConnections" && prefs.max_connections > 1 {
+                info!("login offers MaxConnections={} (this target allows {})", v, prefs.max_connections);
+            }
             match k.as_str() {
                 "InitiatorName" => initiator = Some(v),
                 "InitiatorAlias" => {}
@@ -488,6 +553,12 @@ pub fn login<R: Read, W: Write>(rd: &mut R, wr: &mut W, target: &Target) -> io::
             fail!(0x02, 0x07); // missing parameter
         }
         let stype = session_type.unwrap_or(SessionType::Normal);
+        if let Some((_, s)) = &joining {
+            if first && (initiator.as_deref() != Some(s.initiator.as_str()) || stype != SessionType::Normal) {
+                info!("refusing the added connection: another initiator name or session type");
+                fail!(0x02, 0x0a); // session does not exist
+            }
+        }
 
         // Authentication (RFC 7143, 12.1.3). With CHAP configured, normal
         // sessions must pass it before leaving the security stage.
@@ -585,8 +656,56 @@ pub fn login<R: Read, W: Write>(rd: &mut R, wr: &mut W, target: &Target) -> io::
         } else {
             (csg << 2, false)
         };
-        let tsih = if done { target.alloc_tsih() } else { 0 };
-        send_login_response(
+        let tsih = match &joining {
+            Some((t, _)) => *t,
+            None if done => target.alloc_tsih(),
+            None => 0,
+        };
+        // At the end of the login, the leading connection of a session that
+        // allows more connections opens the session to them, and an added
+        // connection takes a place in its session: both before the last
+        // response, after which the initiator may add a connection.
+        let mut joinable = false;
+        if done {
+            match &joining {
+                Some((t, s)) => {
+                    let taken = {
+                        let mut sessions = target.sessions.lock().unwrap_or_else(|e| e.into_inner());
+                        match sessions.get_mut(t) {
+                            None => Err(0x0a), // the session ended meanwhile
+                            Some(open) if open.connections >= open.params.max_connections => Err(0x06),
+                            Some(open) => {
+                                open.connections += 1;
+                                Ok(())
+                            }
+                        }
+                    };
+                    if let Err(detail) = taken {
+                        fail!(0x02, detail);
+                    }
+                    // The session's values, with what this connection declared.
+                    let declared = params.initiator_mrdsl;
+                    params = s.params.clone();
+                    params.initiator_mrdsl = declared;
+                }
+                None => {
+                    params.finalize();
+                    if stype == SessionType::Normal && params.max_connections > 1 {
+                        joinable = true;
+                        target.sessions.lock().unwrap_or_else(|e| e.into_inner()).insert(
+                            tsih,
+                            crate::Joinable {
+                                initiator: initiator.clone().unwrap_or_default(),
+                                isid,
+                                params: params.clone(),
+                                connections: 1,
+                            },
+                        );
+                    }
+                }
+            }
+        }
+        let sent = send_login_response(
             wr,
             LoginResponse {
                 req: &bhs,
@@ -599,12 +718,17 @@ pub fn login<R: Read, W: Write>(rd: &mut R, wr: &mut W, target: &Target) -> io::
                 status_detail: 0,
             },
             &text::encode(&resp),
-        )?;
+        );
+        if let Err(e) = sent {
+            if joinable || (done && joining.is_some()) {
+                target.leave_session(tsih, joinable);
+            }
+            return Err(e);
+        }
         stat_sn = stat_sn.wrapping_add(1);
         first = false;
 
         if done {
-            params.finalize();
             return Ok(Some(LoginResult {
                 session_type: stype,
                 params,
@@ -612,6 +736,9 @@ pub fn login<R: Read, W: Write>(rd: &mut R, wr: &mut W, target: &Target) -> io::
                 stat_sn,
                 cmd_sn,
                 tsih,
+                cid,
+                joined: joining.is_some(),
+                joinable,
             }));
         }
     }

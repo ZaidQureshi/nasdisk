@@ -5,7 +5,9 @@
 //! mount a disk whose blocks come from user mode, with no third-party kernel
 //! driver. The target supports what that initiator and Linux use: one
 //! connection per session, ErrorRecoveryLevel 0, no digests, immediate and
-//! unsolicited data, and the SCSI commands in [`scsi`].
+//! unsolicited data, and the SCSI commands in [`scsi`]. With
+//! [`params::Prefs::max_connections`] above 1, initiators may add
+//! connections to a session, as an experiment (see [`Joinable`]).
 
 pub mod logging;
 
@@ -156,6 +158,24 @@ pub struct Target {
     next_conn: AtomicU64,
     /// Each open connection's TCP statistics at the last report.
     tcp_last: Mutex<HashMap<u64, wire::TcpInfo>>,
+    /// Normal sessions that more connections may join, by TSIH.
+    pub(crate) sessions: Mutex<HashMap<u16, Joinable>>,
+}
+
+/// A normal session that negotiated MaxConnections above 1, while its
+/// leading connection is open. A connection that joins it serves the same
+/// disk with the session's parameters, but keeps its own command window and
+/// StatSN, so commands, their data and their status stay on the connection
+/// that carried them. Task management sees only that connection's tasks.
+/// Good enough to see how an initiator spreads its commands; not the full
+/// multiple-connection session of RFC 7143.
+#[derive(Clone, Debug)]
+pub(crate) struct Joinable {
+    pub initiator: String,
+    pub isid: [u8; 6],
+    pub params: params::Params,
+    /// Connections in the session now, the leading one included.
+    pub connections: u32,
 }
 
 impl Target {
@@ -178,6 +198,7 @@ impl Target {
             conns: Mutex::new(HashMap::new()),
             next_conn: AtomicU64::new(1),
             tcp_last: Mutex::new(HashMap::new()),
+            sessions: Mutex::new(HashMap::new()),
         })
     }
 
@@ -216,7 +237,8 @@ impl Target {
         let mut out = Vec::new();
         for (id, s) in conns.iter() {
             if let Ok(info) = wire::tcp_info(s) {
-                out.push(info.describe(last.get(id)));
+                let peer = s.peer_addr().map(|a| a.to_string()).unwrap_or_default();
+                out.push(format!("{} {}", peer, info.describe(last.get(id))));
                 last.insert(*id, info);
             }
         }
@@ -226,6 +248,18 @@ impl Target {
     /// Connections whose threads are still running.
     pub fn connections(&self) -> usize {
         self.conns.lock().unwrap_or_else(|e| e.into_inner()).len()
+    }
+
+    /// Ends a connection's part in a session that several connections may
+    /// share: the leading connection closes the session to new ones; an
+    /// added connection frees its place.
+    pub(crate) fn leave_session(&self, tsih: u16, leading: bool) {
+        let mut sessions = self.sessions.lock().unwrap_or_else(|e| e.into_inner());
+        if leading {
+            sessions.remove(&tsih);
+        } else if let Some(s) = sessions.get_mut(&tsih) {
+            s.connections = s.connections.saturating_sub(1);
+        }
     }
 
     /// A new nonzero target session identifying handle.
