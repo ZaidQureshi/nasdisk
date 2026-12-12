@@ -509,10 +509,29 @@ nfsstat -c >> "$LOG" 2>&1
 burst=
 i=1
 while [ $i -le "$BURSTS" ]; do
+  rm -f "$OUT/burst-end"
   t0=$(now)
-  if tmo 900 dd if=/dev/zero of="$VOL/burst" bs=4m count=$((BURST_MIB / 4)) 2>> "$LOG" \
-    && fullsync "$VOL/burst" 2>> "$LOG"; then
-    t1=$(now)
+  { tmo 900 dd if=/dev/zero of="$VOL/burst" bs=4m count=$((BURST_MIB / 4)) 2>> "$LOG" \
+    && fullsync "$VOL/burst" 2>> "$LOG" && now > "$OUT/burst-end"; } &
+  bp=$!
+  # A burst still going after 4 s: record where every blocked thread of the
+  # machine waits, and what serve's threads do.
+  n=0
+  while kill -0 "$bp" 2> /dev/null && [ $n -lt 40 ]; do
+    sleep 0.1
+    n=$((n + 1))
+  done
+  if kill -0 "$bp" 2> /dev/null; then
+    log "burst $i still going after 4 s: sampling serve and the blocked threads"
+    spindump -notarget 3 -onlyBlocked -o "$OUT/burst-$i.spindump.txt" > /dev/null 2>&1 &
+    sp=$!
+    sample "$SERVE_PID" 3 -mayDie -file "$OUT/burst-$i-serve.sample.txt" > /dev/null 2>&1
+    wait "$sp"
+    awk '/^Process: /{keep = ($0 ~ /nasdisk|diskimage|dd \[|perl|kernel_task/)} keep' \
+      "$OUT/burst-$i.spindump.txt" > "$OUT/burst-$i.blocked.txt" 2> /dev/null
+  fi
+  if wait "$bp"; then
+    t1=$(cat "$OUT/burst-end")
     log "burst $i: $BURST_MIB MiB on stable storage in $(secs "$t0" "$t1") s"
     burst="$burst${burst:+, }$(mibps $((BURST_MIB << 20)) "$t0" "$t1")"
   else

@@ -58,7 +58,8 @@ jobs:
           cd "$RUNNER_TEMP/nfs-e2e" 2> /dev/null || exit 0
           cat summary.md
           cat summary.md >> "$GITHUB_STEP_SUMMARY"
-          for f in log.txt serve-*.log ram-target.log kernel.txt failed-*.txt watchdog.txt; do
+          for f in log.txt serve-*.log ram-target.log kernel.txt failed-*.txt watchdog.txt burst-*.blocked.txt \
+            burst-*-serve.sample.txt; do
             [ -f "$f" ] && { echo "===== $f"; cat "$f"; }
           done
           exit 0
