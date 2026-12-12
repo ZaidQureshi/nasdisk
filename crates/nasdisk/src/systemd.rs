@@ -280,6 +280,15 @@ fn unit_state(unit: &str) -> String {
         .unwrap_or_default()
 }
 
+/// Whether systemd has a job queued or running for the unit.
+fn has_job(unit: &str) -> bool {
+    Command::new("systemctl")
+        .args(["show", "-p", "Job", "--value", unit])
+        .output()
+        .map(|o| String::from_utf8_lossy(&o.stdout).trim().parse::<u32>().is_ok_and(|j| j > 0))
+        .unwrap_or(false)
+}
+
 /// The mount units `service install` wrote for the unit `unit`.
 fn our_mount_units(unit: &str) -> Vec<String> {
     let Ok(dir) = fs::read_dir(UNIT_DIR) else { return Vec::new() };
@@ -509,10 +518,14 @@ fn wait_serving(
             // systemd calls the unit active once serve has told it so.
             if state == "serving" && drive.starts_with("/dev/nbd") && unit_state(unit) == "active" {
                 let states: Vec<String> = mounts.iter().map(|m| unit_state(m)).collect();
-                if let Some(i) = states.iter().position(|s| s == "failed") {
+                // Failed, or its start job ended without mounting (a unit it
+                // needs, such as the mount of a folder above it, failed).
+                if let Some(i) = (0..mounts.len())
+                    .find(|&i| states[i] == "failed" || states[i] == "inactive" && !has_job(&mounts[i]))
+                {
                     return Err(format!(
-                        "the drive is served, but {} failed to mount it (journalctl -u {})",
-                        mounts[i], mounts[i]
+                        "the drive is served, but {m} did not mount it; see systemctl status {m} and journalctl -b -u {m}",
+                        m = mounts[i]
                     ));
                 }
                 if states.iter().all(|s| s == "active") {

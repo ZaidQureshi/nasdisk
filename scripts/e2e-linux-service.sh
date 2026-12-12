@@ -35,7 +35,9 @@ LATE_NAS_SECS=${LATE_NAS_SECS:-100}
 NAME=e2esvc
 CONF=/etc/nasdisk/$NAME.conf
 STATE=/var/lib/nasdisk-e2e
-MNT=/mnt/nasdisk-e2e
+# Not under /mnt: GitHub's runners list a disk for /mnt in fstab that
+# some of them lack, and a mount below it needs that mount.
+MNT=/srv/nasdisk-e2e
 UNIT=nasdisk-$NAME.service
 MOUNT_UNIT=$(systemd-escape --path --suffix=mount "$MNT")
 DEV=/dev/nasdisk/$NAME
@@ -73,7 +75,7 @@ diagnose() {
   for d in /sys/block/nbd*; do
     [ -e "$d/pid" ] && { echo "-- $d: pid $(cat "$d/pid"), backend $(cat "$d/backend" 2> /dev/null)"; udevadm info --query=property "/dev/${d##*/}" | grep -E 'DEVLINKS|SYSTEMD|TAGS|ID_FS_TYPE'; }
   done
-  journalctl --since "$T0" --no-pager -o short-precise _PID=1 + -u "$DEV_UNIT" | grep -vE 'INFO  last [0-9]+ s:' | tail -n 40
+  journalctl --since "$T0" --no-pager -o short-precise _PID=1 | grep -E 'nasdisk|nbd|\.mount|\.device' | tail -n 40
 }
 result() { # result PASS|FAIL step detail
   echo "| $2 | $1 | $3 |" >> "$SUMMARY"

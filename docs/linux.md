@@ -14,10 +14,10 @@ client) is needed, and nothing listens on any network port.
                      └─ built-in iSCSI initiator ── TrueNAS zvol
 ```
 
-> This is the console mode: `nasdisk serve` runs in a terminal (or under
-> your own service manager) until you stop it. A systemd unit that starts
-> the drive at boot and mounts it is coming next. The NAS volume format
-> and the cache are the same as on Windows.
+`nasdisk serve` runs the drive in a terminal until you stop it;
+`nasdisk service install` makes it a systemd service that serves the drive
+from boot and mounts it (step 5). The NAS volume format and the cache are
+the same as on Windows.
 
 ## What you need
 
@@ -94,6 +94,52 @@ sudo mkfs.ext4 /dev/nbd0
 
 Then mount it as any disk: `sudo mount /dev/nbd0 /mnt/data`.
 
+## 5. Run it as a service
+
+Once the drive works, let systemd serve it from boot and mount it. Unmount
+it and stop the console serve first (`sudo nasdisk stop -c FILE`), then:
+
+```
+sudo nasdisk service install -c /etc/nasdisk/data.conf --start --mount /mnt/data
+```
+
+This writes the following, and `sudo nasdisk service uninstall -c FILE`
+removes it all again (the cache and the NAS volume stay as they are):
+
+- `/usr/local/bin/nasdisk`, the program the service runs.
+- `nasdisk-data.service`, which serves the drive from boot.
+- With `--mount DIR`: `mnt-data.mount`, which mounts the drive at DIR once
+  it is served (`--mount-options OPTS` sets the options), and a drop-in
+  that lets this mount wait for the drive for as long as the NAS takes.
+- A udev rule that names the drive `/dev/nasdisk/data`, whatever its
+  `/dev/nbdN` number. Use that name in your own scripts.
+
+The service runs as root and does what its configuration says, so the
+configuration file and its folders must be writable by root only.
+
+What the service does:
+
+- It starts at boot without holding the boot up. While the NAS is away it
+  waits, and `systemctl status nasdisk-data` says why; until the drive is
+  served, `systemctl is-system-running` says `starting`. Its log is in
+  `journalctl -u nasdisk-data`.
+- If serve crashes, systemd starts it again within seconds and it takes
+  the device back: the mount stays, and programs only see a pause. A
+  watchdog ends a serve that hangs for a minute, and the same happens.
+- `sudo nasdisk stop -c FILE` stops it, and is refused while the drive is
+  mounted or open. A plain `systemctl stop nasdisk-data` is refused
+  outright, so that nobody pulls the drive by accident.
+  `sudo nasdisk service start -c FILE` starts it again, with its mount.
+- At shutdown, systemd unmounts the drive, then stops the service. If
+  something still holds the drive then, serve has its file system write
+  everything it holds into the cache before it lets the drive go. Nothing
+  written is lost; the file system replays its journal at the next mount.
+- To upgrade, run `sudo nasdisk service install -c FILE` with the new
+  program, then `sudo nasdisk service restart -c FILE`: the new program
+  takes the drive over without an unmount.
+- serve locks its memory and tells the kernel that it writes a disk for
+  it, so that a machine short of memory can still write to the drive.
+
 ## Everyday use
 
 - `nasdisk status -c FILE` shows what serve is doing: the device, where it
@@ -106,7 +152,7 @@ Then mount it as any disk: `sudo mount /dev/nbd0 /mnt/data`.
   back to the NAS, so the volume no longer depends on this cache.
 - If serve crashes or is killed, the drive stays mounted: the kernel holds
   its requests for up to two minutes, and the next `nasdisk serve` takes
-  the device back where it was.
+  the device back where it was (the service does this by itself).
 - If the NAS goes away, writes keep going into the SSD's write log while
   it has room, and reads the cache cannot answer wait for the NAS. After
   `nas_fail_fast` seconds (default 120) they fail with an I/O error.
@@ -128,3 +174,10 @@ privileged Docker container that builds nasdisk itself, for a machine on
 which nothing should be installed; the machine needs Docker and an nbd
 module for its kernel. The container has its own network, so the NAS
 outage it causes never touches the machine's firewall.
+
+`scripts/e2e-linux-service.sh` tests the service: install and mount, the
+refused stops, a crash, a restart in place, the watchdog, a shutdown with
+a file open on the drive, a start while the NAS is away for longer than
+systemd waits for a device, detach and uninstall. It installs into `/etc`
+and `/usr/local/bin` and removes everything at the end, so run it only on
+a machine that may be changed freely (CI does).
