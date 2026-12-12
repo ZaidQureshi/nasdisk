@@ -770,11 +770,55 @@ pub(crate) fn may_start_and_stop(service: &str) -> bool {
 /// permissions (its DACL), keeping everything already there. Returns
 /// whether anything changed.
 pub(crate) fn allow_start_and_stop(service: &str, sid: &str) -> Result<bool, String> {
+    if !crate::setup::is_sid(sid) {
+        return Err(format!("{sid:?} is not an account's SID"));
+    }
+    let written = written_as(sid).map_err(|e| format!("cannot read the SID {sid}: {e}"))?;
     let s = open_by_name(service, READ_CONTROL | WRITE_DAC)?;
     let current = dacl_of(&s).map_err(|e| format!("cannot read the permissions of {service}: {e}"))?;
-    let Some(new) = crate::setup::dacl_with_user(&current, sid)? else { return Ok(false) };
-    set_dacl(&s, &new).map_err(|e| format!("cannot change the permissions of {service}: {e}"))?;
+    let Some(new) = crate::setup::dacl_with_user(&current, sid, &written)? else { return Ok(false) };
+    let sd = Sd::from_sddl(&new).map_err(|e| format!("cannot make the permissions {new:?}: {e}"))?;
+    // SAFETY: a handle with WRITE_DAC and a valid descriptor.
+    if unsafe { SetServiceObjectSecurity(s.0, DACL_SECURITY_INFORMATION, sd.0) } == 0 {
+        return Err(format!("cannot change the permissions of {service}: {}", io::Error::last_os_error()));
+    }
     Ok(true)
+}
+
+/// How Windows writes the account `sid` (a checked SID) in permissions:
+/// the SID itself, or a short name for some accounts, such as `LA` for
+/// this computer's own Administrator account.
+fn written_as(sid: &str) -> io::Result<String> {
+    let sd = Sd::from_sddl(&format!("D:(A;;GA;;;{sid})"))?;
+    let text = dacl_text(sd.0)?;
+    Ok(text.strip_prefix("D:(A;;GA;;;").and_then(|t| t.strip_suffix(')')).unwrap_or(sid).to_string())
+}
+
+/// A security descriptor made from SDDL; freed with LocalFree, as the call
+/// that makes it requires.
+struct Sd(*mut c_void);
+
+impl Sd {
+    fn from_sddl(sddl: &str) -> io::Result<Sd> {
+        let text = wide(sddl);
+        let mut sd = null_mut();
+        // SAFETY: a NUL-terminated string; the descriptor is kept in `Sd`.
+        if unsafe {
+            ConvertStringSecurityDescriptorToSecurityDescriptorW(text.as_ptr(), SDDL_REVISION_1, &mut sd, null_mut())
+        } == 0
+        {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(Sd(sd))
+    }
+}
+
+impl Drop for Sd {
+    fn drop(&mut self) {
+        // SAFETY: from ConvertStringSecurityDescriptorToSecurityDescriptorW,
+        // freed once.
+        unsafe { LocalFree(self.0) };
+    }
 }
 
 /// The service's DACL in SDDL (`D:(A;;...;;;SY)...`).
@@ -794,12 +838,17 @@ fn dacl_of(s: &Sc) -> io::Result<String> {
     {
         return Err(io::Error::last_os_error());
     }
+    dacl_text(buf.as_ptr().cast())
+}
+
+/// A security descriptor's DACL in SDDL.
+fn dacl_text(sd: *const c_void) -> io::Result<String> {
     let mut text = null_mut();
-    // SAFETY: a valid self-relative security descriptor; the string is
-    // freed below with LocalFree, as the call requires.
+    // SAFETY: `sd` is a valid security descriptor; the string is freed
+    // below with LocalFree, as the call requires.
     if unsafe {
         ConvertSecurityDescriptorToStringSecurityDescriptorW(
-            buf.as_ptr().cast(),
+            sd,
             SDDL_REVISION_1,
             DACL_SECURITY_INFORMATION,
             &mut text,
@@ -813,29 +862,6 @@ fn dacl_of(s: &Sc) -> io::Result<String> {
     let sddl = unsafe { from_wide(text) };
     unsafe { LocalFree(text.cast()) };
     Ok(sddl)
-}
-
-/// Sets the service's DACL from SDDL.
-fn set_dacl(s: &Sc, sddl: &str) -> io::Result<()> {
-    let text = wide(sddl);
-    let mut sd = null_mut();
-    // SAFETY: a NUL-terminated string; the descriptor is freed below with
-    // LocalFree, as the call requires.
-    if unsafe {
-        ConvertStringSecurityDescriptorToSecurityDescriptorW(text.as_ptr(), SDDL_REVISION_1, &mut sd, null_mut())
-    } == 0
-    {
-        return Err(io::Error::last_os_error());
-    }
-    // SAFETY: a handle with WRITE_DAC and a valid descriptor.
-    let ok = unsafe { SetServiceObjectSecurity(s.0, DACL_SECURITY_INFORMATION, sd) };
-    let err = io::Error::last_os_error();
-    // SAFETY: from ConvertStringSecurityDescriptorToSecurityDescriptorW.
-    unsafe { LocalFree(sd) };
-    if ok == 0 {
-        return Err(err);
-    }
-    Ok(())
 }
 
 /// Sends a control to a service handle opened with

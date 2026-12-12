@@ -1,7 +1,9 @@
 //! `setup` and `remove`: a drive made, or taken away, in one run of nasdisk
-//! with administrator rights; `mount` and `unmount`, which need none for
-//! the account that set the drive up; and `allow-mount`, which lets the
-//! account that asks mount and unmount a drive without them. The nasdisk
+//! with administrator rights; `resize-cache`, which gives a drive a new
+//! cache of another size or on another disk; `mount` and `unmount`, which
+//! need none for the account that set the drive up; and `allow-mount`,
+//! which lets the account that asks mount and unmount a drive without
+//! them. The nasdisk
 //! app runs them through User Account Control with `--pipe NAME` (the
 //! request in, progress out, over a pipe the app made), or, where no
 //! administrator rights are needed, with the request on standard input, as
@@ -70,6 +72,54 @@ pub(crate) struct NameRequest {
     pub name: String,
 }
 
+/// What `resize-cache` is asked to do: a new, empty cache of this size.
+#[derive(Debug, PartialEq)]
+pub(crate) struct ResizeRequest {
+    pub name: String,
+    pub cache_size: u64,
+    /// The new write log's size; `None` keeps the one it has.
+    pub log_size: Option<u64>,
+    /// The local file system the new cache goes on; `None` keeps it where
+    /// it is.
+    pub cache_dir: Option<PathBuf>,
+}
+
+/// A write log size `cache-create` takes for a cache of `cache_size`.
+fn check_log(log_size: u64, cache_size: u64) -> Result<(), String> {
+    if log_size != 0 && (log_size < MIN_LOG || log_size > cache_size / 2 || log_size % (1 << 20) != 0) {
+        return Err("log_size must be 0 (write-through), or whole MiB from 64M to half of cache_size".into());
+    }
+    Ok(())
+}
+
+/// A settings file's text with `changes` made: each key's first line
+/// becomes `key = value` and its later lines go; a key it lacks is added at
+/// the end. Every other line stays as it is.
+#[cfg_attr(not(windows), allow(dead_code))]
+pub(crate) fn set_settings(text: &str, changes: &[(&str, String)]) -> String {
+    let mut out = String::new();
+    let mut done = vec![false; changes.len()];
+    for line in text.lines() {
+        let setting = line.split('#').next().unwrap_or("");
+        let key = setting.split_once('=').map(|(k, _)| k.trim());
+        if let Some(i) = key.and_then(|k| changes.iter().position(|(c, _)| *c == k)) {
+            if !done[i] {
+                done[i] = true;
+                out += &format!("{} = {}\n", changes[i].0, changes[i].1);
+            }
+            continue;
+        }
+        out += line;
+        out.push('\n');
+    }
+    for ((k, v), done) in changes.iter().zip(done) {
+        if !done {
+            out += &format!("{k} = {v}\n");
+        }
+    }
+    out
+}
+
 /// What an account gets on a drive's service to mount and unmount the
 /// drive without administrator rights: start the service, send it
 /// nasdisk's own stop and detach requests, and look at it (SDDL rights:
@@ -79,20 +129,21 @@ const MOUNT_RIGHTS: &str = "CCLCSWRPLOCRRC";
 
 /// A service's permissions (its DACL, in SDDL) with an entry that lets the
 /// account `sid` mount and unmount the drive added at the end; `None` if
-/// they have that entry already. Every entry already there is kept.
+/// they have that entry already. Windows writes some accounts back by a
+/// short name (`LA` for the computer's own Administrator account):
+/// `written` is how it writes `sid`. Every entry already there is kept.
 #[cfg_attr(not(windows), allow(dead_code))]
-pub(crate) fn dacl_with_user(dacl: &str, sid: &str) -> Result<Option<String>, String> {
+pub(crate) fn dacl_with_user(dacl: &str, sid: &str, written: &str) -> Result<Option<String>, String> {
     if !is_sid(sid) {
         return Err(format!("{sid:?} is not an account's SID"));
     }
     if !dacl.starts_with("D:") || dacl.contains("NO_ACCESS_CONTROL") {
         return Err(format!("the service's permissions are not what nasdisk expects: {dacl:?}"));
     }
-    let entry = format!("(A;;{MOUNT_RIGHTS};;;{sid})");
-    if dacl.contains(&entry) {
+    if [sid, written].iter().any(|s| dacl.contains(&format!("(A;;{MOUNT_RIGHTS};;;{s})"))) {
         return Ok(None);
     }
-    Ok(Some(format!("{dacl}{entry}")))
+    Ok(Some(format!("{dacl}(A;;{MOUNT_RIGHTS};;;{sid})")))
 }
 
 /// A SID in its string form: `S-1-` and numbers between dashes.
@@ -198,9 +249,7 @@ impl SetupRequest {
         if cache_size < MIN_CACHE {
             return Err("cache_size must be at least 1G".into());
         }
-        if log_size != 0 && (log_size < MIN_LOG || log_size > cache_size / 2 || log_size % (1 << 20) != 0) {
-            return Err("log_size must be 0 (write-through), or whole MiB from 64M to half of cache_size".into());
-        }
+        check_log(log_size, cache_size)?;
         if label.chars().count() > 32 || label.chars().any(|c| c.is_control() || "\"\\/*?<>|".contains(c)) {
             return Err("label must be at most 32 characters, without \" \\ / * ? < > |".into());
         }
@@ -255,6 +304,29 @@ impl NameRequest {
             return Err(format!("the request has an unknown key {k:?}"));
         }
         Ok(NameRequest { name })
+    }
+}
+
+impl ResizeRequest {
+    pub(crate) fn parse(text: &str) -> Result<ResizeRequest, String> {
+        let mut m = pairs(text)?;
+        let name = drive_name(&m.remove("name").ok_or("the request has no name")?)?;
+        let cache_size = parse_size(&m.remove("cache_size").ok_or("the request has no cache_size")?)?;
+        let log_size = m.remove("log_size").map(|v| parse_size(&v)).transpose()?;
+        let cache_dir = m.remove("cache_dir").map(PathBuf::from);
+        if let Some(k) = m.keys().next() {
+            return Err(format!("the request has an unknown key {k:?}"));
+        }
+        if cache_size < MIN_CACHE {
+            return Err("cache_size must be at least 1G".into());
+        }
+        if let Some(l) = log_size {
+            check_log(l, cache_size)?;
+        }
+        if cache_dir.as_ref().is_some_and(|d| !d.is_absolute()) {
+            return Err("cache_dir must be a full path".into());
+        }
+        Ok(ResizeRequest { name, cache_size, log_size, cache_dir })
     }
 }
 
@@ -326,6 +398,13 @@ pub fn remove(args: &[String]) -> Result<(), String> {
     finish(RemoveRequest::parse(&text).and_then(|r| imp::remove(&r)))
 }
 
+/// `nasdisk resize-cache`: writes everything back, then gives the drive a
+/// new, empty cache of the size asked, where asked.
+pub fn resize_cache(args: &[String]) -> Result<(), String> {
+    let text = read_request(args)?;
+    finish(ResizeRequest::parse(&text).and_then(|r| imp::resize_cache(&r)))
+}
+
 /// `nasdisk mount`: starts the drive's service, which mounts it.
 pub fn mount(args: &[String]) -> Result<(), String> {
     let text = read_request(args)?;
@@ -370,6 +449,10 @@ mod imp {
     }
 
     pub(super) fn allow_mount(_: &NameRequest) -> Result<String, String> {
+        Err(LATER.into())
+    }
+
+    pub(super) fn resize_cache(_: &ResizeRequest) -> Result<String, String> {
         Err(LATER.into())
     }
 }
@@ -1005,6 +1088,147 @@ if ([string]$p.DriveLetter -ne $env:NASDISK_LETTER) { Set-Partition -InputObject
         allow(&i.service, &conf, &sid)?;
         Ok(format!("this account can mount and unmount the drive {} without administrator rights", r.name))
     }
+
+    fn same_root(a: &str, b: &str) -> bool {
+        a.trim_end_matches('\\').eq_ignore_ascii_case(b.trim_end_matches('\\'))
+    }
+
+    /// The local file system a path is on: the one whose root is the
+    /// longest start of it.
+    fn disk_of<'a>(disks: &'a [crate::localdisks::LocalDisk], path: &Path) -> Option<&'a crate::localdisks::LocalDisk> {
+        let p = path.to_string_lossy().to_ascii_lowercase();
+        disks
+            .iter()
+            .filter(|d| {
+                let root = d.root.trim_end_matches('\\').to_ascii_lowercase();
+                p.strip_prefix(&root).is_some_and(|rest| rest.starts_with('\\'))
+            })
+            .max_by_key(|d| d.root.len())
+    }
+
+    pub(super) fn resize_cache(r: &ResizeRequest) -> Result<String, String> {
+        step("Checking the request");
+        let (i, conf) = find(&r.name)?;
+        let old_text = std::fs::read_to_string(&conf).map_err(|e| format!("cannot read {}: {e}", conf.display()))?;
+        let cfg = Config::parse(&old_text, &conf)?;
+        let meta = std::fs::metadata(&cfg.cache_path)
+            .map_err(|e| format!("cannot look at the cache {}: {e}", cfg.cache_path.display()))?;
+        if !meta.is_file() {
+            return Err(format!(
+                "the cache {} is not a file; a cache on a partition of its own is resized by hand",
+                cfg.cache_path.display()
+            ));
+        }
+        let old_size = meta.len();
+        let disks = crate::localdisks::list();
+        let here = disk_of(&disks, &cfg.cache_path).ok_or_else(|| {
+            format!("the cache {} is not on one of this computer's own disks", cfg.cache_path.display())
+        })?;
+        let disk = match &r.cache_dir {
+            None => here,
+            Some(dir) => {
+                let want = dir.to_string_lossy();
+                disks
+                    .iter()
+                    .find(|d| same_root(&d.root, &want))
+                    .ok_or_else(|| format!("{want} is not one of this computer's own disks"))?
+            }
+        };
+        if let Some(why) = disk.unsuitable() {
+            return Err(format!("{} cannot hold the cache: {why}", disk.root));
+        }
+        let same_disk = same_root(&disk.root, &here.root);
+        let new_path = if same_disk {
+            cfg.cache_path.clone()
+        } else {
+            cache_folder(&disk.root).join(format!("{}-cache.bin", cfg.name))
+        };
+        if !same_disk && new_path.exists() {
+            return Err(format!("{} exists already", new_path.display()));
+        }
+        let room = disk.free + if same_disk { old_size } else { 0 };
+        if room < r.cache_size + (1 << 30) {
+            return Err(format!(
+                "{} has room for a cache of at most {}",
+                disk.root,
+                fmt_size(room.saturating_sub(1 << 30))
+            ));
+        }
+        let log_size = r.log_size.unwrap_or(cfg.log_size);
+        check_log(log_size, r.cache_size)?;
+        if same_disk && r.cache_size == old_size && log_size == cfg.log_size {
+            return Err(format!("the cache is {} with this write log already", fmt_size(old_size)));
+        }
+        let new_text = set_settings(
+            &old_text,
+            &[
+                ("cache_path", new_path.display().to_string()),
+                ("cache_size", r.cache_size.to_string()),
+                ("log_size", log_size.to_string()),
+            ],
+        );
+        let new_cfg = Config::parse(&new_text, &conf).map_err(|e| format!("the new settings are not valid: {e}"))?;
+        if new_cfg.cache_path != new_path {
+            return Err("the cache's path cannot be named in the settings (a # in a folder's name?)".into());
+        }
+        let args = |cmd: &[&str]| -> Vec<String> {
+            cmd.iter().map(|s| s.to_string()).chain(["-c".to_string(), conf.display().to_string()]).collect()
+        };
+
+        let mounted = i.state == "running";
+        if !mounted {
+            step("Starting the drive, to write everything back");
+            crate::service::command(&args(&["start"]))?;
+        }
+        step("Writing everything back to the NAS and releasing the volume");
+        crate::service::detach(&args(&[]))?;
+
+        step(&format!("Making a new {} cache on {}", fmt_size(r.cache_size), disk.root));
+        if !same_disk {
+            private_dir(new_path.parent().unwrap_or(Path::new(&disk.root)))?;
+        }
+        // Rewritten in place, so that it keeps its permissions.
+        std::fs::write(&conf, &new_text).map_err(|e| format!("cannot write {}: {e}", conf.display()))?;
+        if let Err(e) = crate::admin::cache_create(&args(&["--replace"])) {
+            println!("Could not make the new cache: {e}");
+            step("Putting the old settings back");
+            if let Err(e) = std::fs::write(&conf, &old_text) {
+                println!("Could not write {}: {e}", conf.display());
+            }
+            if !same_disk {
+                let _ = std::fs::remove_file(&new_path);
+            }
+            // Everything is on the NAS: an empty cache of the old size
+            // will do where the old one is gone.
+            if !cfg.cache_path.exists() {
+                if let Err(e) = crate::admin::cache_create(&args(&[])) {
+                    println!("Could not make a cache of the old size either: {e}");
+                }
+            }
+            if mounted {
+                if let Err(e) = crate::service::command(&args(&["start"])) {
+                    println!("Could not mount the drive again: {e}");
+                }
+            }
+            return Err(format!("cannot make the new cache: {e}"));
+        }
+        if !same_disk {
+            match std::fs::remove_file(&cfg.cache_path) {
+                Ok(()) => println!("Deleted the old cache {}.", cfg.cache_path.display()),
+                Err(e) => println!("Could not delete the old cache {}: {e}", cfg.cache_path.display()),
+            }
+        }
+        if mounted {
+            step("Mounting the drive again");
+            crate::service::command(&args(&["start"]))?;
+        }
+        Ok(format!(
+            "the cache of {} is now {} on {}, empty: it fills again as the drive is used",
+            r.name,
+            fmt_size(r.cache_size),
+            disk.root.trim_end_matches('\\')
+        ))
+    }
 }
 
 #[cfg(test)]
@@ -1113,25 +1337,74 @@ name = ignored after end
     }
 
     #[test]
+    fn resize_requests() {
+        let r = ResizeRequest::parse("name = Games\ncache_size = 300G\nend\n").unwrap();
+        assert_eq!(r, ResizeRequest { name: "games".into(), cache_size: 300 << 30, log_size: None, cache_dir: None });
+        let r = ResizeRequest::parse(&windows_mount("name = games\ncache_size = 2G\nlog_size = 0\ncache_dir = /\n"))
+            .unwrap();
+        assert_eq!((r.log_size, r.cache_dir.is_some()), (Some(0), true));
+        for (bad, why) in [
+            ("cache_size = 2G", "no name"),
+            ("name = games", "no cache_size"),
+            ("name = games\ncache_size = 512M", "at least 1G"),
+            ("name = games\ncache_size = 2G\nlog_size = 2G", "half of cache_size"),
+            ("name = games\ncache_size = 2G\ncache_dir = nasdisk", "full path"),
+            ("name = games\ncache_size = 2G\nformat = yes", "unknown key"),
+        ] {
+            assert!(ResizeRequest::parse(bad).unwrap_err().contains(why), "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn settings_are_changed_in_place() {
+        let text = "# games\r\nname = games\r\ncache_path = C:\\old\\games.bin   # the SSD\r\ncache_size=48G\r\n\
+                    cache_size = 50G\r\nlisten = 127.0.0.1:3261\r\n";
+        let changed = set_settings(
+            text,
+            &[
+                ("cache_path", r"D:\nasdisk\games-cache.bin".into()),
+                ("cache_size", "300G".into()),
+                ("log_size", "8G".into()),
+            ],
+        );
+        assert_eq!(
+            changed,
+            "# games\nname = games\ncache_path = D:\\nasdisk\\games-cache.bin\ncache_size = 300G\nlisten = \
+             127.0.0.1:3261\nlog_size = 8G\n"
+        );
+        // A key in a comment is not a setting.
+        assert_eq!(
+            set_settings("# cache_size = 1G\n", &[("cache_size", "2G".into())]),
+            "# cache_size = 1G\ncache_size = 2G\n"
+        );
+    }
+
+    #[test]
     fn service_permissions_gain_an_entry_for_the_account() {
         // What sc sdshow shows for a new service on Windows 11.
         let default = "D:(A;;CCLCSWRPWPDTLOCRRC;;;SY)(A;;CCDCLCSWRPWPDTLOCRSDRCWDWO;;;BA)(A;;CCLCSWLOCRRC;;;IU)\
                        (A;;CCLCSWLOCRRC;;;SU)";
         let sid = "S-1-5-21-1004336348-1177238915-682003330-1001";
-        let with = dacl_with_user(default, sid).unwrap().unwrap();
+        let with = dacl_with_user(default, sid, sid).unwrap().unwrap();
         assert_eq!(with, format!("{default}(A;;CCLCSWRPLOCRRC;;;{sid})"));
         // Once is enough; another account gets its own entry.
-        assert_eq!(dacl_with_user(&with, sid).unwrap(), None);
+        assert_eq!(dacl_with_user(&with, sid, sid).unwrap(), None);
         let other = "S-1-5-21-1004336348-1177238915-682003330-1002";
-        assert!(dacl_with_user(&with, other)
+        assert!(dacl_with_user(&with, other, other)
             .unwrap()
             .unwrap()
             .ends_with(&format!(";;;{sid})(A;;CCLCSWRPLOCRRC;;;{other})")));
+        // Windows writes the computer's own Administrator account back as
+        // LA: that entry is the same one.
+        let admin = "S-1-5-21-1004336348-1177238915-682003330-500";
+        let shown = format!("{default}(A;;CCLCSWRPLOCRRC;;;LA)");
+        assert_eq!(dacl_with_user(&shown, admin, "LA").unwrap(), None);
+        assert!(dacl_with_user(&shown, sid, sid).unwrap().is_some());
         // Nothing but a SID goes into the permissions.
         for bad in ["", "BA", "S-1-5-21-1)(A;;GA;;;WD", "S-1-", "S-1-5--1", "s-1-5-18"] {
-            assert!(dacl_with_user(default, bad).is_err(), "{bad:?}");
+            assert!(dacl_with_user(default, bad, bad).is_err(), "{bad:?}");
         }
-        assert!(dacl_with_user("D:NO_ACCESS_CONTROL", sid).is_err());
-        assert!(dacl_with_user("O:BAG:SY", sid).is_err());
+        assert!(dacl_with_user("D:NO_ACCESS_CONTROL", sid, sid).is_err());
+        assert!(dacl_with_user("O:BAG:SY", sid, sid).is_err());
     }
 }

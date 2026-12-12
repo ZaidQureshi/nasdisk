@@ -97,9 +97,11 @@ function Get-Drives {
     ((Invoke-Nasdisk 'drives' @('drives', '--json')).Out | ConvertFrom-Json).drives
 }
 
-# Runs a command line as this account without its administrator rights, as
-# UAC's filtered token has it: the Administrators group for deny only, no
-# privileges but bypass traverse checking, medium integrity.
+# Runs a program as this account without its administrator rights, as UAC's
+# filtered token has it: the Administrators group for deny only, no
+# privileges but bypass traverse checking, the account as the owner of what
+# it makes, medium integrity. Standard input and output are files; the
+# program gets no console.
 Add-Type -TypeDefinition @'
 using System;
 using System.ComponentModel;
@@ -109,6 +111,9 @@ using System.Text;
 public static class StandardUser {
     [StructLayout(LayoutKind.Sequential)]
     struct SidAndAttributes { public IntPtr Sid; public uint Attributes; }
+
+    [StructLayout(LayoutKind.Sequential)]
+    struct SecurityAttributes { public int nLength; public IntPtr lpSecurityDescriptor; public int bInheritHandle; }
 
     [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
     struct StartupInfo {
@@ -124,52 +129,103 @@ public static class StandardUser {
 
     [DllImport("kernel32.dll")] static extern IntPtr GetCurrentProcess();
     [DllImport("kernel32.dll", SetLastError = true)] static extern bool CloseHandle(IntPtr h);
+    [DllImport("kernel32.dll")] static extern IntPtr LocalFree(IntPtr mem);
+    [DllImport("kernel32.dll", SetLastError = true, CharSet = CharSet.Unicode)] static extern IntPtr CreateFileW(string name,
+        uint access, uint share, ref SecurityAttributes security, uint disposition, uint flags, IntPtr template);
     [DllImport("kernel32.dll", SetLastError = true)] static extern uint WaitForSingleObject(IntPtr h, uint ms);
     [DllImport("kernel32.dll", SetLastError = true)] static extern bool GetExitCodeProcess(IntPtr h, out uint code);
     [DllImport("kernel32.dll", SetLastError = true)] static extern bool TerminateProcess(IntPtr h, uint code);
     [DllImport("advapi32.dll", SetLastError = true)] static extern bool OpenProcessToken(IntPtr process, uint access, out IntPtr token);
     [DllImport("advapi32.dll", SetLastError = true, CharSet = CharSet.Unicode)] static extern bool ConvertStringSidToSid(string sid, out IntPtr psid);
+    [DllImport("advapi32.dll", SetLastError = true, CharSet = CharSet.Unicode)] static extern bool ConvertStringSecurityDescriptorToSecurityDescriptorW(
+        string sddl, uint revision, out IntPtr sd, IntPtr size);
+    [DllImport("advapi32.dll", SetLastError = true)] static extern bool GetSecurityDescriptorDacl(IntPtr sd, out bool present,
+        out IntPtr dacl, out bool defaulted);
     [DllImport("advapi32.dll")] static extern int GetLengthSid(IntPtr sid);
     [DllImport("advapi32.dll", SetLastError = true)] static extern bool CreateRestrictedToken(IntPtr existing, uint flags,
         uint disableCount, SidAndAttributes[] disable, uint deleteCount, IntPtr deletePrivileges, uint restrictCount,
         IntPtr restrict, out IntPtr newToken);
     [DllImport("advapi32.dll", SetLastError = true)] static extern bool SetTokenInformation(IntPtr token, int infoClass,
         ref SidAndAttributes info, int length);
+    // For TOKEN_OWNER and TOKEN_DEFAULT_DACL: each holds one pointer.
+    [DllImport("advapi32.dll", SetLastError = true, EntryPoint = "SetTokenInformation")] static extern bool SetTokenPointer(
+        IntPtr token, int infoClass, ref IntPtr info, int length);
     [DllImport("advapi32.dll", SetLastError = true, CharSet = CharSet.Unicode)] static extern bool CreateProcessAsUser(
         IntPtr token, string application, StringBuilder commandLine, IntPtr processAttributes, IntPtr threadAttributes,
         bool inherit, uint flags, IntPtr environment, string directory, ref StartupInfo startup, out ProcessInformation info);
 
-    public static int Run(string commandLine, int timeoutMs) {
-        IntPtr token, restricted, admins, medium;
+    static IntPtr Sid(string text) {
+        IntPtr sid;
+        if (!ConvertStringSidToSid(text, out sid)) throw new Win32Exception();
+        return sid;
+    }
+
+    // Runs `program` with `arguments` as the account `sid` (this process's
+    // own account) without its administrator rights; returns its exit code.
+    public static int Run(string sid, string program, string arguments, string inputPath, string outputPath, int timeoutMs) {
+        IntPtr token, restricted, sd = IntPtr.Zero, input = new IntPtr(-1), output = new IntPtr(-1);
+        IntPtr admins = Sid("S-1-5-32-544"), user = Sid(sid), medium = Sid("S-1-16-8192");
         // TOKEN_ASSIGN_PRIMARY | TOKEN_DUPLICATE | TOKEN_QUERY | TOKEN_ADJUST_DEFAULT
         if (!OpenProcessToken(GetCurrentProcess(), 0x1 | 0x2 | 0x8 | 0x80, out token)) throw new Win32Exception();
-        if (!ConvertStringSidToSid("S-1-5-32-544", out admins)) throw new Win32Exception();
-        var disable = new[] { new SidAndAttributes { Sid = admins, Attributes = 0 } };
-        // DISABLE_MAX_PRIVILEGE
-        if (!CreateRestrictedToken(token, 0x1, 1, disable, 0, IntPtr.Zero, 0, IntPtr.Zero, out restricted)) throw new Win32Exception();
-        if (!ConvertStringSidToSid("S-1-16-8192", out medium)) throw new Win32Exception();
-        // TOKEN_MANDATORY_LABEL (a SID_AND_ATTRIBUTES) with SE_GROUP_INTEGRITY, for TokenIntegrityLevel.
-        var label = new SidAndAttributes { Sid = medium, Attributes = 0x20 };
-        if (!SetTokenInformation(restricted, 25, ref label, Marshal.SizeOf(label) + GetLengthSid(medium))) throw new Win32Exception();
-        var si = new StartupInfo();
-        si.cb = Marshal.SizeOf(si);
-        ProcessInformation pi;
-        // CREATE_NO_WINDOW
-        if (!CreateProcessAsUser(restricted, null, new StringBuilder(commandLine), IntPtr.Zero, IntPtr.Zero, false,
-                0x08000000, IntPtr.Zero, null, ref si, out pi)) throw new Win32Exception();
+        var pi = new ProcessInformation();
         try {
-            if (WaitForSingleObject(pi.hProcess, (uint)timeoutMs) != 0) {
-                TerminateProcess(pi.hProcess, 1);
-                throw new TimeoutException(commandLine);
+            var disable = new[] { new SidAndAttributes { Sid = admins, Attributes = 0 } };
+            // DISABLE_MAX_PRIVILEGE
+            if (!CreateRestrictedToken(token, 0x1, 1, disable, 0, IntPtr.Zero, 0, IntPtr.Zero, out restricted)) throw new Win32Exception();
+            try {
+                // An administrator's token makes the Administrators group the
+                // owner of what the program makes, and gives only that group
+                // and SYSTEM access to it (the default DACL). With the group
+                // for deny only, the program could not use its own process
+                // (it fails to start, STATUS_DLL_INIT_FAILED). UAC's filtered
+                // token gives both to the account: so does this one.
+                if (!SetTokenPointer(restricted, 4, ref user, IntPtr.Size)) throw new Win32Exception();
+                if (!ConvertStringSecurityDescriptorToSecurityDescriptorW("D:(A;;GA;;;" + sid + ")(A;;GA;;;SY)", 1, out sd, IntPtr.Zero))
+                    throw new Win32Exception();
+                bool present, defaulted;
+                IntPtr dacl;
+                if (!GetSecurityDescriptorDacl(sd, out present, out dacl, out defaulted)) throw new Win32Exception();
+                if (!SetTokenPointer(restricted, 6, ref dacl, IntPtr.Size)) throw new Win32Exception();
+                // TOKEN_MANDATORY_LABEL (a SID_AND_ATTRIBUTES) with SE_GROUP_INTEGRITY, for TokenIntegrityLevel.
+                var label = new SidAndAttributes { Sid = medium, Attributes = 0x20 };
+                if (!SetTokenInformation(restricted, 25, ref label, Marshal.SizeOf(label) + GetLengthSid(medium))) throw new Win32Exception();
+
+                var inherit = new SecurityAttributes { nLength = Marshal.SizeOf(typeof(SecurityAttributes)), bInheritHandle = 1 };
+                // GENERIC_READ, FILE_SHARE_READ, OPEN_EXISTING
+                input = CreateFileW(inputPath, 0x80000000, 1, ref inherit, 3, 0, IntPtr.Zero);
+                if (input == new IntPtr(-1)) throw new Win32Exception();
+                // GENERIC_WRITE, FILE_SHARE_READ, CREATE_ALWAYS
+                output = CreateFileW(outputPath, 0x40000000, 1, ref inherit, 2, 0, IntPtr.Zero);
+                if (output == new IntPtr(-1)) throw new Win32Exception();
+                var si = new StartupInfo();
+                si.cb = Marshal.SizeOf(si);
+                si.dwFlags = 0x100;  // STARTF_USESTDHANDLES
+                si.hStdInput = input;
+                si.hStdOutput = output;
+                si.hStdError = output;
+                // DETACHED_PROCESS: no console.
+                if (!CreateProcessAsUser(restricted, program, new StringBuilder("\"" + program + "\" " + arguments), IntPtr.Zero,
+                        IntPtr.Zero, true, 0x8, IntPtr.Zero, null, ref si, out pi)) throw new Win32Exception();
+                if (WaitForSingleObject(pi.hProcess, (uint)timeoutMs) != 0) {
+                    TerminateProcess(pi.hProcess, 1);
+                    throw new TimeoutException(program + " " + arguments);
+                }
+                uint code;
+                if (!GetExitCodeProcess(pi.hProcess, out code)) throw new Win32Exception();
+                return (int)code;
+            } finally {
+                CloseHandle(restricted);
             }
-            uint code;
-            GetExitCodeProcess(pi.hProcess, out code);
-            return (int)code;
         } finally {
-            CloseHandle(pi.hProcess);
-            CloseHandle(pi.hThread);
-            CloseHandle(restricted);
+            if (pi.hProcess != IntPtr.Zero) CloseHandle(pi.hProcess);
+            if (pi.hThread != IntPtr.Zero) CloseHandle(pi.hThread);
+            if (input != new IntPtr(-1)) CloseHandle(input);
+            if (output != new IntPtr(-1)) CloseHandle(output);
             CloseHandle(token);
+            if (sd != IntPtr.Zero) LocalFree(sd);
+            LocalFree(admins);
+            LocalFree(user);
+            LocalFree(medium);
         }
     }
 }
@@ -182,8 +238,7 @@ function Invoke-AsStandardUser([string] $Name, [string[]] $Arguments, [string] $
     $base = Join-Path $StdDir ('{0:d2}-{1}' -f $script:Runs, $Name)
     Set-Content -Path "$base.in" -Value $InputText -NoNewline
     $installed = Join-Path $env:ProgramFiles 'nasdisk\nasdisk.exe'
-    $line = "`"$env:ComSpec`" /d /s /c `"`"$installed`" $($Arguments -join ' ') < `"$base.in`" > `"$base.out`" 2>&1`""
-    $code = [StandardUser]::Run($line, 300000)
+    $code = [StandardUser]::Run($Sid, $installed, ($Arguments -join ' '), "$base.in", "$base.out", 300000)
     $text = [string](Get-Content "$base.out" -Raw -ErrorAction SilentlyContinue)
     "> nasdisk $($Arguments -join ' '), without administrator rights (exit $code)`n$text" |
         Set-Content (Join-Path $Out ('{0:d2}-{1}.txt' -f $script:Runs, $Name))
@@ -232,12 +287,17 @@ $NasSecret = 'E2eNasSecret42'
 $NasSecretFile = Join-Path $Out 'nas-secret.txt'
 $NasSecret | Set-Content -Path $NasSecretFile -NoNewline
 $nas = $null
-# This account, and a folder it can use without its administrator rights.
+# This account, and the entry that lets it mount and unmount a drive in the
+# service's permissions, as sc sdshow writes it: Windows writes some
+# accounts by a short name, such as LA for the computer's own Administrator
+# account (a CI runner's account is that one).
 $Sid = [Security.Principal.WindowsIdentity]::GetCurrent().User.Value
-$MountAce = "(A;;CCLCSWRPLOCRRC;;;$Sid)"
+$shown = [Security.AccessControl.RawSecurityDescriptor]::new("D:(A;;GA;;;$Sid)").GetSddlForm('Access')
+$Written = if ($shown -match '^D:\(A;;GA;;;([^)]+)\)$') { $Matches[1] } else { $Sid }
+$MountAce = "(A;;CCLCSWRPLOCRRC;;;$Written)"
+Write-Host "This account: $Sid, written as $Written"
 $StdDir = Join-Path $Out 'standard-user'
 New-Item -ItemType Directory -Force -Path $StdDir | Out-Null
-& icacls.exe $StdDir /grant "*${Sid}:(OI)(CI)F" | Out-Null
 
 try {
     & $Exe --version
@@ -361,6 +421,36 @@ try {
     $r = Invoke-AsStandardUser 'mount-standard-allowed' @('mount') "name = e2e`nend`n"
     $back = Wait-Until { Test-Path $file } 60
     Result ($r.Code -eq 0 -and $back -and (Get-FileHash $file).Hash -eq $hash) 'then mount works without administrator rights' (Outcome $r)
+
+    # A new cache of another size. Everything is written back first, so it
+    # is refused while a program has a file open on the drive, and then
+    # nothing changes.
+    function Get-Setting([string] $Key) {
+        ((Get-Content $Conf | Where-Object { $_ -like "$Key = *" } | Select-Object -First 1) -replace "^$Key = ", '').Trim()
+    }
+    $oldCache = Get-Setting 'cache_path'
+    $oldSize = (Get-Item $oldCache).Length
+    $oldSetting = Get-Setting 'cache_size'
+    $open = [IO.File]::Open($file, 'Open', 'Read', 'ReadWrite')
+    try {
+        $r = Invoke-Nasdisk 'resize-cache-busy' @('resize-cache') "name = e2e`ncache_size = 3G`nlog_size = 512M`nend`n"
+    } finally {
+        $open.Dispose()
+    }
+    Result ($r.Code -ne 0 -and (Outcome $r) -match 'refused' -and (Test-Path $file) -and (Get-Item $oldCache).Length -eq $oldSize -and (Get-Setting 'cache_size') -eq $oldSetting) 'resize-cache is refused while a file on the drive is open' (Outcome $r)
+    $r = Invoke-Nasdisk 'resize-cache' @('resize-cache') "name = e2e`ncache_size = 3G`nlog_size = 512M`nend`n"
+    $back = Wait-Until { Test-Path $file } 60
+    Result ($r.Code -eq 0 -and (Outcome $r) -match '^done: ' -and $back -and (Get-FileHash $file).Hash -eq $hash -and (Get-Item $oldCache).Length -eq 3GB -and (Get-Setting 'log_size') -eq [string]512MB) 'resize-cache makes a 3G cache with a 512M write log and mounts the drive again, with the file' (Outcome $r)
+    # On another disk, where the runner has one with room.
+    $other = $disks | Where-Object { -not $_.unsuitable -and $_.free_bytes -gt 6GB -and $_.root -ne $cacheDisk.root } | Select-Object -First 1
+    if ($other) {
+        $r = Invoke-Nasdisk 'resize-cache-move' @('resize-cache') "name = e2e`ncache_size = 2G`ncache_dir = $($other.root)`nend`n"
+        $newCache = Get-Setting 'cache_path'
+        $back = Wait-Until { Test-Path $file } 60
+        Result ($r.Code -eq 0 -and $newCache.StartsWith($other.root.TrimEnd('\')) -and (Test-Path $newCache) -and -not (Test-Path $oldCache) -and $back -and (Get-FileHash $file).Hash -eq $hash -and (Get-Setting 'log_size') -eq [string]512MB) 'resize-cache moves the cache to another disk' "$(Outcome $r) ($newCache)"
+    } else {
+        Write-Host 'No second disk with room: moving the cache is not tried.'
+    }
 
     # Refused while the drive exists, and nothing changes.
     $r = Invoke-Nasdisk 'setup-same-name' @('setup') (Request $req)
