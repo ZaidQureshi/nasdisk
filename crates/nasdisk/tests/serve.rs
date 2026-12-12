@@ -395,6 +395,20 @@ fn status_of(env: &Env) -> std::collections::BTreeMap<String, String> {
     text.lines().filter_map(|l| l.split_once(" = ")).map(|(k, v)| (k.to_string(), v.to_string())).collect()
 }
 
+/// The status file once it shows `state`. serve logs that it is serving a
+/// moment before it writes the file, so a test that saw the log line waits.
+fn status_once(env: &Env, state: &str) -> std::collections::BTreeMap<String, String> {
+    let t = Instant::now();
+    loop {
+        let st = status_of(env);
+        if st.get("state").map(String::as_str) == Some(state) {
+            return st;
+        }
+        assert!(t.elapsed() < Duration::from_secs(10), "the status file never showed {state}: {st:?}");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
 #[cfg(target_os = "linux")]
 const SIGUSR1: i32 = 10;
 #[cfg(not(target_os = "linux"))]
@@ -413,8 +427,7 @@ fn the_status_file_follows_serve() {
     let env = Env::with_log("status", 64);
     let c = env.conf.to_str().unwrap();
     let server = env.start();
-    let st = status_of(&env);
-    assert_eq!(st["state"], "serving");
+    let st = status_once(&env, "serving");
     assert_eq!(st["nas"], "up");
     assert_eq!(st["pid"], server.child.id().to_string());
     let mut ini = env.login();
