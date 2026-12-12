@@ -1,0 +1,456 @@
+<#
+.SYNOPSIS
+    Measures a nasdisk drive's cached reads under each of the speed-test
+    switches (tcp_quick_ack, tcp_send_buffer, priority, timer_resolution,
+    workers): a test build of nasdisk serves the drive with one set of
+    switches at a time while DiskSpd reads a file on the drive that the
+    cache holds.
+
+.DESCRIPTION
+    Must run elevated. Written for Windows PowerShell 5.1. The drive is only
+    read, but its service restarts for each set of switches, which a program
+    holding a file on the drive would block: close Steam and Task Manager
+    first.
+
+    Checks first, changing nothing: the service nasdisk-<Name> is installed
+    and running, Steam is not running, -TestFile exists, and -Exe knows the
+    switches.
+
+    1. Saves the installed nasdisk.exe and <Name>.conf in -OutDir, and the
+       configuration beside itself as <Name>.conf.bak-<time>.
+    2. INSTALLS THE TEST BUILD: stops the service (it refuses while a
+       program has the drive open; the script asks again for a minute),
+       sets the first variant's switches in <Name>.conf, and -Exe's
+       service install copies it to Program Files and starts the service.
+    3. For each variant: sets its switches, with stats_interval =
+       -StatsInterval, in <Name>.conf, restarts the service, and runs the
+       DiskSpd tests on -TestFile. Records each test's totals and latency
+       percentiles, the Windows timer resolution while it ran, the
+       system's TCP retransmissions, and the service's log lines, which
+       say where the loopback connection's time went.
+    4. PUTS EVERYTHING BACK, also when a step failed: stops the service,
+       restores <Name>.conf, and the saved nasdisk.exe's service install
+       copies it back to Program Files and starts the service.
+
+    Results: log.txt, summary.txt and results.csv, and for each test the
+    DiskSpd output and the service's log lines, in -OutDir.
+
+.EXAMPLE
+    .\speed-variants.ps1 -Exe .\target\release\nasdisk.exe -TestFile 'G:\Games\big.pak' -DiskSpd C:\Tools\DiskSpd\amd64\diskspd.exe
+#>
+[CmdletBinding()]
+param(
+    [string]$Name = 'games',
+    # The test build of nasdisk.exe.
+    [Parameter(Mandatory = $true)][string]$Exe,
+    # A large file on the drive that the cache holds. It is only read.
+    [Parameter(Mandatory = $true)][string]$TestFile,
+    [Parameter(Mandatory = $true)][string]$DiskSpd,
+    # The variants to run, in order (names from $AllVariants below). The
+    # baseline runs again at the end to show drift.
+    [string[]]$Variants = @('baseline', 'quick_ack', 'send_buffer', 'priority', 'timer', 'workers', 'all', 'baseline'),
+    # Seconds measured, and seconds of warm-up before, for each test.
+    [int]$Duration = 20,
+    [int]$Warmup = 5,
+    # How often the service logs its statistics while the tests run.
+    [int]$StatsInterval = 10,
+    [string]$ConfigDir = "$env:ProgramData\nasdisk",
+    [string]$OutDir
+)
+
+Set-StrictMode -Version Latest
+$ErrorActionPreference = 'Stop'
+
+# The switches of each variant, as configuration settings.
+$AllVariants = [ordered]@{
+    baseline    = [ordered]@{}
+    quick_ack   = [ordered]@{ tcp_quick_ack = 'yes' }
+    send_buffer = [ordered]@{ tcp_send_buffer = '8M' }
+    priority    = [ordered]@{ priority = 'high' }
+    timer       = [ordered]@{ timer_resolution = '1' }
+    workers     = [ordered]@{ workers = '32' }
+    all         = [ordered]@{ tcp_quick_ack = 'yes'; tcp_send_buffer = '8M'; priority = 'high'; timer_resolution = '1'; workers = '32' }
+}
+# The tests each variant runs: reads only.
+$Tests = @(
+    [pscustomobject]@{ Name = '4K random QD4'; Args = @('-b4K', '-r', '-o4', '-t1', '-w0') }
+    [pscustomobject]@{ Name = '4K random QD32'; Args = @('-b4K', '-r', '-o32', '-t1', '-w0') }
+    [pscustomobject]@{ Name = '1M sequential QD8'; Args = @('-b1M', '-s', '-o8', '-t1', '-w0') }
+)
+
+foreach ($v in $Variants) {
+    if (-not $AllVariants.Contains($v)) { throw "Unknown variant '$v'; known: $($AllVariants.Keys -join ', ')" }
+}
+if (-not $OutDir) { $OutDir = Join-Path $ConfigDir "results\speed-variants-$Name-$(Get-Date -Format 'yyyyMMdd-HHmmss')" }
+$principal = New-Object Security.Principal.WindowsPrincipal([Security.Principal.WindowsIdentity]::GetCurrent())
+if (-not $principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) {
+    throw 'Run this script elevated (as administrator).'
+}
+New-Item -ItemType Directory -Force -Path $OutDir | Out-Null
+$notes = New-Object System.Collections.Generic.List[string]
+$failures = New-Object System.Collections.Generic.List[string]
+$results = New-Object System.Collections.Generic.List[object]
+$ConfPath = Join-Path $ConfigDir "$Name.conf"
+$ServiceName = "nasdisk-$Name"
+$Installed = Join-Path $env:ProgramFiles 'nasdisk\nasdisk.exe'
+$script:OrigConf = $null
+$script:ConfBackup = $null
+$script:SavedExe = $null
+$script:SavedHash = $null
+$script:Changed = $false
+$script:LogPath = $null
+
+function Write-Log([string]$Msg) {
+    $line = '{0}  {1}' -f (Get-Date -Format 'HH:mm:ss'), $Msg
+    Write-Host $line
+    Add-Content -LiteralPath (Join-Path $OutDir 'log.txt') -Value $line
+}
+
+function Add-Note([string]$Msg) {
+    $notes.Add($Msg)
+    Write-Log $Msg
+}
+
+# A click in the console window starts a QuickEdit selection, which pauses
+# the script at its next output until the selection ends; turn it off.
+function Disable-QuickEdit {
+    try {
+        Add-Type -Namespace NasdiskSpeed -Name ConsoleMode -MemberDefinition @'
+[DllImport("kernel32.dll", SetLastError = true)] public static extern IntPtr GetStdHandle(int nStdHandle);
+[DllImport("kernel32.dll", SetLastError = true)] public static extern bool GetConsoleMode(IntPtr h, out uint mode);
+[DllImport("kernel32.dll", SetLastError = true)] public static extern bool SetConsoleMode(IntPtr h, uint mode);
+'@
+        $h = [NasdiskSpeed.ConsoleMode]::GetStdHandle(-10)
+        [uint32]$mode = 0
+        if ([NasdiskSpeed.ConsoleMode]::GetConsoleMode($h, [ref]$mode)) {
+            $null = [NasdiskSpeed.ConsoleMode]::SetConsoleMode($h, [uint32](($mode -band 0xFFBF) -bor 0x80))
+        }
+    } catch {
+        Write-Log "Could not turn QuickEdit off: $($_.Exception.Message)"
+    }
+}
+
+Add-Type -Namespace NasdiskSpeed -Name Timer -MemberDefinition @'
+[DllImport("ntdll.dll")] public static extern int NtQueryTimerResolution(out uint MinimumResolution, out uint MaximumResolution, out uint CurrentResolution);
+'@
+
+# The timer resolution Windows runs at just now, in milliseconds: 15.625
+# by default, finer while some program asks for it.
+function Get-TimerMs {
+    [uint32]$coarsest = 0
+    [uint32]$finest = 0
+    [uint32]$current = 0
+    $null = [NasdiskSpeed.Timer]::NtQueryTimerResolution([ref]$coarsest, [ref]$finest, [ref]$current)
+    return $current / 10000.0
+}
+
+# The system's count of retransmitted TCP segments (IPv4), or $null.
+function Get-TcpRetransmits {
+    foreach ($l in @(netstat -s -p tcp 2>$null)) {
+        $m = [regex]::Match([string]$l, 'Segments Retransmitted\s*=\s*(\d+)')
+        if ($m.Success) { return [long]$m.Groups[1].Value }
+    }
+    return $null
+}
+
+# Task Manager holds every disk open, so the service would refuse to stop:
+# waits until it is closed.
+function Wait-TaskManagerClosed([int]$TimeoutSec = 600) {
+    $deadline = (Get-Date).AddSeconds($TimeoutSec)
+    $told = $false
+    while (@(Get-Process -Name Taskmgr -ErrorAction SilentlyContinue).Count -gt 0) {
+        if (-not $told) {
+            Write-Log 'Task Manager is open. Please close it: it holds every disk open, so the service would refuse to stop. Waiting...'
+            $told = $true
+        }
+        if ((Get-Date) -gt $deadline) { throw 'Task Manager is still open.' }
+        Start-Sleep -Seconds 2
+    }
+}
+
+# Runs a nasdisk.exe; returns its output lines and exit code, and logs both.
+function Invoke-Exe([string]$Path, [string[]]$ArgList) {
+    Write-Log ("$Path " + ($ArgList -join ' '))
+    $eap = $ErrorActionPreference
+    $ErrorActionPreference = 'Continue'
+    $global:LASTEXITCODE = -1
+    try {
+        $out = @(& $Path @ArgList 2>&1 | ForEach-Object { "$_" })
+        $code = $LASTEXITCODE
+    } finally {
+        $ErrorActionPreference = $eap
+    }
+    foreach ($l in $out) { Write-Log "  $l" }
+    return [pscustomobject]@{ Output = $out; ExitCode = $code }
+}
+
+# The value of a setting in configuration lines, or $null.
+function Get-ConfValue([string[]]$Lines, [string]$Key) {
+    foreach ($l in $Lines) {
+        $m = [regex]::Match(($l -split '#')[0], "^\s*$Key\s*=\s*(.*?)\s*$")
+        if ($m.Success) { return $m.Groups[1].Value }
+    }
+    return $null
+}
+
+function Get-LogLength {
+    if (Test-Path -LiteralPath $script:LogPath) { return (Get-Item -LiteralPath $script:LogPath).Length }
+    return 0L
+}
+
+# What the service logged after $Offset bytes (from the start if the log
+# was rotated meanwhile).
+function Read-LogSince([long]$Offset) {
+    if (-not (Test-Path -LiteralPath $script:LogPath)) { return '' }
+    $fs = [IO.File]::Open($script:LogPath, 'Open', 'Read', 'ReadWrite')
+    try {
+        if ($fs.Length -lt $Offset) { $Offset = 0 }
+        $null = $fs.Seek($Offset, 'Begin')
+        $buf = New-Object byte[] ($fs.Length - $Offset)
+        $n = $fs.Read($buf, 0, $buf.Length)
+        return [Text.Encoding]::UTF8.GetString($buf, 0, $n)
+    } finally {
+        $fs.Dispose()
+    }
+}
+
+# Stops the service. It refuses while a program has the drive open: asks
+# again every 10 s for a minute.
+function Stop-Drive {
+    for ($try = 1; ; $try++) {
+        if ((Get-Service -Name $ServiceName).Status -eq 'Stopped') { return }
+        Wait-TaskManagerClosed
+        $r = Invoke-Exe $Installed @('stop', '-c', $ConfPath)
+        if ($r.ExitCode -eq 0) { return }
+        $out = $r.Output -join ' '
+        if ($out -notmatch 'refused to stop' -or $try -ge 7) { throw "The service did not stop: $out" }
+        Add-Note "Stop refused (try $try of 7): $out"
+        Start-Sleep -Seconds 10
+    }
+}
+
+# Starts the service (installing $From first, if given) and waits until
+# -TestFile can be read again.
+function Start-Drive([string]$From) {
+    $t = Get-Date
+    if ($From) {
+        $r = Invoke-Exe $From @('service', 'install', '-c', $ConfPath, '--start')
+    } else {
+        $r = Invoke-Exe $Installed @('service', 'start', '-c', $ConfPath)
+    }
+    if ($r.ExitCode -ne 0) { throw "The service did not start serving the drive (exit $($r.ExitCode))" }
+    while (-not (Test-Path -LiteralPath $TestFile)) {
+        if (((Get-Date) - $t).TotalSeconds -gt 90) { throw "$TestFile did not come back within 90 s of the start" }
+        Start-Sleep -Milliseconds 250
+    }
+    Write-Log ('The drive is back {0:N1} s after the start' -f ((Get-Date) - $t).TotalSeconds)
+}
+
+# Writes the configuration with a variant's switches: the original, less
+# the settings the variant sets, plus those.
+function Write-VariantConf([string]$Variant) {
+    $set = $AllVariants[$Variant]
+    $keys = @('stats_interval') + @($set.Keys)
+    $lines = @(foreach ($l in $script:OrigConf) {
+            $m = [regex]::Match($l, '^\s*([A-Za-z_]+)\s*=')
+            if ($m.Success -and $keys -contains $m.Groups[1].Value) { continue }
+            $l
+        })
+    $lines += "# speed-variants.ps1, variant $Variant. Temporary: the original is $($script:ConfBackup)"
+    $lines += "stats_interval = $StatsInterval"
+    foreach ($k in $set.Keys) { $lines += "$k = $($set[$k])" }
+    Set-Content -LiteralPath $ConfPath -Value $lines -Encoding ASCII
+}
+
+# A DiskSpd latency percentile of the reads, in ms, or $null.
+function Get-Percentile([string]$Text, [string]$Row) {
+    $m = [regex]::Match($Text, "(?m)^\s*$Row \|\s*([\d.]+)")
+    if ($m.Success) { return [double]$m.Groups[1].Value }
+    return $null
+}
+
+# Runs one DiskSpd test, sampling the timer resolution while it runs, and
+# records what the service logged about it.
+function Invoke-Test([string]$Label, $Test) {
+    $safe = $Label -replace '[^\w.-]+', '_'
+    $out = Join-Path $OutDir "diskspd-$safe.txt"
+    $allArgs = @("-d$Duration", "-W$Warmup", '-L', '-Sh') + $Test.Args + @('"' + $TestFile + '"')
+    Write-Log ('{0}: diskspd {1}' -f $Label, ($allArgs -join ' '))
+    $offset = Get-LogLength
+    $retrans = Get-TcpRetransmits
+    $started = (Get-Date).ToUniversalTime()
+    $p = Start-Process -FilePath $DiskSpd -ArgumentList $allArgs -NoNewWindow -PassThru `
+        -RedirectStandardOutput $out -RedirectStandardError "$out.err"
+    $null = $p.Handle
+    $timer = New-Object System.Collections.Generic.List[double]
+    $deadline = (Get-Date).AddSeconds($Duration + $Warmup + 120)
+    while (-not $p.HasExited) {
+        $timer.Add((Get-TimerMs))
+        if ((Get-Date) -gt $deadline) {
+            $p.Kill()
+            throw "${Label}: DiskSpd did not finish"
+        }
+        Start-Sleep -Milliseconds 200
+    }
+    $p.WaitForExit()
+    $ended = (Get-Date).ToUniversalTime()
+    $retransAfter = Get-TcpRetransmits
+    # The service's statistics line that covers the end of the test.
+    Start-Sleep -Seconds ($StatsInterval + 1)
+    $log = Read-LogSince $offset
+    Set-Content -LiteralPath (Join-Path $OutDir "service-$safe.txt") -Value $log -Encoding UTF8
+
+    $text = [IO.File]::ReadAllText($out)
+    $m = [regex]::Match($text, 'Total IO[\s\S]*?total:\s*([\d]+)\s*\|\s*([\d]+)\s*\|\s*([\d.]+)\s*\|\s*([\d.]+)\s*\|\s*([\d.]+)')
+    if ($p.ExitCode -ne 0 -or -not $m.Success) { throw "${Label}: DiskSpd failed (exit $($p.ExitCode)); see $out" }
+    $fine = @($timer | Where-Object { $_ -le 1.01 }).Count
+    $row = [pscustomobject]@{
+        Test       = $Label
+        'MiB/s'    = [double]$m.Groups[3].Value
+        IOPS       = [double]$m.Groups[4].Value
+        AvgMs      = [double]$m.Groups[5].Value
+        P50Ms      = Get-Percentile $text '50th'
+        P90Ms      = Get-Percentile $text '90th'
+        P99Ms      = Get-Percentile $text '99th'
+        P999Ms     = Get-Percentile $text '3-nines'
+        MaxMs      = Get-Percentile $text 'max'
+        TimerMs    = $(if ($timer.Count) { '{0}-{1}' -f ($timer | Measure-Object -Minimum).Minimum, ($timer | Measure-Object -Maximum).Maximum } else { '' })
+        'Timer1ms%' = $(if ($timer.Count) { [math]::Round(100.0 * $fine / $timer.Count) } else { $null })
+        Retransmits = $(if ($null -ne $retrans -and $null -ne $retransAfter) { $retransAfter - $retrans } else { $null })
+    }
+    $results.Add($row)
+    Write-Log ('{0}: {1} MiB/s, {2} IOPS, p50 {3}, p90 {4}, p99 {5}, p99.9 {6}, max {7} ms; timer {8} ms ({9}% of the time at 1 ms or finer); {10} TCP segments retransmitted' -f
+        $Label, $row.'MiB/s', $row.IOPS, $row.P50Ms, $row.P90Ms, $row.P99Ms, $row.P999Ms, $row.MaxMs, $row.TimerMs, $row.'Timer1ms%', $row.Retransmits)
+
+    # The statistics lines whose whole window lies in the measured part.
+    $from = $started.AddSeconds($Warmup)
+    foreach ($l in ($log -split "`r?`n")) {
+        $lm = [regex]::Match($l, '^(\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}\.\d{3})Z\s+\S+\s+\S+\s+(last \d+ s( connection)?: .*)$')
+        if (-not $lm.Success) { continue }
+        $at = [datetime]::ParseExact($lm.Groups[1].Value, 'yyyy-MM-dd HH:mm:ss.fff', [Globalization.CultureInfo]::InvariantCulture,
+            [Globalization.DateTimeStyles]'AssumeUniversal, AdjustToUniversal')
+        if ($at.AddSeconds(-$StatsInterval) -ge $from -and $at -le $ended) { Add-Note "  ${Label}: $($lm.Groups[2].Value)" }
+    }
+}
+
+# Stops the service, puts the saved configuration and nasdisk.exe back,
+# and starts it again.
+function Restore-Drive {
+    Add-Note 'Putting the saved configuration and nasdisk.exe back'
+    try {
+        Stop-Drive
+    } catch {
+        $failures.Add("Could not stop the service to put things back: $($_.Exception.Message)")
+        Write-Log ("To put things back: close what holds the drive, then run '$Installed' stop -c $ConfPath; " +
+            "copy $($script:ConfBackup) to $ConfPath; then run $($script:SavedExe) service install -c $ConfPath --start")
+        return
+    }
+    Copy-Item -LiteralPath $script:ConfBackup -Destination $ConfPath -Force
+    $r = Invoke-Exe $script:SavedExe @('service', 'install', '-c', $ConfPath, '--start')
+    if ($r.ExitCode -ne 0) { $failures.Add("The saved nasdisk.exe did not start the service (exit $($r.ExitCode))") }
+    $hash = (Get-FileHash -LiteralPath $Installed -Algorithm SHA256).Hash
+    $sig = (Get-AuthenticodeSignature -LiteralPath $Installed).Status
+    if ($hash -ne $script:SavedHash) {
+        $failures.Add("$Installed is not the saved nasdisk.exe (SHA256 $hash)")
+    } else {
+        Add-Note "$Installed is the saved nasdisk.exe again (signature: $sig)"
+    }
+    $t = Get-Date
+    while (-not (Test-Path -LiteralPath $TestFile) -and ((Get-Date) - $t).TotalSeconds -lt 90) { Start-Sleep -Milliseconds 250 }
+    Add-Note ('Service {0}; {1} {2}' -f (Get-Service -Name $ServiceName).Status, $TestFile,
+        $(if (Test-Path -LiteralPath $TestFile) { 'can be read' } else { 'is NOT back' }))
+}
+
+function Write-Summary {
+    $lines = @("nasdisk speed variants for '$Name' $(Get-Date -Format s)", '') + @($notes)
+    if ($results.Count -gt 0) {
+        $lines += @('', ($results | Format-Table -AutoSize | Out-String -Width 400))
+        $results | Export-Csv -LiteralPath (Join-Path $OutDir 'results.csv') -NoTypeInformation
+    }
+    if ($failures.Count -gt 0) { $lines += @('', 'FAILED:') + @($failures) }
+    Set-Content -LiteralPath (Join-Path $OutDir 'summary.txt') -Value $lines -Encoding UTF8
+}
+
+try {
+    Write-Log "nasdisk speed variants for '$Name', results in $OutDir"
+    Disable-QuickEdit
+
+    # 0. Checks, changing nothing.
+    foreach ($f in @($ConfPath, $Exe, $DiskSpd, $Installed)) {
+        if (-not (Test-Path -LiteralPath $f)) { throw "Not found: $f" }
+    }
+    $svc = Get-Service -Name $ServiceName -ErrorAction SilentlyContinue
+    if (-not $svc) { throw "The service $ServiceName is not installed" }
+    if ($svc.Status -ne 'Running') { throw "The service $ServiceName is $($svc.Status), not running" }
+    if (@(Get-Process -Name steam -ErrorAction SilentlyContinue).Count -gt 0) {
+        throw 'Steam is running. Close it (it keeps files on the drive open), then run this again. Nothing was changed.'
+    }
+    if (-not (Test-Path -LiteralPath $TestFile -PathType Leaf)) { throw "Not found: $TestFile" }
+    $help = @(& $Exe --help 2>&1 | ForEach-Object { "$_" }) -join "`n"
+    if ($help -notmatch 'tcp_quick_ack') { throw "$Exe does not know the speed-test switches; build the branch that has them" }
+    $script:OrigConf = @(Get-Content -LiteralPath $ConfPath)
+    $logSetting = Get-ConfValue $script:OrigConf 'log_path'
+    $script:LogPath = if (-not $logSetting) { Join-Path $ConfigDir "$Name.log" }
+    elseif ([IO.Path]::IsPathRooted($logSetting)) { $logSetting }
+    else { Join-Path $ConfigDir $logSetting }
+    Add-Note ('Test file {0}: {1:N2} GiB; tests of {2} s after {3} s of warm-up; variants: {4}' -f $TestFile,
+        ((Get-Item -LiteralPath $TestFile).Length / 1GB), $Duration, $Warmup, ($Variants -join ', '))
+    Add-Note ('Timer resolution now: {0} ms' -f (Get-TimerMs))
+
+    # 1. Save what is installed.
+    $script:SavedExe = Join-Path $OutDir 'nasdisk-installed.exe'
+    Copy-Item -LiteralPath $Installed -Destination $script:SavedExe
+    $script:SavedHash = (Get-FileHash -LiteralPath $script:SavedExe -Algorithm SHA256).Hash
+    $script:ConfBackup = "$ConfPath.bak-$(Get-Date -Format 'yyyyMMdd-HHmmss')"
+    Copy-Item -LiteralPath $ConfPath -Destination $script:ConfBackup
+    Copy-Item -LiteralPath $ConfPath -Destination (Join-Path $OutDir "$Name.conf.orig")
+    Add-Note ('Saved the installed nasdisk.exe ({0}, signature: {1}) as {2}, and the configuration as {3}' -f
+        ((Invoke-Exe $Installed @('--version')).Output -join ' '), (Get-AuthenticodeSignature -LiteralPath $Installed).Status,
+        $script:SavedExe, $script:ConfBackup)
+    Add-Note ('Test build: {0} ({1}, SHA256 {2})' -f $Exe, ((Invoke-Exe $Exe @('--version')).Output -join ' '),
+        (Get-FileHash -LiteralPath $Exe -Algorithm SHA256).Hash)
+
+    # 2 and 3. Each variant.
+    $first = $true
+    $i = 0
+    foreach ($v in $Variants) {
+        $i++
+        $label = "$i $v"
+        Add-Note ("Variant ${label}: " + $(if ($AllVariants[$v].Count) { ($AllVariants[$v].Keys | ForEach-Object { "$_ = $($AllVariants[$v][$_])" }) -join ', ' } else { 'no switches' }))
+        Stop-Drive
+        # From here on, the finally block puts things back.
+        $script:Changed = $true
+        Write-VariantConf $v
+        $offset = Get-LogLength
+        if ($first) {
+            Start-Drive $Exe
+            $first = $false
+        } else {
+            Start-Drive
+        }
+        # What the service said about the switches.
+        foreach ($l in ((Read-LogSince $offset) -split "`r?`n")) {
+            if ($l -match 'timer resolution|priority|TCP send buffer|quick acknowledgements|cannot|WARN|ERROR') {
+                Add-Note "  service: $(($l -replace '^\S+ \S+\s+', '').Trim())"
+            }
+        }
+        foreach ($t in $Tests) { Invoke-Test "$label, $($t.Name)" $t }
+    }
+    Add-Note 'All variants done'
+} catch {
+    $failures.Add($_.Exception.Message)
+    Write-Log "FAILED: $($_.Exception.Message)"
+    Write-Log ($_.ScriptStackTrace)
+} finally {
+    if ($script:Changed) {
+        try {
+            Restore-Drive
+        } catch {
+            $failures.Add("Putting things back failed: $($_.Exception.Message)")
+            Write-Log "FAILED to put things back: $($_.Exception.Message)"
+        }
+    }
+    Write-Summary
+    Write-Log "Summary: $(Join-Path $OutDir 'summary.txt')"
+}
+if ($failures.Count -gt 0) { exit 1 }
