@@ -31,6 +31,9 @@ const SC_MANAGER_CONNECT: u32 = 0x1;
 const SC_MANAGER_CREATE_SERVICE: u32 = 0x2;
 const SC_MANAGER_ENUMERATE_SERVICE: u32 = 0x4;
 const SERVICE_QUERY_CONFIG: u32 = 0x1;
+const SERVICE_CHANGE_CONFIG: u32 = 0x2;
+const SERVICE_NO_CHANGE: u32 = 0xFFFF_FFFF;
+const SERVICE_DEMAND_START: u32 = 3;
 const SERVICE_WIN32: u32 = 0x30;
 const SERVICE_STATE_ALL: u32 = 3;
 const SC_ENUM_PROCESS_INFO: u32 = 0;
@@ -660,6 +663,74 @@ fn start_service(cfg: &Config, wait: Duration) -> Result<(), String> {
             ));
         }
         std::thread::sleep(Duration::from_millis(250));
+    }
+}
+
+/// Opens a service by its name.
+fn open_by_name(service: &str, access: u32) -> Result<Sc, String> {
+    let m = scm(SC_MANAGER_CONNECT)?;
+    let name = wide(service);
+    // SAFETY: a valid manager handle and name.
+    let h = unsafe { OpenServiceW(m.0, name.as_ptr(), access) };
+    if h.is_null() {
+        return Err(format!("cannot open the service {service}: {}", io::Error::last_os_error()));
+    }
+    Ok(Sc(h))
+}
+
+/// Makes a service start at boot, or only when asked: for `nasdisk setup`
+/// (the Microsoft iSCSI Initiator service, and a drive that should not be
+/// mounted at startup).
+pub(crate) fn set_start_at_boot(service: &str, at_boot: bool) -> Result<(), String> {
+    let s = open_by_name(service, SERVICE_CHANGE_CONFIG)?;
+    let start = if at_boot { SERVICE_AUTO_START } else { SERVICE_DEMAND_START };
+    // SAFETY: a handle with SERVICE_CHANGE_CONFIG; SERVICE_NO_CHANGE and
+    // the null pointers leave everything else as it is.
+    let ok = unsafe {
+        ChangeServiceConfigW(
+            s.0,
+            SERVICE_NO_CHANGE,
+            start,
+            SERVICE_NO_CHANGE,
+            null(),
+            null(),
+            null_mut(),
+            null(),
+            null(),
+            null(),
+            null(),
+        )
+    };
+    if ok == 0 {
+        return Err(format!("cannot change how {service} starts: {}", io::Error::last_os_error()));
+    }
+    Ok(())
+}
+
+/// Starts a service by its name, if it is not running, and waits until it
+/// runs.
+pub(crate) fn start_by_name(service: &str, wait: Duration) -> Result<(), String> {
+    let s = open_by_name(service, SERVICE_START | SERVICE_QUERY_STATUS)?;
+    // SAFETY: no arguments.
+    if unsafe { StartServiceW(s.0, 0, null()) } == 0 {
+        let e = io::Error::last_os_error();
+        if e.raw_os_error() != Some(ERROR_SERVICE_ALREADY_RUNNING) {
+            return Err(format!("cannot start {service}: {e}"));
+        }
+    }
+    let t = Instant::now();
+    loop {
+        let (state, _) = query(&s)?;
+        if state == SERVICE_RUNNING {
+            return Ok(());
+        }
+        if state == SERVICE_STOPPED && t.elapsed() > Duration::from_secs(2) {
+            return Err(format!("{service} stopped right after it was started"));
+        }
+        if t.elapsed() > wait {
+            return Err(format!("{service} is still {} after {} s", state_name(state), wait.as_secs()));
+        }
+        std::thread::sleep(Duration::from_millis(200));
     }
 }
 

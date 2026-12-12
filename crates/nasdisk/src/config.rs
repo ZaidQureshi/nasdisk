@@ -383,7 +383,7 @@ fn portal(v: &str) -> Result<(String, u16), String> {
 /// An iSCSI name (RFC 3720, 3.2.6): `iqn.`, `eui.` or `naa.` and then
 /// letters, digits, `-`, `.` and `:`. Names are compared without regard to
 /// case, so it is kept in lower case.
-fn iscsi_name(v: &str) -> Result<String, String> {
+pub(crate) fn iscsi_name(v: &str) -> Result<String, String> {
     let n = v.to_ascii_lowercase();
     let ok_prefix = ["iqn.", "eui.", "naa."].iter().any(|p| n.starts_with(p) && n.len() > p.len());
     let ok_chars = n.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '.' | ':'));

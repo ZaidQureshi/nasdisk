@@ -1,0 +1,58 @@
+# nasdisk setup and remove end to end on Windows, with a RAM disk iSCSI
+# target standing in for the NAS: scripts/e2e-windows-setup.ps1 sets a
+# drive up in one go (as the nasdisk app does), uses, unmounts and mounts
+# it, removes it, and sets it up again on the same volume.
+name: Windows end to end (setup)
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - 'crates/**'
+      - 'Cargo.lock'
+      - 'scripts/e2e-windows-setup.ps1'
+      - '.github/workflows/windows-e2e.yml'
+  pull_request:
+    paths:
+      - 'crates/**'
+      - 'Cargo.lock'
+      - 'scripts/e2e-windows-setup.ps1'
+      - '.github/workflows/windows-e2e.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  setup:
+    name: Setup and remove (windows-2025)
+    runs-on: windows-2025
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - name: Rust toolchain
+        shell: bash
+        run: |
+          if ! command -v rustup > /dev/null; then
+            curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal
+            echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+            export PATH="$HOME/.cargo/bin:$PATH"
+          fi
+          rustup toolchain install stable --profile minimal && rustup default stable
+      - name: Build
+        run: cargo build --release --locked -p nasdisk
+      - name: End to end
+        shell: pwsh
+        run: scripts/e2e-windows-setup.ps1 -Exe target/release/nasdisk.exe -Out "$env:RUNNER_TEMP/setup-e2e"
+      - name: Summary and logs
+        if: always()
+        shell: pwsh
+        run: |
+          $out = "$env:RUNNER_TEMP/setup-e2e"
+          Get-Content "$out/summary.md" -ErrorAction SilentlyContinue | Add-Content $env:GITHUB_STEP_SUMMARY
+          Get-ChildItem $out -File -ErrorAction SilentlyContinue | Where-Object Name -ne 'nas-secret.txt' | ForEach-Object {
+            "== $($_.Name)"
+            Get-Content $_.FullName -Tail 80 | Where-Object { $_ -notmatch 'INFO  last [0-9]+ s:' }
+          }

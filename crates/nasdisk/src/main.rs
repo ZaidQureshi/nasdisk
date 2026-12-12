@@ -39,6 +39,7 @@ mod rootfiles;
 mod serve;
 #[cfg(windows)]
 mod service;
+mod setup;
 mod shutdown;
 mod status;
 #[cfg(target_os = "linux")]
@@ -80,6 +81,13 @@ Commands:
                  size, serial number and whether it is blank, a nasdisk
                  volume or holds other data (only reads; needs no admin
                  rights)
+  setup          Set a drive up in one go, from a request on standard input
+                 (the nasdisk app's way in; Windows only for now): log in to
+                 the NAS volume, format it if asked, create the cache,
+                 install and start the service, and mount the drive
+  remove         Take a drive away in one go, from a request on standard
+                 input: write everything back, release the volume, remove
+                 the service and delete the cache and settings
   cache-create   Create the cache file and initialize it
   cache-info     Show the cache's state
   cache-discard  Empty the cache, dropping writes its write log has not yet
@@ -101,8 +109,8 @@ Commands:
   read-tree      Time reading every file under a folder with several
                  threads, as a game loads its files (only reads)
 
-All commands but drives, local-disks, nas-find, list-disks, ram-target,
-probe-flush, bench-read and read-tree need --config FILE (or -c FILE), the
+All commands but drives, local-disks, nas-find, setup, remove, list-disks,
+ram-target, probe-flush, bench-read and read-tree need --config FILE (or -c FILE), the
 configuration file. Example:
 
   nas_serial = 0123456789abcdef    # the NAS volume's SCSI serial number
@@ -166,6 +174,19 @@ nas-find options:
                         Windows initiator's, else nas_initiator_name's
                         default)
 
+setup and remove options:
+  --pipe NAME           Read the request from, and write progress to, the
+                        pipe the nasdisk app made (Windows)
+  The request is key = value lines, up to a line \"end\". setup needs name,
+  nas_portal, nas_target and nas_serial (as nas-find shows them), cache_dir
+  (a file system local-disks lists), cache_size and mount_at (a drive
+  letter), and takes log_size (0), nas_chap_user with nas_chap_secret,
+  format (no; yes erases the volume and makes a new nasdisk volume),
+  erase_other_data (no; needed with format for a volume that holds other
+  data), label (the name) and at_startup (yes). remove needs name and takes
+  delete_cache (yes). Progress comes as \"step:\" lines, then \"done:\" or
+  \"error:\".
+
 cache-create options:
   --size SIZE           Cache size (default: cache_size)
   --log-size SIZE       Write log size, at least 64M, or 0 for a
@@ -209,6 +230,9 @@ ram-target options:
   --prefault            Allocate all RAM disk memory at start (for benchmarks)
   --block-size N        Logical block size, 512 or 4096 (default 512)
   --serial TEXT         The disk's serial number (default NASDISKRAM0001)
+  --vendor TEXT         The disk's vendor, up to 8 characters (default
+                        NASDISK; Windows takes disks of that vendor for
+                        nasdisk's own drives)
   --chap-user NAME      With --chap-secret-file: logins need CHAP (by
                         default they need no authentication)
   --chap-secret-file F  The CHAP secret, as chap-create writes it
@@ -262,6 +286,8 @@ fn main() -> ExitCode {
         Some("drives") => drives::drives(&args[1..]),
         Some("local-disks") => localdisks::local_disks(&args[1..]),
         Some("nas-find") => nasfind::nas_find(&args[1..]),
+        Some("setup") => setup::setup(&args[1..]),
+        Some("remove") => setup::remove(&args[1..]),
         #[cfg(windows)]
         Some("service") => service::command(&args[1..]),
         #[cfg(windows)]
@@ -353,6 +379,7 @@ fn ram_target(args: &[String]) -> Result<(), String> {
     let mut level = logging::INFO;
     let mut block: u32 = 512;
     let mut serial = "NASDISKRAM0001".to_string();
+    let mut vendor = None;
     let mut chap_user = None;
     let mut chap_secret_file = None;
 
@@ -385,6 +412,13 @@ fn ram_target(args: &[String]) -> Result<(), String> {
                 }
             }
             "--serial" => serial = value(&mut it, a)?.to_string(),
+            "--vendor" => {
+                let v = value(&mut it, a)?;
+                if v.is_empty() || v.len() > 8 || !v.bytes().all(|b| b.is_ascii_graphic()) {
+                    return Err("--vendor must be 1 to 8 printable characters without spaces".into());
+                }
+                vendor = Some(v.to_string());
+            }
             "--chap-user" => chap_user = Some(value(&mut it, a)?.to_string()),
             "--chap-secret-file" => chap_secret_file = Some(value(&mut it, a)?.to_string()),
             "-v" | "--verbose" => level = (level + 1).min(logging::TRACE),
@@ -414,6 +448,9 @@ fn ram_target(args: &[String]) -> Result<(), String> {
         info!("allocated {} MiB of RAM disk memory in {:.1} s", size >> 20, t.elapsed().as_secs_f64());
     }
     let mut cfg = TargetConfig::new(iqn, serial);
+    if let Some(v) = vendor {
+        cfg.vendor = v;
+    }
     cfg.chap = chap;
     cfg.alias = Some("nasdisk ramdisk".into());
     cfg.product = "nasdisk ramdisk".into();
