@@ -395,6 +395,11 @@ fn status_of(env: &Env) -> std::collections::BTreeMap<String, String> {
     text.lines().filter_map(|l| l.split_once(" = ")).map(|(k, v)| (k.to_string(), v.to_string())).collect()
 }
 
+#[cfg(target_os = "linux")]
+const SIGUSR1: i32 = 10;
+#[cfg(not(target_os = "linux"))]
+const SIGUSR1: i32 = 30;
+
 fn signal(server: &Server, sig: i32) {
     extern "C" {
         fn kill(pid: i32, sig: i32) -> i32;
@@ -449,7 +454,7 @@ fn detach_writes_everything_back_and_releases_the_volume() {
     random_io(&mut ini, &mut model, &mut rng, 400);
     ini.logout().unwrap();
     assert!(image_dirty(&env));
-    signal(&server, 10);
+    signal(&server, SIGUSR1);
     // serve stops by itself once the log is empty.
     let t = Instant::now();
     let mut server = server;

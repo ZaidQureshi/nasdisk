@@ -62,8 +62,7 @@ pub fn sleep(d: Duration) {
     }
 }
 
-/// SIGINT and SIGTERM stop; SIGUSR1 detaches, which only the Windows
-/// service otherwise offers (for the tests of that path).
+/// SIGINT and SIGTERM stop; SIGUSR1 detaches (`nasdisk detach` sends it).
 #[cfg(unix)]
 pub fn install() {
     extern "C" fn on_signal(_: i32) {
