@@ -79,7 +79,10 @@ pub struct TargetConfig {
     pub idle_ping: Option<std::time::Duration>,
     /// Once a response is ready, wait up to this long (spinning) for the
     /// responses of the other commands then running, and send them all
-    /// with one send call; `None`: send what is ready at once.
+    /// with one send call; `None`: send what is ready at once. A batch that
+    /// already holds 256 KiB goes at once: large reads keep the connection
+    /// busy anyway, and waiting would leave it idle. (Windows' initiator
+    /// stalls when small responses arrive microseconds apart.)
     pub coalesce: Option<std::time::Duration>,
     /// Leave at least this long between send calls, gathering the
     /// responses that become ready meanwhile (spinning); `None`: no gap.

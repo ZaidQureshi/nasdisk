@@ -253,6 +253,10 @@ impl Flow {
 /// told apart from those of R2Ts, which count up from 1.
 const PING_TTT: u32 = 0x8000_0000;
 
+/// With `coalesce`, a batch holding this many bytes goes without waiting
+/// for more responses: sending it keeps the connection busy for a while.
+const COALESCE_MAX_BYTES: usize = 256 * 1024;
+
 fn lock(flow: &Mutex<Flow>) -> MutexGuard<'_, Flow> {
     flow.lock().unwrap_or_else(|e| e.into_inner())
 }
@@ -1477,7 +1481,7 @@ impl Writer {
             }
             let now = Instant::now();
             let gathered = match wait_for {
-                Some((until, n)) => ready.len() >= n || now >= until,
+                Some((until, n)) => ready.len() >= n || now >= until || self.w.len() >= COALESCE_MAX_BYTES,
                 None => true,
             };
             if now >= gap_until && gathered {

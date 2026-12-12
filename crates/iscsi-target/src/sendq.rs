@@ -21,6 +21,8 @@ pub(crate) struct SendQueue<W> {
     run: usize,
     /// The data buffers that `parts` refer to.
     bufs: Vec<AlignedBuf>,
+    /// Bytes queued from `bufs`.
+    kept_len: usize,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -37,7 +39,14 @@ pub(crate) struct Kept(usize);
 
 impl<W: Write> SendQueue<W> {
     pub(crate) fn new(out: W) -> Self {
-        SendQueue { out, bytes: Vec::with_capacity(64 * 1024), parts: Vec::new(), run: 0, bufs: Vec::new() }
+        SendQueue {
+            out,
+            bytes: Vec::with_capacity(64 * 1024),
+            parts: Vec::new(),
+            run: 0,
+            bufs: Vec::new(),
+            kept_len: 0,
+        }
     }
 
     pub(crate) fn get_ref(&self) -> &W {
@@ -67,6 +76,7 @@ impl<W: Write> SendQueue<W> {
         self.end_run();
         if end > start {
             self.parts.push(Part::Data { buf: kept.0, start, end });
+            self.kept_len += end - start;
         }
         self.pad(end - start);
     }
@@ -89,6 +99,11 @@ impl<W: Write> SendQueue<W> {
         self.bytes.is_empty() && self.parts.is_empty()
     }
 
+    /// The bytes queued for the next send.
+    pub(crate) fn len(&self) -> usize {
+        self.bytes.len() + self.kept_len
+    }
+
     /// Sends everything queued in one vectored call (more if the socket
     /// takes it in pieces), then hands the kept buffers to `done`, also
     /// when the send failed.
@@ -108,6 +123,7 @@ impl<W: Write> SendQueue<W> {
         self.bytes.clear();
         self.parts.clear();
         self.run = 0;
+        self.kept_len = 0;
         for b in self.bufs.drain(..) {
             done(b);
         }
@@ -191,6 +207,9 @@ mod tests {
         q.pdu_kept(&header(2 * DIRECT_MIN, 3), k, 0, 2 * DIRECT_MIN);
         q.pdu_kept(&header(DIRECT_MIN - 1, 4), k, 2 * DIRECT_MIN, 3 * DIRECT_MIN - 1);
         q.pdu(&header(0, 5), &[]);
+        // Four headers, two data bytes and two of padding, one more byte
+        // of padding, and the kept pieces.
+        assert_eq!(q.len(), 4 * 48 + 2 + 2 + 1 + (3 * DIRECT_MIN - 1));
         let mut back = Vec::new();
         q.send(|b| back.push(b)).unwrap();
         assert_eq!(back.len(), 1);
@@ -209,6 +228,7 @@ mod tests {
         want.extend_from_slice(&header(0, 5).0);
         assert_eq!(sent(&q), want);
         // The queue is empty and usable again.
+        assert_eq!(q.len(), 0);
         q.pdu(&header(0, 6), &[]);
         q.send(|_| panic!("nothing kept")).unwrap();
         assert_eq!(q.out.calls.len(), 2);

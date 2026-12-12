@@ -997,6 +997,32 @@ fn coalesce_sends_the_responses_of_running_commands_together() {
     assert!(t.elapsed() < Duration::from_millis(250), "{:?}", t.elapsed());
 }
 
+/// With coalesce, a batch that holds a large read goes at once instead of
+/// waiting for a small read that is still running.
+#[test]
+fn coalesce_does_not_hold_back_a_large_read() {
+    let disk = GateDisk::new();
+    let (_target, mut ini) = gated_target(disk.clone(), |c| c.coalesce = Some(Duration::from_millis(500)));
+    let small = send_read1(&mut ini, 7);
+    disk.wait_waiting(1);
+    disk.open(0);
+    let t = Instant::now();
+    let mut cdb = [0u8; 10];
+    cdb[0] = 0x28;
+    cdb[7..9].copy_from_slice(&512u16.to_be_bytes()); // 256 KiB at LBA 0
+    let big = ini.command(&cdb, 0x80 | 0x40, 512 * BS as u32, &[]);
+    loop {
+        let p = ini.recv().unwrap();
+        assert_eq!((p.opcode(), p.itt()), (0x25, big));
+        if p.bhs[1] & 0x01 != 0 {
+            break;
+        }
+    }
+    assert!(t.elapsed() < Duration::from_millis(250), "the large read waited {:?}", t.elapsed());
+    disk.open(7);
+    assert_eq!(recv_n(&mut ini, 1), vec![(0x25, small)]);
+}
+
 /// With send_gap, a response that is ready soon after a send waits for the
 /// gap.
 #[test]
