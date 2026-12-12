@@ -77,6 +77,14 @@ pub fn card(theme: Theme) -> (Color32, Color32) {
     }
 }
 
+/// A text field's background and border.
+pub fn field(theme: Theme) -> (Color32, Color32) {
+    match theme {
+        Theme::Light => (Color32::WHITE, Color32::from_rgb(196, 202, 210)),
+        Theme::Dark => (Color32::from_rgb(24, 26, 30), Color32::from_rgb(72, 78, 88)),
+    }
+}
+
 /// The track a bar fills.
 pub fn track(theme: Theme) -> Color32 {
     match theme {

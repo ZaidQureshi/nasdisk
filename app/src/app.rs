@@ -625,12 +625,12 @@ impl App {
     fn step_nas(&mut self, ui: &mut Ui, theme: Theme) {
         Self::step_heading(ui, "Which NAS?", "nasdisk asks the NAS which volumes it offers over iSCSI.", theme);
         let w = &mut self.wizard;
-        labelled_text(ui, "NAS address (name or IP address)", &mut w.host, false);
-        labelled_text(ui, "Port", &mut w.port, false);
+        labelled_text(ui, theme, "NAS address (name or IP address)", &mut w.host, false);
+        labelled_text(ui, theme, "Port", &mut w.port, false);
         ui.add_space(4.0);
         ui.label(RichText::new("Sign-in, if the NAS asks for one (CHAP)").family(theme::semibold()));
-        labelled_text(ui, "User name", &mut w.chap_user, false);
-        labelled_text(ui, "Secret", &mut w.chap_secret, true);
+        labelled_text(ui, theme, "User name", &mut w.chap_user, false);
+        labelled_text(ui, theme, "Secret", &mut w.chap_secret, true);
         if let Some(e) = &w.error {
             ui.colored_label(theme::danger(theme), e);
         }
@@ -784,7 +784,7 @@ impl App {
     fn step_drive(&mut self, ui: &mut Ui, theme: Theme) {
         Self::step_heading(ui, "The drive", "How the drive appears on this computer.", theme);
         let w = &mut self.wizard;
-        labelled_text(ui, "Name (letters, digits and dashes)", &mut w.name, false);
+        labelled_text(ui, theme, "Name (letters, digits and dashes)", &mut w.name, false);
         let taken = self.drives.iter().any(|d| d.name == w.name.trim());
         let name_ok = valid_name(w.name.trim()) && !taken;
         if taken {
@@ -808,14 +808,14 @@ impl App {
                 .response
                 .labelled_by(l.id);
         } else {
-            labelled_text(ui, "Mount at (a folder)", &mut w.mount_at, false);
+            labelled_text(ui, theme, "Mount at (a folder)", &mut w.mount_at, false);
         }
         let formats = w.volume.and_then(|i| match &w.volumes {
             Some(Ok(v)) => v.get(i).map(|v| !matches!(v.contents, Contents::Nasdisk(_))),
             _ => None,
         });
         if formats == Some(true) {
-            labelled_text(ui, "Label", &mut w.label, false);
+            labelled_text(ui, theme, "Label", &mut w.label, false);
         }
         ui.checkbox(&mut w.at_startup, "Mount when the computer starts");
         let ok = name_ok && !w.mount_at.trim().is_empty();
@@ -1118,9 +1118,15 @@ fn drive_card(ui: &mut Ui, theme: Theme, v: &DriveView, name: &str, busy: bool) 
 }
 
 /// A text field with a label that screen readers announce with it.
-fn labelled_text(ui: &mut Ui, label: &str, value: &mut String, password: bool) {
+fn labelled_text(ui: &mut Ui, theme: Theme, label: &str, value: &mut String, password: bool) {
     let l = ui.label(label);
-    ui.add(TextEdit::singleline(value).password(password).desired_width(320.0)).labelled_by(l.id);
+    // A box of its own: egui's plain field is white on the white card.
+    let id = ui.make_persistent_id(("field", label));
+    let (fill, border) = theme::field(theme);
+    let border = if ui.memory(|m| m.has_focus(id)) { theme::accent(theme) } else { border };
+    let frame =
+        Frame::new().fill(fill).stroke(Stroke::new(1.0, border)).corner_radius(6).inner_margin(Margin::symmetric(8, 5));
+    ui.add(TextEdit::singleline(value).id(id).password(password).frame(frame).desired_width(320.0)).labelled_by(l.id);
 }
 
 /// Back and Next; `Some(true)` for Next, `Some(false)` for Back.

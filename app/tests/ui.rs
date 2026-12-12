@@ -121,6 +121,7 @@ fn add_a_drive_in_five_steps() {
     h.run();
     h.get_by_role_and_label(Role::TextInput, address).type_text("nas.local");
     h.run();
+    snapshot(&mut h, "add-nas");
     h.get_by_label("Find volumes").click();
     h.run();
 
@@ -148,6 +149,7 @@ fn add_a_drive_in_five_steps() {
     // Windows: a drive letter, the name's own letter when it is free.
     let letter = h.get_by_role_and_label(Role::ComboBox, "Drive letter");
     assert_eq!(letter.accesskit_node().value().as_deref(), Some("M:"));
+    snapshot(&mut h, "add-drive");
     h.get_by_label("Next").click();
     h.run();
 
