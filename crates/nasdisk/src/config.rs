@@ -35,6 +35,27 @@ pub struct NasLogin {
     pub chap: Option<(String, PathBuf)>,
 }
 
+/// How the served disk reaches this computer's programs.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Frontend {
+    /// An iSCSI target on the loopback address, which the operating
+    /// system's initiator logs in to (Windows).
+    Iscsi,
+    /// /dev/nbdN through the kernel's NBD driver (Linux).
+    Nbd,
+}
+
+impl Frontend {
+    /// The frontend of this operating system.
+    pub fn native() -> Frontend {
+        if cfg!(target_os = "linux") {
+            Frontend::Nbd
+        } else {
+            Frontend::Iscsi
+        }
+    }
+}
+
 /// Where the NAS volume is.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum NasSource {
@@ -50,6 +71,8 @@ pub struct Config {
     pub file: PathBuf,
     pub nas: NasSource,
     pub cache_path: PathBuf,
+    /// How the served disk reaches this computer's programs.
+    pub frontend: Frontend,
     /// Size for `cache-create`.
     pub cache_size: Option<u64>,
     /// Write log size for `cache-create`: 0 makes a write-through cache.
@@ -148,6 +171,7 @@ impl Config {
         let mut nas_chap_user = None;
         let mut nas_chap_secret_file = None;
         let mut nas_initiator_name = None;
+        let mut frontend = Frontend::native();
         let mut status_path = None;
         let mut log_path = None;
 
@@ -230,6 +254,14 @@ impl Config {
                 "nas_chap_user" => nas_chap_user = Some(v.to_string()),
                 "nas_chap_secret_file" => nas_chap_secret_file = Some(PathBuf::from(v)),
                 "nas_initiator_name" => nas_initiator_name = Some(iscsi_name(v).map_err(at)?),
+                "frontend" => {
+                    frontend = match v.to_ascii_lowercase().as_str() {
+                        "iscsi" => Frontend::Iscsi,
+                        "nbd" if cfg!(target_os = "linux") => Frontend::Nbd,
+                        "nbd" => return Err(at("frontend nbd works on Linux only".into())),
+                        _ => return Err(at("frontend must be iscsi or nbd".into())),
+                    }
+                }
                 "status_path" => status_path = Some(PathBuf::from(v)),
                 "log_path" => log_path = Some(PathBuf::from(v)),
                 _ => return Err(at(format!("unknown setting {k:?}"))),
@@ -288,6 +320,7 @@ impl Config {
             file: file.to_path_buf(),
             nas,
             cache_path: cache_path.ok_or("set cache_path")?,
+            frontend,
             cache_size,
             log_size,
             listen,
@@ -391,6 +424,15 @@ mod tests {
         assert_eq!(c.fetch_unit, 128 << 10);
         assert!(!c.warm_start && c.cache_writes);
         assert_eq!(c.listen.to_string(), "127.0.0.1:3260");
+        assert_eq!(c.frontend, Frontend::native());
+        assert_eq!(parse("nas_serial = a\ncache_path = x\nfrontend = iSCSI").unwrap().frontend, Frontend::Iscsi);
+        assert!(parse("nas_serial = a\ncache_path = x\nfrontend = nfs").unwrap_err().contains("iscsi or nbd"));
+        let nbd = parse("nas_serial = a\ncache_path = x\nfrontend = nbd");
+        if cfg!(target_os = "linux") {
+            assert_eq!(nbd.unwrap().frontend, Frontend::Nbd);
+        } else {
+            assert!(nbd.unwrap_err().contains("Linux only"));
+        }
         assert!(!parse("nas_serial = a\ncache_path = x\ncache_writes = no").unwrap().cache_writes);
     }
 

@@ -29,6 +29,7 @@ listen = 127.0.0.1:$PORT
 allowed_pids = any
 chap_secret_file = $DIR/chap.txt
 name = libiscsi
+frontend = iscsi
 CONF
 "$BIN" chap-create -c "$DIR/nasdisk.conf" >/dev/null
 "$BIN" cache-create -c "$DIR/nasdisk.conf" >/dev/null

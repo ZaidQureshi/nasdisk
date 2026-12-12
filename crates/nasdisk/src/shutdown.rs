@@ -91,6 +91,56 @@ pub fn install() {
     }
 }
 
+/// Signals the `nasdisk serve` of this configuration: SIGTERM to stop,
+/// SIGUSR1 to detach. Returns false if none is running. The process is the
+/// one the status file names, and it must hold the cache's lock (on Linux
+/// it must also be a nasdisk serve), so a stale status file never gets
+/// another process signalled.
+#[cfg(unix)]
+pub fn signal_serve(cfg: &crate::config::Config, r: Reason) -> Result<bool, String> {
+    extern "C" {
+        fn kill(pid: i32, sig: i32) -> i32;
+    }
+    #[cfg(any(target_os = "macos", target_os = "freebsd", target_os = "openbsd", target_os = "netbsd"))]
+    const SIGUSR1: i32 = 30;
+    #[cfg(not(any(target_os = "macos", target_os = "freebsd", target_os = "openbsd", target_os = "netbsd")))]
+    const SIGUSR1: i32 = 10;
+    const SIGTERM: i32 = 15;
+    match crate::lock::lock_cache(cfg) {
+        Ok(_) => return Ok(false),
+        Err(e) if e.contains("in use") => {}
+        Err(e) if e.contains("os error 13") => return Err(format!("{e}; run this as the user serve runs as")),
+        Err(e) => return Err(e),
+    }
+    let st = crate::status::read_status(&cfg.status_path)
+        .map_err(|e| format!("a nasdisk process holds the cache, but its status file is unreadable: {e}"))?;
+    let pid: i32 = st
+        .get("pid")
+        .and_then(|p| p.parse().ok())
+        .ok_or("a nasdisk process holds the cache, but its status file names no process")?;
+    #[cfg(target_os = "linux")]
+    {
+        let cmdline = std::fs::read(format!("/proc/{pid}/cmdline")).unwrap_or_default();
+        let args: Vec<&[u8]> = cmdline.split(|&b| b == 0).collect();
+        let is_serve = args.first().is_some_and(|a| a.ends_with(b"nasdisk")) && args.iter().any(|a| *a == b"serve");
+        if !is_serve {
+            return Err(format!(
+                "process {pid}, which the status file names, is not a nasdisk serve; the cache is held by another \
+                 nasdisk command"
+            ));
+        }
+    }
+    let sig = if r == Reason::Detach { SIGUSR1 } else { SIGTERM };
+    // SAFETY: kill(2) with plain integers.
+    if unsafe { kill(pid, sig) } != 0 {
+        let e = std::io::Error::last_os_error();
+        let hint =
+            if e.kind() == std::io::ErrorKind::PermissionDenied { "; run this as the user serve runs as" } else { "" };
+        return Err(format!("cannot signal process {pid}: {e}{hint}"));
+    }
+    Ok(true)
+}
+
 #[cfg(windows)]
 pub fn install() {
     const CTRL_CLOSE_EVENT: u32 = 2;

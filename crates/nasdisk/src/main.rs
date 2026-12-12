@@ -20,6 +20,8 @@ mod lock;
 mod nas;
 #[cfg_attr(windows, allow(dead_code))]
 mod nas_iscsi;
+#[cfg(target_os = "linux")]
+mod nbd;
 mod probe;
 mod ramdisk;
 mod readtree;
@@ -40,15 +42,17 @@ const USAGE: &str = "\
 Usage: nasdisk <command> [options]
 
 Commands:
-  serve          Serve the cached disk over iSCSI until stopped (Ctrl+C,
-                 or nasdisk stop)
+  serve          Serve the cached disk until stopped (Ctrl+C, or nasdisk
+                 stop): over iSCSI on the loopback address, or on Linux
+                 as /dev/nbdN (see frontend)
   service        install, uninstall or start the Windows service that
                  serves the disk from boot, or test-alert (Windows)
   stop           Stop the service, or a running serve, and wait until it
                  has stopped; refused while a program has the drive open
-                 (Windows)
-  detach         Have the service log the drive out, write everything
-                 back to the NAS, release the volume and stop (Windows)
+                 (on Linux: while /dev/nbdN is mounted or open)
+  detach         Have the service (Windows) or a running serve take the
+                 drive away, write everything back to the NAS, release
+                 the volume and stop; refused like stop
   status         Show what serve or the service is doing
   cache-create   Create the cache file and initialize it
   cache-info     Show the cache's state
@@ -95,8 +99,13 @@ fail at once), status_path and log_path (default NAME.status and
 NAME.log beside the configuration file: the status file, and the
 service's log), and nas_target, nas_portal (address[:port]),
 nas_chap_user and nas_chap_secret_file: the NAS login the service makes
-when Windows has no session to the NAS. Relative paths are relative to
-the configuration file's folder.
+when Windows has no session to the NAS. On Linux and macOS nasdisk logs
+in to the NAS itself with these, as nas_initiator_name (default
+iqn.2026-12.local.nasdisk.client:HOSTNAME; the NAS target must allow it).
+frontend: how this computer gets the disk: nbd (Linux, the default
+there: /dev/nbdN, needs root) or iscsi (the iSCSI target on listen; the
+default elsewhere). Relative paths are relative to the configuration
+file's folder.
 
 serve options:
   --login               Log the initiator in to the disk once it is
@@ -199,8 +208,10 @@ fn main() -> ExitCode {
         Some("service-run") => service::run(&args[1..]),
         #[cfg(windows)]
         Some("detach") => service::detach(&args[1..]),
+        #[cfg(unix)]
+        Some("detach") => serve::detach(&args[1..]),
         #[cfg(not(windows))]
-        Some("service" | "service-run" | "detach") => Err("the service works on Windows only".into()),
+        Some("service" | "service-run") => Err("the service works on Windows only (for now)".into()),
         Some("cache-create") => admin::cache_create(&args[1..]),
         Some("cache-info") => admin::cache_info(&args[1..]),
         Some("cache-discard") => admin::cache_discard(&args[1..]),

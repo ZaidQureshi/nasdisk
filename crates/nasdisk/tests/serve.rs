@@ -77,7 +77,7 @@ impl Env {
             conf,
             format!(
                 "nas_path = {}\nnas_sector = 4096\ncache_path = {}\ncache_size = 64M\nlisten = {addr}\n\
-                 allowed_pids = any\nchap_secret_file = {}\nname = e2e\nstats_interval = 1\n",
+                 allowed_pids = any\nchap_secret_file = {}\nname = e2e\nstats_interval = 1\nfrontend = iscsi\n",
                 nas.display(),
                 dir.join("cache.bin").display(),
                 dir.join("chap.txt").display()
@@ -470,6 +470,58 @@ fn detach_writes_everything_back_and_releases_the_volume() {
     assert_eq!(st["state"], "stopped");
     assert!(st["detached"].ends_with("everything is on the NAS, and the volume is released"), "{st:?}");
     assert!(st["detached_unix_ms"].parse::<u64>().is_ok(), "{st:?}");
+}
+
+/// Waits for a serve that was asked to stop by a command; returns its log.
+fn wait_exit(mut server: Server) -> String {
+    let t = Instant::now();
+    loop {
+        if let Some(status) = server.child.try_wait().unwrap() {
+            assert!(status.success(), "serve exited with {status}:\n{}", server.log());
+            return server.log();
+        }
+        assert!(t.elapsed() < Duration::from_secs(30), "serve did not stop:\n{}", server.log());
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+#[test]
+fn the_stop_and_detach_commands_reach_a_console_serve() {
+    let env = Env::with_log("commands", 64);
+    let c = env.conf.to_str().unwrap();
+    // Nothing runs yet.
+    assert!(nasdisk_ok(&["stop", "-c", c]).contains("is not running"));
+    let out = nasdisk(&["detach", "-c", c]);
+    assert!(!out.status.success() && String::from_utf8_lossy(&out.stderr).contains("is not running"), "{out:?}");
+
+    // stop: serve saves the cache map and exits; the writes stay in the log.
+    let server = env.start();
+    let mut ini = env.login();
+    let mut model = Model::new();
+    let mut rng = Rng(13);
+    random_io(&mut ini, &mut model, &mut rng, 200);
+    ini.logout().unwrap();
+    let out = nasdisk_ok(&["stop", "-c", c]);
+    assert!(out.contains("Stopped."), "{out}");
+    let log = wait_exit(server);
+    assert!(log.contains("closed: the cache map was saved"), "{log}");
+    assert_eq!(status_of(&env)["state"], "stopped");
+
+    // detach: everything is written back and the volume released.
+    let server = env.start();
+    let mut ini = env.login();
+    random_io(&mut ini, &mut model, &mut rng, 200);
+    ini.logout().unwrap();
+    assert!(image_dirty(&env));
+    let out = nasdisk_ok(&["detach", "-c", c]);
+    assert!(out.contains("Detached: everything is on the NAS"), "{out}");
+    let log = wait_exit(server);
+    assert!(log.contains("detached: everything is on the NAS, and the volume is released"), "{log}");
+    assert!(!image_dirty(&env), "{log}");
+    model.verify_nas_file(&env.nas);
+
+    // A stale status file never gets another process signalled.
+    assert!(nasdisk_ok(&["stop", "-c", c]).contains("is not running"));
 }
 
 #[test]

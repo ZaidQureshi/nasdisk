@@ -4,7 +4,7 @@
 //! in and out and reports to the Service Control Manager.
 
 use crate::admin::{fmt_size, open_cache, parse_args};
-use crate::config::{read_chap_secret, Config, NasSource};
+use crate::config::{read_chap_secret, Config, Frontend, NasSource};
 use crate::device::EngineDevice;
 use crate::lock;
 use crate::nas::nas_device;
@@ -128,6 +128,11 @@ pub fn serve(args: &[String]) -> Result<(), String> {
         }
     }));
     nasdisk_engine::set_warning_sink(|m| warn!("{}", m));
+    // Before any thread starts: the flag is inherited, not shared.
+    #[cfg(target_os = "linux")]
+    if cfg.frontend == Frontend::Nbd {
+        crate::nbd::mark_io_flusher();
+    }
     shutdown::install();
     #[cfg(windows)]
     shutdown::listen_for_stop(&cfg.name)?;
@@ -145,13 +150,21 @@ pub(crate) fn run(cfg: &Config, host: &mut dyn Host) -> Result<(), String> {
     host.state(State::Starting);
     info!("nasdisk {} starting with {}", env!("CARGO_PKG_VERSION"), cfg.file.display());
     let result = attach_and_serve(cfg, host, &mut status);
-    if let Err(e) = &result {
-        status.set_error(e);
+    // Failed before the volume and cache were locked.
+    if status.state() != State::Stopped {
+        finish(&mut status, &result);
     }
-    status.set_state(State::Stopped, None);
     host.state(State::Stopped);
     shutdown::finished();
     result
+}
+
+/// Writes how the serve ended to the status file.
+fn finish(status: &mut StatusFile, result: &Result<(), String>) {
+    if let Err(e) = result {
+        status.set_error(e);
+    }
+    status.set_state(State::Stopped, None);
 }
 
 /// The opened NAS volume and its description.
@@ -252,14 +265,30 @@ fn open_nas_volume(
 }
 
 fn attach_and_serve(cfg: &Config, host: &mut dyn Host, status: &mut StatusFile) -> Result<(), String> {
-    let chap = match &cfg.chap_secret_file {
-        Some(p) => Some(ChapCredentials { user: cfg.chap_user.clone(), secret: read_chap_secret(p)? }),
-        None => {
+    let chap = match (&cfg.chap_secret_file, cfg.frontend) {
+        (_, Frontend::Nbd) => None,
+        (Some(p), Frontend::Iscsi) => {
+            Some(ChapCredentials { user: cfg.chap_user.clone(), secret: read_chap_secret(p)? })
+        }
+        (None, Frontend::Iscsi) => {
             warn!("no chap_secret_file is set: logins to the disk need no password");
             None
         }
     };
     let _locks = (lock::lock_nas(cfg)?, lock::lock_cache(cfg)?);
+    let result = attach_locked(cfg, chap, host, status);
+    // While the locks are held: a stop or detach command that finds the
+    // cache free reads how this serve ended.
+    finish(status, &result);
+    result
+}
+
+fn attach_locked(
+    cfg: &Config,
+    chap: Option<ChapCredentials>,
+    host: &mut dyn Host,
+    status: &mut StatusFile,
+) -> Result<(), String> {
     let ssd = open_cache(cfg)?;
     // The cache's ID, for the ISID of nasdisk's own NAS logins.
     let cache_id = nasdisk_engine::format::read_superblock(&*ssd).ok().map(|sb| sb.cache_uuid.0);
@@ -352,9 +381,148 @@ fn attach_and_serve(cfg: &Config, host: &mut dyn Host, status: &mut StatusFile) 
     }
 }
 
-/// Serves the disk until a stop is requested or the listener fails; returns
-/// the target's final counters, and whether the serve ended in a finished
-/// detach.
+/// What serves the disk to this computer's programs.
+enum Served {
+    /// The iSCSI target on the loopback address, with its accepting thread
+    /// and the flag that ends it.
+    Iscsi { target: Arc<Target>, server: std::thread::JoinHandle<std::io::Result<()>>, stop: Arc<AtomicBool> },
+    /// /dev/nbdN.
+    #[cfg(target_os = "linux")]
+    Nbd(crate::nbd::Nbd),
+}
+
+impl Served {
+    fn start(
+        cfg: &Config,
+        engine: &Arc<Engine>,
+        chap: Option<ChapCredentials>,
+        serial: &str,
+    ) -> Result<Served, String> {
+        match cfg.frontend {
+            Frontend::Iscsi => {
+                let mut tc = TargetConfig::new(cfg.iqn.clone(), serial.to_string());
+                tc.alias = Some(format!("nasdisk {}", cfg.name));
+                tc.workers = cfg.workers;
+                tc.chap = chap;
+                tc.allowed_peer_pids = cfg.allowed_pids.clone();
+                tc.allowed_peer_services = cfg.allowed_services.clone();
+                let target = Target::new(tc, Arc::new(EngineDevice(engine.clone())));
+                let listener = bind(cfg.listen)?;
+                info!(
+                    "serving {} (serial {}) on {}{}",
+                    cfg.iqn,
+                    serial,
+                    cfg.listen,
+                    if target.config.chap.is_some() { " with CHAP" } else { "" }
+                );
+                let stop = Arc::new(AtomicBool::new(false));
+                let server = {
+                    let (target, stop) = (target.clone(), stop.clone());
+                    std::thread::Builder::new()
+                        .name("iscsi-accept".into())
+                        .spawn(move || iscsi_target::serve_until(listener, target, stop))
+                        .map_err(|e| e.to_string())?
+                };
+                Ok(Served::Iscsi { target, server, stop })
+            }
+            #[cfg(target_os = "linux")]
+            Frontend::Nbd => {
+                let nbd = crate::nbd::Nbd::attach(engine.clone(), &cfg.name, cfg.workers)?;
+                info!("serving the disk as {} (backend {})", nbd.device(), nbd.backend());
+                Ok(Served::Nbd(nbd))
+            }
+            #[cfg(not(target_os = "linux"))]
+            Frontend::Nbd => Err("frontend nbd works on Linux only".into()),
+        }
+    }
+
+    fn stats(&self) -> TargetStats {
+        match self {
+            Served::Iscsi { target, .. } => target.stats(),
+            #[cfg(target_os = "linux")]
+            Served::Nbd(n) => n.stats(),
+        }
+    }
+
+    /// Why serving ended by itself (the listener failed, or the device went
+    /// away), if it did.
+    fn ended(&self) -> Option<String> {
+        match self {
+            Served::Iscsi { server, .. } => server.is_finished().then(|| "the listener stopped".to_string()),
+            #[cfg(target_os = "linux")]
+            Served::Nbd(n) => n.lost().map(|why| format!("{} went away: {why}", n.device())),
+        }
+    }
+
+    /// Takes the disk away from this computer's programs before a stop or
+    /// detach; refused (saying why) while they use it. The iSCSI target has
+    /// nothing to do here: the host logs the initiator out.
+    fn release(&mut self) -> Result<(), String> {
+        match self {
+            Served::Iscsi { .. } => Ok(()),
+            #[cfg(target_os = "linux")]
+            Served::Nbd(n) => n.release(),
+        }
+    }
+
+    /// What the status file says about the drive, when the host says
+    /// nothing.
+    fn drive(&self) -> Option<String> {
+        match self {
+            Served::Iscsi { .. } => None,
+            #[cfg(target_os = "linux")]
+            Served::Nbd(n) => Some(n.describe()),
+        }
+    }
+
+    /// Stops serving; returns the final counters, or why the listener failed.
+    fn close(self, cfg: &Config) -> Result<TargetStats, String> {
+        match self {
+            Served::Iscsi { target, server, stop } => {
+                stop.store(true, Ordering::SeqCst);
+                let failed = if server.is_finished() {
+                    match server.join() {
+                        Ok(Ok(())) => None,
+                        Ok(Err(e)) => Some(format!("the listener failed: {e}")),
+                        Err(_) => Some("the listener thread panicked".to_string()),
+                    }
+                } else {
+                    info!("stopping");
+                    // The accept loop checks the flag after each connection.
+                    let _ = TcpStream::connect_timeout(&wake_address(cfg.listen), Duration::from_secs(2));
+                    let _ = server.join();
+                    None
+                };
+                let open = target.connections();
+                if open > 0 {
+                    warn!(
+                        "closing {} open connection(s); log the initiator out before stopping \
+                         (Disconnect-IscsiTarget), or Windows may report failed writes",
+                        open
+                    );
+                    target.disconnect_all();
+                    let t = Instant::now();
+                    while target.connections() > 0 && t.elapsed() < Duration::from_secs(5) {
+                        std::thread::sleep(Duration::from_millis(20));
+                    }
+                    if target.connections() > 0 {
+                        error!("{} connection(s) did not end; closing the cache anyway", target.connections());
+                    }
+                }
+                failed.map_or(Ok(target.stats()), Err)
+            }
+            #[cfg(target_os = "linux")]
+            Served::Nbd(n) => {
+                info!("stopping");
+                Ok(n.stop())
+            }
+        }
+    }
+}
+
+/// Serves the disk until a stop is requested or serving ends by itself;
+/// returns the frontend's final counters, and whether the serve ended in a
+/// finished detach.
 fn serve_disk(
     cfg: &Config,
     engine: &Arc<Engine>,
@@ -364,44 +532,29 @@ fn serve_disk(
 ) -> Result<(TargetStats, bool), String> {
     let uuid: String = engine.image().image_uuid.to_string().chars().filter(|c| *c != '-').collect();
     let serial = format!("NASDISK{}", uuid[..16].to_ascii_uppercase());
-    let mut tc = TargetConfig::new(cfg.iqn.clone(), serial.clone());
-    tc.alias = Some(format!("nasdisk {}", cfg.name));
-    tc.workers = cfg.workers;
-    tc.chap = chap;
-    tc.allowed_peer_pids = cfg.allowed_pids.clone();
-    tc.allowed_peer_services = cfg.allowed_services.clone();
-    let target = Target::new(tc, Arc::new(EngineDevice(engine.clone())));
-
-    let listener = bind(cfg.listen)?;
-    info!(
-        "serving {} (serial {}) on {}{}",
-        cfg.iqn,
-        serial,
-        cfg.listen,
-        if target.config.chap.is_some() { " with CHAP" } else { "" }
-    );
-    let stop = Arc::new(AtomicBool::new(false));
-    let server = {
-        let (target, stop) = (target.clone(), stop.clone());
-        std::thread::Builder::new()
-            .name("iscsi-accept".into())
-            .spawn(move || iscsi_target::serve_until(listener, target, stop))
-            .map_err(|e| e.to_string())?
-    };
+    let mut served = Served::start(cfg, engine, chap, &serial)?;
 
     let cx = Cx { cfg, engine, serial: &serial };
     status.set_state(State::Serving, Some((&engine.stats(), &engine.link_status())));
     host.state(State::Serving);
     host.serving(&cx);
+    let drive = |host: &dyn Host, served: &Served| {
+        let d = host.drive();
+        match served.drive() {
+            Some(s) if d == "-" => s,
+            _ => d,
+        }
+    };
 
     let interval = Duration::from_secs(cfg.stats_interval);
-    let (mut last, mut last_target, mut last_at) = (engine.stats(), target.stats(), Instant::now());
+    let (mut last, mut last_target, mut last_at) = (engine.stats(), served.stats(), Instant::now());
     let mut last_outages = 0;
     let mut next = last_at + interval;
     let mut detaching = false;
     let mut finished_detach = false;
     loop {
-        if server.is_finished() {
+        if let Some(why) = served.ended() {
+            warn!("{why}; stopping");
             break;
         }
         if let Some(reason) = shutdown::reason() {
@@ -410,11 +563,11 @@ fn serve_disk(
                 status.set_state(State::Stopping, None);
                 host.state(State::Stopping);
                 host.shutdown_drive(&cx);
-                status.set_drive(&host.drive());
+                status.set_drive(&drive(host, &served));
                 break;
             }
-            let released = host.release_drive(&cx);
-            status.set_drive(&host.drive());
+            let released = if detaching { Ok(()) } else { served.release().and_then(|()| host.release_drive(&cx)) };
+            status.set_drive(&drive(host, &served));
             match released {
                 Ok(()) if reason == Reason::Stop => {
                     status.set_state(State::Stopping, None);
@@ -447,12 +600,12 @@ fn serve_disk(
         }
         shutdown::sleep(Duration::from_millis(250));
         host.tick(&cx);
-        status.set_drive(&host.drive());
+        status.set_drive(&drive(host, &served));
         let at = Instant::now();
         let (now, link) = (engine.stats(), engine.link_status());
         status.tick(&now, &link);
         if !interval.is_zero() && at >= next {
-            let now_target = target.stats();
+            let now_target = served.stats();
             let d = now.since(&last);
             let note = link_note(&link, last_outages);
             if d.read_ops + d.write_ops + d.flush_ops + d.unmap_ops + d.wb_writes + d.wb_batches + d.wb_verifies > 0
@@ -478,38 +631,8 @@ fn serve_disk(
             }
         }
     }
-
-    stop.store(true, Ordering::SeqCst);
-    let failed = if server.is_finished() {
-        match server.join() {
-            Ok(Ok(())) => None,
-            Ok(Err(e)) => Some(format!("the listener failed: {e}")),
-            Err(_) => Some("the listener thread panicked".to_string()),
-        }
-    } else {
-        info!("stopping");
-        // The accept loop checks the flag after each connection.
-        let _ = TcpStream::connect_timeout(&wake_address(cfg.listen), Duration::from_secs(2));
-        let _ = server.join();
-        None
-    };
-    let open = target.connections();
-    if open > 0 {
-        warn!(
-            "closing {} open connection(s); log the initiator out before stopping (Disconnect-IscsiTarget), or \
-             Windows may report failed writes",
-            open
-        );
-        target.disconnect_all();
-        let t = Instant::now();
-        while target.connections() > 0 && t.elapsed() < Duration::from_secs(5) {
-            std::thread::sleep(Duration::from_millis(20));
-        }
-        if target.connections() > 0 {
-            error!("{} connection(s) did not end; closing the cache anyway", target.connections());
-        }
-    }
-    failed.map_or(Ok((target.stats(), finished_detach)), Err)
+    let stats = served.close(cfg)?;
+    Ok((stats, finished_detach))
 }
 
 /// Where to connect to reach a listener bound to `listen`.
@@ -730,10 +853,85 @@ pub fn stop(args: &[String]) -> Result<(), String> {
             }
         }
     }
-    #[cfg(not(windows))]
+    #[cfg(unix)]
     {
-        let _ = cfg;
-        Err("stop works on Windows only; send SIGTERM or SIGINT to the serve process".into())
+        let asked = status::unix_ms(std::time::SystemTime::now());
+        if !shutdown::signal_serve(&cfg, Reason::Stop)? {
+            println!("nasdisk serve for {:?} is not running.", cfg.name);
+            return Ok(());
+        }
+        // serve holds the cache lock until it exits.
+        let t = Instant::now();
+        loop {
+            if lock::lock_cache(&cfg).is_ok() {
+                println!("Stopped.");
+                return Ok(());
+            }
+            if let Some(why) = refusal(&cfg, asked) {
+                return Err(format!("serve refused to stop: {why}"));
+            }
+            if t.elapsed() > Duration::from_secs(120) {
+                return Err("serve was asked to stop two minutes ago and is still running; see nasdisk status".into());
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
+    }
+}
+
+/// Why a stop or detach asked for at `asked` (unix ms) was refused, if the
+/// status file says it was.
+#[cfg(unix)]
+fn refusal(cfg: &Config, asked: u64) -> Option<String> {
+    let st = status::read_status(&cfg.status_path).ok()?;
+    let at: u64 = st.get("stop_refused_unix_ms")?.parse().ok()?;
+    (at >= asked).then(|| st.get("stop_refused").cloned().unwrap_or_default())
+}
+
+/// `nasdisk detach` for a console serve (Linux, macOS): takes the drive
+/// away, writes everything back, releases the volume and stops, then says
+/// how it went. Refused while the drive is in use.
+#[cfg(unix)]
+pub fn detach(args: &[String]) -> Result<(), String> {
+    let cfg = parse_args(args, |_, _| Ok(false))?;
+    let asked = status::unix_ms(std::time::SystemTime::now());
+    if !shutdown::signal_serve(&cfg, Reason::Detach)? {
+        return Err(format!("nasdisk serve for {:?} is not running", cfg.name));
+    }
+    println!("Asked serve to detach...");
+    let t = Instant::now();
+    let mut last_print = Instant::now() - Duration::from_secs(10);
+    loop {
+        if lock::lock_cache(&cfg).is_ok() {
+            // serve wrote how it ended before it let go of the cache.
+            let st = status::read_status(&cfg.status_path).unwrap_or_default();
+            let detached = st.get("detached_unix_ms").and_then(|v| v.parse::<u64>().ok()).is_some_and(|at| at >= asked);
+            return match st.get("error") {
+                Some(e) => Err(format!("serve stopped with an error: {e}")),
+                None if !detached => Err("serve stopped before everything was written back (another stop came \
+                                          first?); the rest is written back when it starts again"
+                    .into()),
+                None => {
+                    println!("Detached: everything is on the NAS, and the volume is released.");
+                    Ok(())
+                }
+            };
+        }
+        if let Some(why) = refusal(&cfg, asked) {
+            return Err(format!("serve refused to detach: {why}"));
+        }
+        let st = status::read_status(&cfg.status_path).unwrap_or_default();
+        if st.get("state").map(String::as_str) == Some("detaching") && last_print.elapsed() >= Duration::from_secs(5) {
+            println!(
+                "  {} left to write back; NAS {}",
+                st.get("detach_left").map_or("?", |s| s),
+                st.get("nas").map_or("?", |s| s)
+            );
+            last_print = Instant::now();
+        }
+        if t.elapsed() > Duration::from_secs(3600) {
+            return Err("serve has been detaching for an hour; see nasdisk status".into());
+        }
+        std::thread::sleep(Duration::from_millis(500));
     }
 }
 
