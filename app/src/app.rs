@@ -35,6 +35,7 @@ enum Job {
     /// Remove the drive; and its cache?
     Remove(Box<DriveInfo>, bool),
     ResizeCache(Box<DriveInfo>, CacheChange),
+    Grow(Box<DriveInfo>),
 }
 
 /// What comes back.
@@ -56,7 +57,11 @@ enum Reply {
         drive: String,
         result: Result<String, String>,
     },
-    /// A step of a set up, remove or resize has started.
+    Grown {
+        drive: String,
+        result: Result<String, String>,
+    },
+    /// A step of a set up, remove, resize or grow has started.
     Progress(String),
 }
 
@@ -72,6 +77,7 @@ fn run_job(b: &dyn Backend, job: Job, progress: &dyn Fn(&str)) -> Reply {
         Job::SetUp(plan) => Reply::SetUp(b.set_up(&plan, progress)),
         Job::Remove(d, delete_cache) => Reply::Removed { result: b.remove(&d, delete_cache, progress), drive: d.name },
         Job::ResizeCache(d, change) => Reply::Resized { result: b.resize_cache(&d, &change, progress), drive: d.name },
+        Job::Grow(d) => Reply::Grown { result: b.grow(&d, progress), drive: d.name },
     }
 }
 
@@ -197,6 +203,15 @@ struct Resizing {
     shown: bool,
 }
 
+/// Grow the drive, asked for on the Manage screen.
+struct Growing {
+    name: String,
+    running: bool,
+    error: Option<String>,
+    /// Scrolled into view already.
+    shown: bool,
+}
+
 /// A line under the top bar: what the last change did.
 struct Message {
     text: String,
@@ -228,6 +243,7 @@ pub struct App {
     progress: Vec<String>,
     removal: Option<Removal>,
     resizing: Option<Resizing>,
+    growing: Option<Growing>,
 }
 
 impl App {
@@ -265,6 +281,7 @@ impl App {
             progress: Vec::new(),
             removal: None,
             resizing: None,
+            growing: None,
         }
     }
 
@@ -379,6 +396,24 @@ impl App {
                     self.drives_pending = false;
                     self.refresh();
                 }
+                Reply::Grown { drive, result } => {
+                    self.busy.remove(&drive);
+                    match result {
+                        Ok(t) => {
+                            self.message = Some(Message { text: format!("Done: {t}."), error: false });
+                            self.growing = None;
+                            self.progress.clear();
+                        }
+                        Err(e) => {
+                            if let Some(g) = self.growing.as_mut().filter(|g| g.name == drive) {
+                                g.running = false;
+                                g.error = Some(e);
+                            }
+                        }
+                    }
+                    self.drives_pending = false;
+                    self.refresh();
+                }
             }
         }
     }
@@ -453,6 +488,9 @@ impl App {
                     }
                     if !self.resizing.as_ref().is_some_and(|r| r.running) {
                         self.resizing = None;
+                    }
+                    if !self.growing.as_ref().is_some_and(|g| g.running) {
+                        self.growing = None;
                     }
                 }
                 ui.add_space(4.0);
@@ -687,9 +725,12 @@ impl App {
             self.removal_card(ui, theme, &d);
         } else if self.resizing.as_ref().is_some_and(|r| r.name == name) {
             self.resize_card(ui, theme, &d);
+        } else if self.growing.as_ref().is_some_and(|g| g.name == name) {
+            self.grow_card(ui, theme, &d);
         } else {
             let mut ask_remove = false;
             let mut ask_resize = false;
+            let mut ask_grow = false;
             let mut allow = false;
             let cache = cache_now(&d);
             card(ui, theme, |ui| {
@@ -702,14 +743,12 @@ impl App {
                     allow = ui.add_enabled(!busy, Button::new("Mount and unmount without asking")).clicked();
                     ui.add_space(6.0);
                 }
-                ui.label(
-                    RichText::new(if self.windows {
-                        "Growing the drive, once its volume is bigger on the NAS, comes with the next step of the app."
-                    } else {
-                        "Resizing the cache and growing the drive come to Linux and macOS with a later step of the app."
-                    })
-                    .color(theme::weak(theme)),
-                );
+                if !self.windows {
+                    ui.label(
+                        RichText::new("Resizing the cache and growing the drive come to Linux and macOS later.")
+                            .color(theme::weak(theme)),
+                    );
+                }
                 ui.horizontal_wrapped(|ui| {
                     let resize = ui
                         .add_enabled(self.windows && cache.is_some() && !busy, Button::new("Resize the cache\u{2026}"));
@@ -722,8 +761,14 @@ impl App {
                             "Wait for the change under way"
                         })
                         .clicked();
-                    ui.add_enabled(false, Button::new("Grow the drive"))
-                        .on_disabled_hover_text("Comes with the next step");
+                    ask_grow = ui
+                        .add_enabled(self.windows && !busy, Button::new("Grow the drive\u{2026}"))
+                        .on_disabled_hover_text(if self.windows {
+                            "Wait for the change under way"
+                        } else {
+                            "Comes to Linux and macOS later"
+                        })
+                        .clicked();
                     ask_remove = ui.add_enabled(!busy, Button::new("Remove\u{2026}")).clicked();
                 });
             });
@@ -738,6 +783,10 @@ impl App {
                     error: None,
                     shown: false,
                 });
+                self.progress.clear();
+            }
+            if ask_grow {
+                self.growing = Some(Growing { name: name.to_string(), running: false, error: None, shown: false });
                 self.progress.clear();
             }
             if let (true, Some(c)) = (ask_resize, &cache) {
@@ -947,6 +996,58 @@ impl App {
             self.message = None;
             self.busy.insert(d.name.clone());
             self.worker.send(Job::ResizeCache(Box::new(d.clone()), change));
+        }
+    }
+
+    /// Says what growing the drive takes and does, then how it goes.
+    fn grow_card(&mut self, ui: &mut Ui, theme: Theme, d: &DriveInfo) {
+        let Some(g) = self.growing.as_mut() else { return };
+        let mut go = false;
+        let mut cancel = false;
+        card(ui, theme, |ui| {
+            ui.label(RichText::new(format!("Grow {}", d.name)).family(theme::semibold()).size(16.0));
+            ui.label(
+                "First make the drive's volume bigger on the NAS (on TrueNAS, edit the zvol under Datasets and give \
+                 it a bigger size). Then Grow makes the drive and its file system fill the volume. What the drive \
+                 holds stays, and so does its cache.",
+            );
+            if d.service_state == "running" {
+                ui.label(
+                    "The drive is unmounted for a moment and mounted again: programs must close their files on it \
+                     first.",
+                );
+            }
+            if let Some(size) = d.volumes.iter().find_map(|v| v.size_bytes) {
+                ui.label(RichText::new(format!("The drive is {} now.", view::size(size))).color(theme::weak(theme)));
+            }
+            steps(ui, theme, &self.progress, g.running, g.error.is_some());
+            if let Some(e) = &g.error {
+                ui.colored_label(theme::danger(theme), capitalized(e));
+            }
+            ui.add_space(6.0);
+            ui.horizontal(|ui| {
+                cancel = ui.add_enabled(!g.running, Button::new("Cancel")).clicked();
+                go = ui.add_enabled(!g.running, primary_button(theme, "Grow the drive")).clicked();
+                if g.running && self.progress.is_empty() {
+                    ui.spinner();
+                    ui.label("Waiting for permission\u{2026}");
+                }
+            });
+        });
+        if !g.shown {
+            g.shown = true;
+            ui.scroll_to_cursor(Some(Align::Max));
+        }
+        if cancel {
+            self.growing = None;
+            self.progress.clear();
+        } else if go {
+            g.running = true;
+            g.error = None;
+            self.progress.clear();
+            self.message = None;
+            self.busy.insert(d.name.clone());
+            self.worker.send(Job::Grow(Box::new(d.clone())));
         }
     }
 

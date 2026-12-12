@@ -46,9 +46,10 @@ mod status;
 mod systemd;
 
 use iscsi_target::params::Prefs;
-use iscsi_target::{info, logging, Target, TargetConfig};
+use iscsi_target::{info, logging, warn, Target, TargetConfig};
 use ramdisk::RamDisk;
 use std::net::TcpListener;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::Arc;
 
@@ -92,6 +93,10 @@ Commands:
                  another disk, from a request on standard input: write
                  everything back, release the volume, make the new cache
                  and mount the drive again (Windows for now)
+  grow           Make a drive as big as its NAS volume, once the volume is
+                 bigger on the NAS, from a request naming it on standard
+                 input: unmount it, grow it and its file system, and mount
+                 it again; what it holds stays (Windows for now)
   mount          Mount a drive set up as a service, from a request naming
                  it on standard input: start its service (Windows for now)
   unmount        Unmount it: stop its service, refused while a program has
@@ -106,6 +111,9 @@ Commands:
   image-format   Format the NAS volume for nasdisk (DESTROYS ITS DATA)
   image-info     Show the NAS volume's header
   image-release  Untie the volume from a lost cache's write log
+  image-grow     Make the drive as big as the NAS volume, once the volume
+                 is bigger on the NAS (not while the drive is served; its
+                 file system is grown afterwards)
   chap-create    Write a new random CHAP secret for the loopback login
   list-disks     List the disks Windows sees, with their serial numbers
   ram-target     Serve a RAM disk over iSCSI (to benchmark the loopback
@@ -121,7 +129,7 @@ Commands:
                  threads, as a game loads its files (only reads)
 
 All commands but drives, local-disks, nas-find, setup, remove,
-resize-cache, mount, unmount, allow-mount, list-disks, ram-target,
+resize-cache, grow, mount, unmount, allow-mount, list-disks, ram-target,
 probe-flush, bench-read and read-tree need --config FILE (or -c FILE), the
 configuration file. Example:
 
@@ -186,7 +194,7 @@ nas-find options:
                         Windows initiator's, else nas_initiator_name's
                         default)
 
-setup, remove, resize-cache, mount, unmount and allow-mount options:
+setup, remove, resize-cache, grow, mount, unmount and allow-mount options:
   --pipe NAME           Read the request from, and write progress to, the
                         pipe the nasdisk app made (Windows)
   The request is key = value lines, up to a line \"end\". setup needs name,
@@ -198,8 +206,8 @@ setup, remove, resize-cache, mount, unmount and allow-mount options:
   data), label (the name) and at_startup (yes). remove needs name and takes
   delete_cache (yes). resize-cache needs name and cache_size, and takes
   log_size (the one it has) and cache_dir (where it is). mount, unmount and
-  allow-mount need name. Progress comes as \"step:\" lines, then \"done:\"
-  or \"error:\".
+  allow-mount need name, and so does grow. Progress comes as \"step:\"
+  lines, then \"done:\" or \"error:\".
 
 cache-create options:
   --size SIZE           Cache size (default: cache_size)
@@ -250,6 +258,10 @@ ram-target options:
   --chap-user NAME      With --chap-secret-file: logins need CHAP (by
                         default they need no authentication)
   --chap-secret-file F  The CHAP secret, as chap-create writes it
+  --resize-file FILE    A file to watch: when it holds a bigger size (such
+                        as 10G), the disk grows to it, as a zvol made
+                        bigger on the NAS does (for tests)
+  --max-size SIZE       The most --resize-file can make it (default: --size)
   -v, --verbose         More logging (repeat for protocol traces)
   -q, --quiet           Warnings and errors only
 
@@ -306,6 +318,7 @@ fn main() -> ExitCode {
         Some("unmount") => setup::unmount(&args[1..]),
         Some("allow-mount") => setup::allow_mount(&args[1..]),
         Some("resize-cache") => setup::resize_cache(&args[1..]),
+        Some("grow") => setup::grow(&args[1..]),
         #[cfg(windows)]
         Some("service") => service::command(&args[1..]),
         #[cfg(windows)]
@@ -328,6 +341,7 @@ fn main() -> ExitCode {
         Some("cache-info") => admin::cache_info(&args[1..]),
         Some("cache-discard") => admin::cache_discard(&args[1..]),
         Some("image-release") => admin::image_release(&args[1..]),
+        Some("image-grow") => admin::image_grow(&args[1..]),
         Some("image-format") => admin::image_format(&args[1..]),
         Some("image-info") => admin::image_info(&args[1..]),
         Some("chap-create") => admin::chap_create(&args[1..]),
@@ -400,6 +414,8 @@ fn ram_target(args: &[String]) -> Result<(), String> {
     let mut vendor = None;
     let mut chap_user = None;
     let mut chap_secret_file = None;
+    let mut resize_file = None;
+    let mut max_size = None;
 
     let mut it = args.iter();
     while let Some(a) = it.next() {
@@ -439,6 +455,8 @@ fn ram_target(args: &[String]) -> Result<(), String> {
             }
             "--chap-user" => chap_user = Some(value(&mut it, a)?.to_string()),
             "--chap-secret-file" => chap_secret_file = Some(value(&mut it, a)?.to_string()),
+            "--resize-file" => resize_file = Some(PathBuf::from(value(&mut it, a)?)),
+            "--max-size" => max_size = Some(parse_size(value(&mut it, a)?)?),
             "-v" | "--verbose" => level = (level + 1).min(logging::TRACE),
             "-vv" => level = logging::TRACE,
             "-q" | "--quiet" => level = logging::WARN,
@@ -459,7 +477,15 @@ fn ram_target(args: &[String]) -> Result<(), String> {
 
     // 4 KiB physical blocks behind 512-byte ones, 64 KiB behind 4 KiB ones
     // (as a TrueNAS zvol with its default block size).
-    let dev = Arc::new(RamDisk::new(size, block, if block == 512 { 3 } else { 4 }));
+    let room = max_size.unwrap_or(size);
+    if room < size {
+        return Err("--max-size cannot be smaller than --size".into());
+    }
+    let dev = Arc::new(RamDisk::with_room(size, room, block, if block == 512 { 3 } else { 4 }));
+    if let Some(file) = resize_file {
+        let dev = dev.clone();
+        std::thread::spawn(move || watch_resize_file(&file, &dev));
+    }
     if prefault {
         let t = std::time::Instant::now();
         dev.prefault();
@@ -489,6 +515,25 @@ fn ram_target(args: &[String]) -> Result<(), String> {
         if target.config.chap.is_some() { " with CHAP" } else { "" }
     );
     iscsi_target::serve(listener, target).map_err(|e| e.to_string())
+}
+
+/// Grows the RAM disk when `file` holds a bigger size, as a zvol made bigger
+/// on the NAS grows.
+fn watch_resize_file(file: &Path, dev: &RamDisk) {
+    let mut last = String::new();
+    loop {
+        std::thread::sleep(std::time::Duration::from_millis(500));
+        let Ok(text) = std::fs::read_to_string(file) else { continue };
+        let text = text.trim().to_string();
+        if text == last {
+            continue;
+        }
+        match parse_size(&text).and_then(|bytes| dev.grow(bytes)) {
+            Ok(()) => info!("the RAM disk is now {text}"),
+            Err(e) => warn!("cannot make the RAM disk {text}: {e}"),
+        }
+        last = text;
+    }
 }
 
 #[cfg(test)]

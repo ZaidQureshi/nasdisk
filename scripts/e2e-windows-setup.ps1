@@ -285,6 +285,9 @@ $NasSerial = 'E2ENAS0001'
 $NasUser = 'e2e-user'
 $NasSecret = 'E2eNasSecret42'
 $NasSecretFile = Join-Path $Out 'nas-secret.txt'
+# Writing a size here makes the stand-in NAS's volume bigger, as making a
+# zvol bigger on a NAS does.
+$NasSizeFile = Join-Path $Out 'nas-size.txt'
 $NasSecret | Set-Content -Path $NasSecretFile -NoNewline
 $nas = $null
 # This account, and the entry that lets it mount and unmount a drive in the
@@ -320,7 +323,8 @@ try {
     # The NAS.
     $nas = Start-Process -FilePath $Exe -PassThru -NoNewWindow `
         -RedirectStandardOutput (Join-Path $Out 'ram-target.out') -RedirectStandardError (Join-Path $Out 'ram-target.log') `
-        -ArgumentList @('ram-target', '--listen', "127.0.0.1:$NasPort", '--size', '6G', '--block-size', '4096',
+        -ArgumentList @('ram-target', '--listen', "127.0.0.1:$NasPort", '--size', '6G', '--max-size', '10G',
+            '--resize-file', "`"$NasSizeFile`"", '--block-size', '4096',
             '--vendor', 'TESTNAS', '--serial', $NasSerial, '--iqn', $NasTarget,
             '--chap-user', $NasUser, '--chap-secret-file', "`"$NasSecretFile`"")
     $up = Wait-Until { (Get-Content (Join-Path $Out 'ram-target.log') -Raw -ErrorAction SilentlyContinue) -match 'serving a' } 15
@@ -451,6 +455,19 @@ try {
     } else {
         Write-Host 'No second disk with room: moving the cache is not tried.'
     }
+
+    # Grow: once the volume is bigger on the NAS, the drive and its file
+    # system fill it, and what it holds stays.
+    $r = Invoke-Nasdisk 'grow-no-bigger' @('grow') "name = e2e`nend`n"
+    $back = Wait-Until { Test-Path $file } 60
+    Result ($r.Code -ne 0 -and (Outcome $r) -match 'bigger on the NAS first' -and $back) 'grow says the volume is no bigger yet, and the drive comes back' (Outcome $r)
+    $before = (Get-Volume -DriveLetter $L1[0]).Size
+    '8G' | Set-Content -Path $NasSizeFile -NoNewline
+    Start-Sleep -Seconds 2
+    $r = Invoke-Nasdisk 'grow' @('grow') "name = e2e`nend`n"
+    $back = Wait-Until { Test-Path $file } 60
+    $after = (Get-Volume -DriveLetter $L1[0]).Size
+    Result ($r.Code -eq 0 -and (Outcome $r) -match '^done: ' -and $back -and (Get-FileHash $file).Hash -eq $hash -and $after -gt $before + 1.5GB) 'grow makes the drive and its file system fill the bigger volume, with the file' "$(Outcome $r) (file system $before to $after bytes)"
 
     # Refused while the drive exists, and nothing changes.
     $r = Invoke-Nasdisk 'setup-same-name' @('setup') (Request $req)

@@ -451,6 +451,43 @@ pub fn cache_discard(args: &[String]) -> Result<(), String> {
     Ok(())
 }
 
+/// `image-grow`: once the volume is bigger on the NAS, makes the drive as
+/// big as the volume allows. What the drive holds stays, and so does its
+/// cache (the generation is kept, so it starts warm). Only while nothing
+/// serves the drive; its file system is grown afterwards, once it is
+/// mounted.
+pub fn image_grow(args: &[String]) -> Result<(), String> {
+    let cfg = parse_args(args, |_, _| Ok(false))?;
+    let _lock = lock::lock_nas(&cfg)?;
+    #[cfg(windows)]
+    if let NasSource::Serial(serial) = &cfg.nas {
+        let d = nasdisk_engine::win::find_disk_by_serial(serial).map_err(|e| e.to_string())?;
+        nasdisk_engine::win::update_disk_size(d.number)
+            .map_err(|e| format!("cannot have Windows read the size of disk {} again: {e}", d.number))?;
+    }
+    let (nas, desc) = open_nas(&cfg, false)?;
+    println!("NAS volume: {desc}");
+    let (header, copy) = match format::read_image(&*nas).map_err(|e| format!("no valid nasdisk header: {e}"))? {
+        ImageState::Blank => return Err("the volume is blank (not formatted)".into()),
+        ImageState::Formatted { header, copy } => (header, copy),
+    };
+    let line = format::LINE_SIZE;
+    let room = nas.size().saturating_sub(header.data_offset) / line * line;
+    if room <= header.virtual_size {
+        return Err(format!(
+            "the NAS volume ({}) has no room for a bigger drive than the {} it is: make the volume bigger on the \
+             NAS first",
+            fmt_size(nas.size()),
+            fmt_size(header.virtual_size)
+        ));
+    }
+    let (grown, _) = format::write_next_image(&*nas, &header, copy, |h| h.virtual_size = room)
+        .map_err(|e| format!("cannot write the volume's header: {e}"))?;
+    nas.flush().map_err(|e| format!("cannot flush the volume: {e}"))?;
+    println!("Grew the drive from {} to {}.", fmt_size(header.virtual_size), fmt_size(grown.virtual_size));
+    Ok(())
+}
+
 /// `image-release`: unties a volume from the cache whose write log it is
 /// marked as depending on, for when that cache is lost.
 pub fn image_release(args: &[String]) -> Result<(), String> {

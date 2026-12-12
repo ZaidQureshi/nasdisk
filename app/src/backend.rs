@@ -131,6 +131,9 @@ pub trait Backend: Send + Sync {
     /// Gives the drive a new, empty cache: everything is written back
     /// first, and the drive is mounted again if it was.
     fn resize_cache(&self, d: &DriveInfo, change: &CacheChange, progress: &dyn Fn(&str)) -> Result<String, String>;
+    /// Makes the drive and its file system fill its volume on the NAS, once
+    /// the volume is bigger there. What it holds stays.
+    fn grow(&self, d: &DriveInfo, progress: &dyn Fn(&str)) -> Result<String, String>;
     /// The time, in Unix seconds.
     fn now(&self) -> u64 {
         SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs())
@@ -360,6 +363,10 @@ impl Backend for System {
     fn resize_cache(&self, d: &DriveInfo, change: &CacheChange, progress: &dyn Fn(&str)) -> Result<String, String> {
         let request = resize_request(&d.name, change)?;
         crate::elevate::run_with_request(&self.nasdisk, "resize-cache", &request, progress)
+    }
+
+    fn grow(&self, d: &DriveInfo, progress: &dyn Fn(&str)) -> Result<String, String> {
+        crate::elevate::run_with_request(&self.nasdisk, "grow", &format!("name = {}\n", d.name), progress)
     }
 }
 
@@ -828,6 +835,45 @@ impl Backend for Demo {
         ))
     }
 
+    fn grow(&self, d: &DriveInfo, progress: &dyn Fn(&str)) -> Result<String, String> {
+        let mounted = {
+            let s = self.lock();
+            let x = s.drives.iter().find(|x| x.name == d.name).ok_or(format!("there is no drive called {}", d.name))?;
+            x.service_state == "running"
+        };
+        let mut steps = vec![];
+        if mounted {
+            steps.push("Unmounting the drive");
+        }
+        steps.extend([
+            "Growing the drive to fill its volume on the NAS",
+            "Mounting the drive",
+            "Growing its file system",
+        ]);
+        if !mounted {
+            steps.push("Unmounting the drive again");
+        }
+        for step in steps {
+            progress(step);
+            self.pause();
+        }
+        // The demo's volumes grew by half on the NAS.
+        let mut s = self.lock();
+        let drive = s.drives.iter_mut().find(|x| x.name == d.name).ok_or("no such drive")?;
+        let mut size = None;
+        for v in &mut drive.volumes {
+            if let (Some(total), Some(free)) = (v.size_bytes, v.free_bytes) {
+                v.size_bytes = Some(total / 2 * 3);
+                v.free_bytes = Some(free + total / 2);
+                size = v.size_bytes;
+            }
+        }
+        Ok(match size {
+            Some(b) => format!("the drive {} is now {}, and so is its file system", d.name, crate::view::size(b)),
+            None => format!("the drive {} and its file system now fill its volume on the NAS", d.name),
+        })
+    }
+
     fn now(&self) -> u64 {
         self.fixed_time.unwrap_or_else(|| SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs()))
     }
@@ -950,6 +996,11 @@ mod tests {
         let e = system.resize_cache(&d, &change, &|s| steps.borrow_mut().push(s.to_string())).unwrap_err();
         assert_eq!(e, "there is no drive called no-such-drive");
         assert_eq!(steps.borrow().as_slice(), ["Checking the request"]);
+
+        steps.borrow_mut().clear();
+        let e = system.grow(&d, &|s| steps.borrow_mut().push(s.to_string())).unwrap_err();
+        assert_eq!(e, "there is no drive called no-such-drive");
+        assert_eq!(steps.borrow().as_slice(), ["Finding the drive"]);
     }
 
     #[test]
@@ -1078,6 +1129,19 @@ mod tests {
             .unwrap()
             .contains("on C:"));
         assert_eq!(steps.borrow().last().unwrap(), "Mounting the drive again");
+    }
+
+    #[test]
+    fn the_demo_grows_a_drive_with_steps() {
+        let demo = Demo::at(1_000, true);
+        let steps = std::cell::RefCell::new(Vec::new());
+        let games = demo.drives().unwrap().into_iter().find(|d| d.name == "games").unwrap();
+        let done = demo.grow(&games, &|s| steps.borrow_mut().push(s.to_string())).unwrap();
+        assert_eq!(done, "the drive games is now 12 TiB, and so is its file system");
+        assert_eq!(steps.borrow()[0], "Unmounting the drive");
+        assert_eq!(steps.borrow().last().unwrap(), "Growing its file system");
+        let games = demo.drives().unwrap().into_iter().find(|d| d.name == "games").unwrap();
+        assert_eq!(games.volumes[0].size_bytes, Some(12 * TIB));
     }
 
     #[test]

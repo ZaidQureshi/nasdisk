@@ -203,6 +203,13 @@ impl Backend for LoginFails {
         progress("Writing everything back to the NAS and releasing the volume");
         Err("nasdisk-games refused to detach: game.exe has G:\\save.dat open. Close it and try again.".into())
     }
+    fn grow(&self, _: &DriveInfo, progress: &dyn Fn(&str)) -> Result<String, String> {
+        progress("Unmounting the drive");
+        progress("Growing the drive to fill its volume on the NAS");
+        Err("the NAS volume (8.0 TiB) has no room for a bigger drive than the 8.0 TiB it is: make the volume bigger \
+             on the NAS first"
+            .into())
+    }
     fn windows(&self) -> bool {
         true
     }
@@ -322,6 +329,41 @@ fn a_resize_that_fails_says_why() {
     assert!(!h.get_by_label("Resize the cache").accesskit_node().is_disabled());
 }
 
+#[test]
+fn grow_a_drive() {
+    let mut h = harness();
+    h.run();
+    h.query_all_by_label("Manage").next().unwrap().click();
+    h.run();
+    h.get_by_label("Grow the drive\u{2026}").click();
+    h.run();
+    assert!(has(&h, "Grow games"));
+    assert!(has(&h, "First make the drive's volume bigger on the NAS"));
+    assert!(has(&h, "The drive is 8 TiB now."));
+    snapshot(&mut h, "manage-grow");
+    h.get_by_label("Grow the drive").click();
+    h.run();
+    assert!(has(&h, "Done: the drive games is now 12 TiB, and so is its file system."));
+    assert!(has(&h, "12 TiB"));
+    assert!(h.query_by_label("Grow games").is_none());
+}
+
+#[test]
+fn growing_before_the_volume_is_bigger_says_so() {
+    let mut h = harness_with(Arc::new(LoginFails(Demo::at(NOW, true))), Theme::Light);
+    h.run();
+    h.query_all_by_label("Manage").next().unwrap().click();
+    h.run();
+    h.get_by_label("Grow the drive\u{2026}").click();
+    h.run();
+    h.get_by_label("Grow the drive").click();
+    h.run();
+    assert!(has(&h, "Unmounting the drive: done"));
+    assert!(has(&h, "Growing the drive to fill its volume on the NAS: failed"));
+    assert!(has(&h, "make the volume bigger on the NAS first"));
+    assert!(!h.get_by_label("Grow the drive").accesskit_node().is_disabled());
+}
+
 /// Goes to the drive step of Add a drive, with the blank volume.
 fn to_the_drive_step(h: &mut Harness<'_, App>) {
     h.run();
@@ -403,6 +445,9 @@ impl Backend for Broken {
         Err("no".into())
     }
     fn resize_cache(&self, _: &DriveInfo, _: &CacheChange, _: &dyn Fn(&str)) -> Result<String, String> {
+        Err("no".into())
+    }
+    fn grow(&self, _: &DriveInfo, _: &dyn Fn(&str)) -> Result<String, String> {
         Err("no".into())
     }
 }

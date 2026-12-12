@@ -44,6 +44,7 @@ const IOCTL_STORAGE_MANAGE_DATA_SET_ATTRIBUTES: u32 = 0x002d_9404;
 const IOCTL_DISK_GET_DRIVE_GEOMETRY_EX: u32 = 0x0007_00a0;
 const IOCTL_DISK_GET_DISK_ATTRIBUTES: u32 = 0x0007_00f0;
 const IOCTL_DISK_SET_DISK_ATTRIBUTES: u32 = 0x0007_c0f4;
+const IOCTL_DISK_UPDATE_DRIVE_SIZE: u32 = 0x0007_c0c8;
 const IOCTL_VOLUME_GET_VOLUME_DISK_EXTENTS: u32 = 0x0056_0000;
 const FSCTL_LOCK_VOLUME: u32 = 0x0009_0018;
 const FSCTL_DISMOUNT_VOLUME: u32 = 0x0009_0020;
@@ -754,6 +755,21 @@ fn set_disk_attributes(number: u32, attributes: u64, mask: u64, persist: bool) -
     b[8..16].copy_from_slice(&attributes.to_le_bytes());
     b[16..24].copy_from_slice(&mask.to_le_bytes());
     ioctl(&f, IOCTL_DISK_SET_DISK_ATTRIBUTES, &b, &mut [])?;
+    Ok(())
+}
+
+/// Has Windows read a disk's size again: it keeps the size it read when
+/// the disk appeared, so an iSCSI disk whose volume grew on the NAS looks
+/// as big as before until then. Needs administrator rights.
+pub fn update_disk_size(number: u32) -> io::Result<()> {
+    let f = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE)
+        .open(disk_path(number))?;
+    // The disk's DISK_GEOMETRY comes back: 24 bytes.
+    let mut g = [0u8; 24];
+    ioctl(&f, IOCTL_DISK_UPDATE_DRIVE_SIZE, &[], &mut g)?;
     Ok(())
 }
 

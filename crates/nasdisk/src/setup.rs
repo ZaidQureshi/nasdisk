@@ -425,6 +425,13 @@ pub fn allow_mount(args: &[String]) -> Result<(), String> {
     finish(NameRequest::parse(&text).and_then(|r| imp::allow_mount(&r)))
 }
 
+/// `nasdisk grow`: once the drive's volume is bigger on the NAS, makes the
+/// drive and its file system fill it.
+pub fn grow(args: &[String]) -> Result<(), String> {
+    let text = read_request(args)?;
+    finish(NameRequest::parse(&text).and_then(|r| imp::grow(&r)))
+}
+
 #[cfg(not(windows))]
 mod imp {
     use super::*;
@@ -454,6 +461,12 @@ mod imp {
 
     pub(super) fn resize_cache(_: &ResizeRequest) -> Result<String, String> {
         Err(LATER.into())
+    }
+
+    pub(super) fn grow(_: &NameRequest) -> Result<String, String> {
+        Err("growing a drive this way comes to Linux and macOS later; nasdisk image-grow grows the drive, then \
+             grow its file system by hand"
+            .into())
     }
 }
 
@@ -1233,6 +1246,65 @@ if ([string]$p.DriveLetter -ne $env:NASDISK_LETTER) { Set-Partition -InputObject
             disk.root.trim_end_matches('\\')
         ))
     }
+
+    pub(super) fn grow(r: &NameRequest) -> Result<String, String> {
+        step("Finding the drive");
+        let (i, conf) = find(&r.name)?;
+        let cfg = Config::load(&conf)?;
+        let c = ["-c".to_string(), conf.display().to_string()];
+        let start = || crate::service::command(&[&["start".to_string()][..], &c].concat());
+        let mounted = i.state == "running";
+        if mounted {
+            step("Unmounting the drive");
+            if let Some(stopped) = crate::service::stop_service(&cfg)? {
+                stopped?;
+            }
+        }
+        step("Growing the drive to fill its volume on the NAS");
+        if let Err(e) = crate::admin::image_grow(&c) {
+            if mounted {
+                if let Err(e) = start() {
+                    println!("Could not mount the drive again: {e}");
+                }
+            }
+            return Err(e);
+        }
+        step("Mounting the drive");
+        start()?;
+        step("Growing its file system");
+        let number = read_status(&cfg.status_path)?
+            .get("drive")
+            .and_then(|d| d.strip_prefix("logged in, disk "))
+            .and_then(|n| n.trim().parse::<u32>().ok())
+            .ok_or("the drive grew, but the service does not say which disk it is, to grow its file system")?
+            .to_string();
+        let printed = powershell(GROW_FILE_SYSTEM, &[("NASDISK_DISK", number.as_str())]).map_err(|e| {
+            format!("the drive grew, but its file system did not ({e}); Disk Management's Extend Volume grows it")
+        })?;
+        if !mounted {
+            step("Unmounting the drive again");
+            if let Some(stopped) = crate::service::stop_service(&cfg)? {
+                stopped?;
+            }
+        }
+        Ok(match printed.lines().filter_map(|l| l.trim().parse::<u64>().ok()).next_back() {
+            Some(size) => format!("the drive {} is now {}, and so is its file system", r.name, fmt_size(size)),
+            None => format!("the drive {} and its file system now fill its volume on the NAS", r.name),
+        })
+    }
+
+    /// Grows the drive's largest partition with a file system, and the file
+    /// system on it, to the end of the disk, and prints its size.
+    const GROW_FILE_SYSTEM: &str = concat!(
+        find_disk!(),
+        "Update-Disk -Number $n
+$p = Get-Partition -DiskNumber $n | Where-Object { $_.Type -eq 'Basic' -or $_.Type -eq 'IFS' } | Sort-Object Size -Descending | Select-Object -First 1
+if (-not $p) { throw \"disk $n has no partition with a file system\" }
+$max = (Get-PartitionSupportedSize -DiskNumber $n -PartitionNumber $p.PartitionNumber).SizeMax
+if ($max -gt $p.Size + 1MB) { Resize-Partition -DiskNumber $n -PartitionNumber $p.PartitionNumber -Size $max }
+(Get-Partition -DiskNumber $n -PartitionNumber $p.PartitionNumber).Size
+"
+    );
 }
 
 #[cfg(test)]

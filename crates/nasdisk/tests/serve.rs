@@ -458,6 +458,46 @@ fn the_status_file_follows_serve() {
 }
 
 #[test]
+fn a_drive_grows_with_its_volume_and_keeps_its_data_and_warm_cache() {
+    let env = Env::with_log("grow", 64);
+    let c = env.conf.to_str().unwrap();
+    let mut model = Model::new();
+    let mut rng = Rng(5);
+    let server = env.start();
+    let mut ini = env.login();
+    random_io(&mut ini, &mut model, &mut rng, 300);
+    ini.logout().unwrap();
+    // Not while the drive is served.
+    assert!(!nasdisk(&["image-grow", "-c", c]).status.success());
+    server.stop();
+
+    // The volume is no bigger on the NAS yet.
+    let out = nasdisk(&["image-grow", "-c", c]);
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(!out.status.success() && err.contains("make the volume bigger on the NAS first"), "{err}");
+
+    // 16 MiB more on the NAS: the drive takes all of it.
+    File::options().write(true).open(&env.nas).unwrap().set_len(DISK as u64 + (17 << 20)).unwrap();
+    let out = nasdisk_ok(&["image-grow", "-c", c]);
+    assert!(out.contains("Grew the drive from 32.0 MiB to 48.0 MiB."), "{out}");
+    assert!(nasdisk_ok(&["image-info", "-c", c]).contains("virtual disk:  48.0 MiB"));
+
+    // It starts warm, holds what it held, and takes writes past its old end.
+    let server = env.start();
+    assert!(server.log().contains("warm start: "), "{}", server.log());
+    let mut ini = env.login();
+    model.verify_all(&mut ini, "after growing");
+    let past = (DISK as u64 + (8 << 20)) / BLOCK as u64;
+    let mut data = vec![0u8; 64 << 10];
+    rng.fill(&mut data);
+    ini.write(past, &data).unwrap();
+    assert_eq!(ini.read(past, (data.len() / BLOCK) as u32).unwrap(), data);
+    ini.logout().unwrap();
+    let log = server.stop();
+    assert!(!log.contains("ERRORS"), "{log}");
+}
+
+#[test]
 fn detach_writes_everything_back_and_releases_the_volume() {
     let env = Env::with_log("detach", 64);
     let server = env.start();

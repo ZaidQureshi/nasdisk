@@ -186,6 +186,11 @@ After this, Windows mounts it as G: at every boot once the service is up.
 - `nasdisk detach -c <conf>` writes everything back to the NAS and
   releases the volume. Do this before deleting or replacing the cache,
   moving the volume to another PC, or reinstalling Windows.
+- To make the drive bigger: give the zvol a bigger size on the NAS, then
+  stop the drive, run `nasdisk image-grow -c <conf>` (admin), which makes
+  the drive as big as the volume (what it holds stays, and the cache stays
+  warm), start it again, and extend its volume in Disk Management. The
+  nasdisk app's Manage, Grow the drive, does all of it.
 
 ## Upgrading
 

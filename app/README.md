@@ -8,10 +8,10 @@ review before anything changes).
 
 **Work in progress.** On Windows the app lists drives, mounts and unmounts
 them, shows a drive's settings, sets a drive up (Add a drive), and gives a
-drive a cache of another size or on another disk, or removes it (Manage).
-Growing a drive comes next. On Linux and macOS it lists, mounts and
-unmounts; setting drives up, resizing caches and removing drives there
-come later ([docs/linux.md](../docs/linux.md) and
+drive a cache of another size or on another disk, grows it once its
+volume is bigger on the NAS, or removes it (Manage). On Linux and macOS it
+lists, mounts and unmounts; setting drives up, resizing caches, growing
+and removing drives there come later ([docs/linux.md](../docs/linux.md) and
 [docs/macos.md](../docs/macos.md) have the commands). Try every screen
 with `--demo`, which shows made-up drives and changes nothing.
 
@@ -29,9 +29,9 @@ runs nasdisk once with administrator rights, which the system asks for:
 User Account Control on Windows, polkit (`pkexec`) on Linux, the password
 dialog on macOS.
 
-Setting a drive up, resizing its cache and removing it are one such run
-each: `nasdisk setup`, `nasdisk resize-cache` and `nasdisk remove`, which
-take a request of `key = value` lines (`nasdisk
+Setting a drive up, resizing its cache, growing it and removing it are one
+such run each: `nasdisk setup`, `nasdisk resize-cache`, `nasdisk grow` and
+`nasdisk remove`, which take a request of `key = value` lines (`nasdisk
 --help` lists them). On Windows the app makes a pipe that only
 administrators can open, starts `nasdisk setup --pipe NAME` through User
 Account Control, checks that the program at the other end is the one it
@@ -41,7 +41,10 @@ again, looks at the volume itself, chooses every path, and undoes what it
 did if a step fails. A new cache starts empty: `resize-cache` writes
 everything back to the NAS first (refused while a program has a file open
 on the drive), makes the new cache, and mounts the drive again if it was
-mounted.
+mounted. `grow` unmounts the drive, has Windows read the NAS volume's size
+again, makes the drive as big as the volume (`nasdisk image-grow`; what
+it holds stays, and its cache stays warm), mounts it and grows its
+partition and file system.
 
 Mounting and unmounting ask for nothing on Windows for the account that
 set the drive up: setup lets that account (the one running the app at the
@@ -93,5 +96,6 @@ appears), another sends `nasdisk setup`, `remove`, `mount`, `unmount` and
 `allow-mount` requests through the pipe. The setup itself, on a real
 Windows iSCSI initiator, is tested end to end by
 `scripts/e2e-windows-setup.ps1`, which also mounts and unmounts the drive
-as the same account without its administrator rights, and resizes its
-cache and moves it to another disk.
+as the same account without its administrator rights, resizes its cache
+and moves it to another disk, and grows it after the stand-in NAS's
+volume grows.
