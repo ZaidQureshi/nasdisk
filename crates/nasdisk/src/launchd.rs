@@ -449,7 +449,8 @@ mod tests {
         assert!(p.contains("<string>/etc/nasdisk/a&amp;b.conf</string>"), "{p}");
         assert!(p.contains("<key>SuccessfulExit</key>\n\t\t<false/>"), "{p}");
         assert!(p.contains("<string>/etc/nasdisk/games.log.stderr</string>"), "{p}");
-        assert!(!p.contains("--"), "XML comments cannot hold --");
+        let comment = p.split("<!--").nth(1).and_then(|r| r.split("-->").next()).unwrap();
+        assert!(comment.contains(MARK) && !comment.contains("--"), "XML comments cannot hold --");
         assert_eq!(plist_path(&c), Path::new("/Library/LaunchDaemons/org.nasdisk.games.plist"));
         assert_eq!(service_target(&c), "system/org.nasdisk.games");
         // It parses, as launchd will read it.

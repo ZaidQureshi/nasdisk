@@ -146,7 +146,7 @@ diagnose() {
     echo "== diskutil list"; tmo 20 diskutil list 2>&1 | head -n 80
     echo "== kernel log (5 min)"
     tmo 60 log show --last 5m --style compact \
-      --predicate 'eventMessage CONTAINS[c] "nfs" OR sender CONTAINS[c] "diskimage" OR eventMessage CONTAINS[c] "I/O error"' 2>&1 | tail -n 80
+      --predicate 'process != "log" AND (eventMessage CONTAINS[c] "nfs" OR sender CONTAINS[c] "diskimage" OR eventMessage CONTAINS[c] "I/O error")' 2>&1 | tail -n 80
   } > "$1" 2>&1
 }
 
@@ -263,10 +263,11 @@ verify_timed() {
 
 log_mark() { date '+%Y-%m-%d %H:%M:%S'; }
 # kernel_since MARK: what the kernel said about NFS, I/O errors and APFS
-# errors since MARK.
+# errors since MARK. Not what log itself logs: it notes its own arguments,
+# and those hold the words searched for.
 kernel_since() {
   tmo 120 log show --style compact --start "$1" \
-    --predicate 'eventMessage CONTAINS[c] "nfs server" OR eventMessage CONTAINS[c] "I/O error" OR (eventMessage CONTAINS[c] "apfs" AND eventMessage CONTAINS[c] "error")' \
+    --predicate 'process != "log" AND (eventMessage CONTAINS[c] "nfs server" OR eventMessage CONTAINS[c] "I/O error" OR (eventMessage CONTAINS[c] "apfs" AND eventMessage CONTAINS[c] "error"))' \
     2> /dev/null | grep -vE '^(Timestamp|Filtering)' || true
 }
 kernel_note() { # kernel_note STEP MARK: a PASS row, or FAIL when I/O errors were logged

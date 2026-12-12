@@ -145,7 +145,7 @@ diagnose() {
     echo "== diskutil list"; tmo 20 diskutil list 2>&1 | head -n 80
     echo "== kernel log (5 min)"
     tmo 60 log show --last 5m --style compact \
-      --predicate 'eventMessage CONTAINS[c] "nfs" OR sender CONTAINS[c] "diskimage" OR eventMessage CONTAINS[c] "I/O error"' 2>&1 | tail -n 60
+      --predicate 'process != "log" AND (eventMessage CONTAINS[c] "nfs" OR sender CONTAINS[c] "diskimage" OR eventMessage CONTAINS[c] "I/O error")' 2>&1 | tail -n 60
   } > "$1" 2>&1
 }
 
