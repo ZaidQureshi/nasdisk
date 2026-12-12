@@ -793,7 +793,7 @@ pub(crate) mod imp {
         }
         if disk.free < r.cache_size + (1 << 30) {
             return Err(format!(
-                "{} has {} free: too little for a {} cache",
+                "{} has {} free: too little for a cache of {}",
                 disk.root,
                 fmt_size(disk.free),
                 fmt_size(r.cache_size)
