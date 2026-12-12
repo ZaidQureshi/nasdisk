@@ -59,12 +59,29 @@ T0=$(date '+%Y-%m-%d %H:%M:%S')
 } > "$SUMMARY"
 
 log() { echo "[$(date +%T)] $*" | tee -a "$LOG"; }
+# What systemd and udev make of the units and the device, after a failure.
+diagnose() {
+  echo "== systemd and udev"
+  systemctl status "$UNIT" "$MOUNT_UNIT" "$DEV_UNIT" --no-pager -l -n 0
+  systemctl show "$DEV_UNIT" -p LoadState -p ActiveState -p SubState -p JobRunningTimeoutUSec -p DropInPaths -p SysFSPath
+  systemctl show "$MOUNT_UNIT" -p Requires -p BindsTo -p After -p RequiresMountsFor
+  systemctl list-dependencies "$MOUNT_UNIT" --no-pager
+  systemctl list-jobs --no-pager
+  systemctl --failed --no-pager
+  grep -v '^#' /etc/fstab
+  findmnt --target "$MNT"
+  for d in /sys/block/nbd*; do
+    [ -e "$d/pid" ] && { echo "-- $d: pid $(cat "$d/pid"), backend $(cat "$d/backend" 2> /dev/null)"; udevadm info --query=property "/dev/${d##*/}" | grep -E 'DEVLINKS|SYSTEMD|TAGS|ID_FS_TYPE'; }
+  done
+  journalctl --since "$T0" --no-pager -o short-precise _PID=1 + -u "$DEV_UNIT" | grep -vE 'INFO  last [0-9]+ s:' | tail -n 40
+}
 result() { # result PASS|FAIL step detail
   echo "| $2 | $1 | $3 |" >> "$SUMMARY"
   log "$1: $2: $3"
   if [ "$1" = PASS ]; then PASSED=$((PASSED + 1)); else
     FAILED=$((FAILED + 1))
     journalctl -u "$UNIT" --since "$T0" --no-pager -o cat | grep -vE 'INFO  last [0-9]+ s:' | tail -n 15 | tee -a "$LOG"
+    diagnose 2>&1 | tee -a "$LOG"
   fi
 }
 check() { # check step detail command...
@@ -126,7 +143,7 @@ cleanup() {
   [ -n "$NAS_PID" ] && kill "$NAS_PID" 2> /dev/null
   rm -rf "$STATE" "$OUT/src" /usr/local/bin/nasdisk "/etc/nasdisk/$NAME".* "/etc/nasdisk/$NAME-nas-chap.txt"
   rmdir "$MNT" /etc/nasdisk 2> /dev/null
-  journalctl -u "$UNIT" -u "$MOUNT_UNIT" --since "$T0" --no-pager > "$OUT/journal.txt" 2>&1
+  journalctl -u "$UNIT" -u "$MOUNT_UNIT" -u "$DEV_UNIT" --since "$T0" --no-pager > "$OUT/journal.txt" 2>&1
 }
 trap cleanup EXIT
 
