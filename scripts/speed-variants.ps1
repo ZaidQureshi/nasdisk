@@ -40,6 +40,13 @@
        within -MaxP99Ms, added to <Name>.conf; if none did, everything
        goes back.
 
+    With -Alternate N, step 3 runs N rounds instead, each of them the
+    installed build with its own configuration and then each variant, all
+    after a restart. The same build measures several percent apart from
+    one restart to the next, so the variants are judged by their averages
+    over the rounds against the installed build's average (with the
+    highest p99 of the rounds).
+
     With -CacheBench, -Exe's bench-read also reads the cache file itself
     (random 4K reads, 1 and then 8 threads, 5 s each): while the installed
     build serves, while the service is stopped, and after each start. It
@@ -91,7 +98,10 @@ param(
     # (the geometric mean of the three ratios must exceed 1 + MinGain).
     # Both 0: it must beat every test.
     [double]$MaxLoss = 0,
-    [double]$MinGain = 0
+    [double]$MinGain = 0,
+    # Rounds that alternate the installed build and the variants (see
+    # .DESCRIPTION); 0: each variant once.
+    [int]$Alternate = 0
 )
 
 Set-StrictMode -Version Latest
@@ -138,6 +148,11 @@ foreach ($v in $Variants) {
 if ($KeepTestBuild -and $KeepBest) { throw 'Use only one of -KeepTestBuild and -KeepBest' }
 if ($Beat.Count -ne 3 -or $MaxP99Ms.Count -ne 2) { throw '-Beat takes 3 numbers and -MaxP99Ms 2' }
 if ($MaxLoss -lt 0 -or $MaxLoss -ge 1 -or $MinGain -lt 0) { throw '-MaxLoss must be from 0 to below 1, and -MinGain 0 or more' }
+if ($Alternate -lt 0) { throw '-Alternate must be 0 or more' }
+if ($Alternate -gt 0) {
+    if ($MeasureInstalled) { throw 'Use only one of -Alternate and -MeasureInstalled: -Alternate measures the installed build in every round' }
+    if (@($Variants | Select-Object -Unique).Count -ne $Variants.Count) { throw 'With -Alternate, name each variant once' }
+}
 if (-not $OutDir) { $OutDir = Join-Path $ConfigDir "results\speed-variants-$Name-$(Get-Date -Format 'yyyyMMdd-HHmmss')" }
 $principal = New-Object Security.Principal.WindowsPrincipal([Security.Principal.WindowsIdentity]::GetCurrent())
 if (-not $principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) {
@@ -158,6 +173,7 @@ $script:Changed = $false
 $script:LogPath = $null
 $script:CachePath = $null
 $script:Best = $null
+$script:BenchedStopped = $false
 
 function Write-Log([string]$Msg) {
     $line = '{0}  {1}' -f (Get-Date -Format 'HH:mm:ss'), $Msg
@@ -456,7 +472,7 @@ function Restore-Conf {
     Add-Note 'Keeping the test build; putting the saved configuration back'
     Stop-Drive
     Copy-Item -LiteralPath $script:ConfBackup -Destination $ConfPath -Force
-    Start-Drive
+    Start-Drive $Exe
     Add-Note ('{0} is the test build (SHA256 {1}, signature: {2}); service {3}' -f $Installed,
         (Get-FileHash -LiteralPath $Installed -Algorithm SHA256).Hash, (Get-AuthenticodeSignature -LiteralPath $Installed).Status,
         (Get-Service -Name $ServiceName).Status)
@@ -471,8 +487,14 @@ function Select-Best {
     $i = 0
     foreach ($v in $Variants) {
         $i++
-        $rows = @($results | Where-Object { $_.Test -like "$i $v, *" -and $_.Test -notlike '*cache file*' })
-        if ($rows.Count -ne $Tests.Count) { Add-Note "  ${i} ${v}: incomplete, not a candidate"; continue }
+        if ($Alternate -gt 0) {
+            $name = $v
+            $rows = @(Get-Average $v)
+        } else {
+            $name = "$i $v"
+            $rows = @($results | Where-Object { $_.Test -like "$i $v, *" -and $_.Test -notlike '*cache file*' })
+        }
+        if ($rows.Count -ne $Tests.Count) { Add-Note "  ${name}: incomplete, not a candidate"; continue }
         $q4, $q32, $seq = $rows[0], $rows[1], $rows[2]
         $score = [math]::Pow(($q4.IOPS / $Beat[0]) * ($q32.IOPS / $Beat[1]) * ($seq.'MiB/s' / $Beat[2]), 1.0 / 3)
         $why = @()
@@ -484,13 +506,70 @@ function Select-Best {
         if ($null -eq $q4.P99Ms -or $q4.P99Ms -gt $MaxP99Ms[0]) { $why += "4K QD4 p99 $($q4.P99Ms) ms is above $($MaxP99Ms[0])" }
         if ($null -eq $q32.P99Ms -or $q32.P99Ms -gt $MaxP99Ms[1]) { $why += "4K QD32 p99 $($q32.P99Ms) ms is above $($MaxP99Ms[1])" }
         if ($why.Count) {
-            Add-Note ('  {0} {1}: {2:N2}x the installed build overall; not a candidate: {3}' -f $i, $v, $score, ($why -join '; '))
+            Add-Note ('  {0}: {1:N2}x the installed build overall; not a candidate: {2}' -f $name, $score, ($why -join '; '))
         } else {
-            Add-Note ('  {0} {1}: {2:N2}x the installed build overall; a candidate' -f $i, $v, $score)
+            Add-Note ('  {0}: {1:N2}x the installed build overall; a candidate' -f $name, $score)
             if ($score -gt $bestScore) { $best = $v; $bestScore = $score }
         }
     }
     return $best
+}
+
+# With -Alternate: for 'installed' or a variant, one row per test with the
+# average IOPS and MiB/s over the rounds, and the highest p99 of the
+# rounds ($null if a round lacks one). Nothing if a round is missing.
+function Get-Average([string]$Who) {
+    foreach ($t in $Tests) {
+        $pattern = '^r\d+ {0}, {1}$' -f [regex]::Escape($Who), [regex]::Escape($t.Name)
+        $rows = @($results | Where-Object { $_.Test -match $pattern })
+        if ($rows.Count -ne $Alternate) { return }
+        $p99 = @($rows | ForEach-Object { $_.P99Ms })
+        [pscustomobject]@{
+            Test    = "$Who, $($t.Name)"
+            IOPS    = ($rows | Measure-Object -Property IOPS -Average).Average
+            'MiB/s' = (@($rows | ForEach-Object { $_.'MiB/s' }) | Measure-Object -Average).Average
+            P99Ms   = $(if (@($p99 | Where-Object { $null -eq $_ }).Count) { $null } else { ($p99 | Measure-Object -Maximum).Maximum })
+        }
+    }
+}
+
+# Notes the averages of 'installed' or a variant over the -Alternate rounds.
+function Add-AverageNote([string]$Who) {
+    $avg = @(Get-Average $Who)
+    if ($avg.Count -ne $Tests.Count) { Add-Note "  ${Who}: incomplete"; return }
+    Add-Note ('  {0}: {1}' -f $Who, (($avg | ForEach-Object {
+                    '{0} {1:N0} IOPS, {2:N0} MiB/s, p99 at most {3} ms' -f ($_.Test -replace '^[^,]+, ', ''), $_.IOPS, $_.'MiB/s', $_.P99Ms
+                }) -join '; '))
+}
+
+# One round: restarts the service with $Variant's switches (installing
+# $From first, if given), and runs the tests.
+function Invoke-Round([string]$Label, [string]$Variant, [string]$From) {
+    Stop-Drive
+    # From here on, the finally block puts things back.
+    $script:Changed = $true
+    if ($CacheBench -and -not $script:BenchedStopped) {
+        Invoke-CacheBench 'service stopped'
+        $script:BenchedStopped = $true
+    }
+    Write-VariantConf $Variant
+    $offset = Get-LogLength
+    Start-Drive $From
+    # What the service said about the switches.
+    foreach ($l in ((Read-LogSince $offset) -split "`r?`n")) {
+        if ($l -match 'timer resolution|priority|TCP send buffer|quick acknowledgements|cannot|WARN|ERROR') {
+            Add-Note "  service: $(($l -replace '^\S+ \S+\s+', '').Trim())"
+        }
+    }
+    if ($CacheBench) { Invoke-CacheBench "$Label serving" }
+    foreach ($t in $Tests) { Invoke-Test "$Label, $($t.Name)" $t }
+}
+
+# A variant's switches, for the notes.
+function Get-VariantText([string]$Variant) {
+    $set = $AllVariants[$Variant]
+    if ($set.Count) { return (($set.Keys | ForEach-Object { "$_ = $($set[$_])" }) -join ', ') }
+    return 'no switches'
 }
 
 # Keeps the test build with variant $Variant's switches added to the saved
@@ -507,7 +586,7 @@ function Keep-Variant([string]$Variant) {
     $lines += "# speed-variants.ps1 kept variant $Variant on $(Get-Date -Format s). The configuration before: $($script:ConfBackup)"
     foreach ($k in $set.Keys) { $lines += "$k = $($set[$k])" }
     Set-Content -LiteralPath $ConfPath -Value $lines -Encoding ASCII
-    Start-Drive
+    Start-Drive $Exe
     Add-Note ('{0} is the test build (SHA256 {1}, signature: {2}); service {3}; {4} now has: {5}' -f $Installed,
         (Get-FileHash -LiteralPath $Installed -Algorithm SHA256).Hash, (Get-AuthenticodeSignature -LiteralPath $Installed).Status,
         (Get-Service -Name $ServiceName).Status, $ConfPath, (($set.Keys | ForEach-Object { "$_ = $($set[$_])" }) -join ', '))
@@ -555,8 +634,9 @@ try {
         $script:CachePath = if ([IO.Path]::IsPathRooted($cacheSetting)) { $cacheSetting } else { Join-Path $ConfigDir $cacheSetting }
         if (-not (Test-Path -LiteralPath $script:CachePath -PathType Leaf)) { throw "Not found: $($script:CachePath)" }
     }
-    Add-Note ('Test file {0}: {1:N2} GiB; tests of {2} s after {3} s of warm-up; variants: {4}' -f $TestFile,
-        ((Get-Item -LiteralPath $TestFile).Length / 1GB), $Duration, $Warmup, ($Variants -join ', '))
+    Add-Note ('Test file {0}: {1:N2} GiB; tests of {2} s after {3} s of warm-up; variants: {4}{5}' -f $TestFile,
+        ((Get-Item -LiteralPath $TestFile).Length / 1GB), $Duration, $Warmup, ($Variants -join ', '),
+        $(if ($Alternate -gt 0) { "; $Alternate rounds, each the installed build and then the variants" } else { '' }))
     Add-Note ('Timer resolution now: {0} ms' -f (Get-TimerMs))
 
     # 1. Save what is installed.
@@ -582,36 +662,36 @@ try {
         }
     }
 
-    # 2 and 3. Each variant.
-    $first = $true
-    $i = 0
-    foreach ($v in $Variants) {
-        $i++
-        $label = "$i $v"
-        Add-Note ("Variant ${label}: " + $(if ($AllVariants[$v].Count) { ($AllVariants[$v].Keys | ForEach-Object { "$_ = $($AllVariants[$v][$_])" }) -join ', ' } else { 'no switches' }))
-        Stop-Drive
-        # From here on, the finally block puts things back.
-        $script:Changed = $true
-        if ($CacheBench -and $first) { Invoke-CacheBench 'service stopped' }
-        Write-VariantConf $v
-        $offset = Get-LogLength
-        if ($first) {
-            Start-Drive $Exe
-            $first = $false
-        } else {
-            Start-Drive
-        }
-        # What the service said about the switches.
-        foreach ($l in ((Read-LogSince $offset) -split "`r?`n")) {
-            if ($l -match 'timer resolution|priority|TCP send buffer|quick acknowledgements|cannot|WARN|ERROR') {
-                Add-Note "  service: $(($l -replace '^\S+ \S+\s+', '').Trim())"
+    # 2 and 3. Each variant (in each round, after the installed build).
+    if ($Alternate -gt 0) {
+        for ($r = 1; $r -le $Alternate; $r++) {
+            Add-Note "Round ${r}: the installed build, its own configuration"
+            Invoke-Round "r$r installed" 'baseline' $script:SavedExe
+            foreach ($v in $Variants) {
+                Add-Note "Round ${r}: variant ${v}: $(Get-VariantText $v)"
+                Invoke-Round "r$r $v" $v $Exe
             }
         }
-        if ($CacheBench) { Invoke-CacheBench "$label serving" }
-        foreach ($t in $Tests) { Invoke-Test "$label, $($t.Name)" $t }
+    } else {
+        $i = 0
+        foreach ($v in $Variants) {
+            $i++
+            Add-Note "Variant $i ${v}: $(Get-VariantText $v)"
+            # The first round installs the test build; the others restart it.
+            Invoke-Round "$i $v" $v $(if ($i -eq 1) { $Exe } else { '' })
+        }
     }
     Add-Note 'All variants done'
+    if ($Alternate -gt 0) {
+        Add-Note "Averages over $Alternate rounds:"
+        foreach ($who in @('installed') + @($Variants)) { Add-AverageNote $who }
+    }
     if ($KeepBest) {
+        if ($Alternate -gt 0) {
+            $avg = @(Get-Average 'installed')
+            if ($avg.Count -ne $Tests.Count) { throw 'The installed build lacks results of a round' }
+            $script:Beat = @($avg[0].IOPS, $avg[1].IOPS, $avg[2].'MiB/s')
+        }
         Add-Note ('Against the installed build ({0} / {1} IOPS, {2} MiB/s; p99 limits {3} / {4} ms; each test at most {5:P0} slower, overall more than {6:P0} faster):' -f
             $Beat[0], $Beat[1], $Beat[2], $MaxP99Ms[0], $MaxP99Ms[1], $MaxLoss, $MinGain)
         $script:Best = Select-Best
