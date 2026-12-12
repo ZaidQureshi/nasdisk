@@ -2,6 +2,7 @@
 //! SBC-3 subset that Windows, Linux and libiscsi use.
 
 use crate::device::{BlockDevice, DeviceFailure};
+use aligned_buf::AlignedBuf;
 use std::io;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
@@ -305,7 +306,7 @@ impl LogicalUnit {
 
     /// Executes a command addressed to `lun`. `dout` holds the Data-Out
     /// buffer; any Data-In is written to `din` (which is cleared first).
-    pub fn execute(&self, lun: Option<u16>, cdb: &[u8; 16], dout: &[u8], din: &mut Vec<u8>) -> Outcome {
+    pub fn execute(&self, lun: Option<u16>, cdb: &[u8; 16], dout: &[u8], din: &mut AlignedBuf) -> Outcome {
         din.clear();
         let op = cdb[0];
         self.stats.record(cdb);
@@ -349,7 +350,7 @@ impl LogicalUnit {
         self.finish(r, din)
     }
 
-    fn finish(&self, r: Result<(), Sense>, din: &mut Vec<u8>) -> Outcome {
+    fn finish(&self, r: Result<(), Sense>, din: &mut AlignedBuf) -> Outcome {
         match r {
             Ok(()) => Outcome::GOOD,
             Err(s) => {
@@ -390,7 +391,7 @@ impl LogicalUnit {
         }
     }
 
-    fn read(&self, cdb: &[u8], din: &mut Vec<u8>) -> Result<(), Sense> {
+    fn read(&self, cdb: &[u8], din: &mut AlignedBuf) -> Result<(), Sense> {
         let rw = rw_fields(cdb).ok_or(Sense::INVALID_OPCODE)?;
         if protect_field(cdb) != 0 {
             return Err(Sense::INVALID_FIELD_IN_CDB);
@@ -402,7 +403,9 @@ impl LogicalUnit {
         if rw.blocks == 0 {
             return Ok(());
         }
-        din.resize(rw.blocks as usize * self.block_size(), 0);
+        // No need to zero the buffer: the device fills all of it, and a
+        // failed read sends none of it.
+        din.set_len(rw.blocks as usize * self.block_size());
         self.dev.read(rw.lba, din).map_err(|e| {
             self.failed(&e, Sense::UNRECOVERED_READ_ERROR, || format!("read of {} blocks at {}", rw.blocks, rw.lba))
         })
@@ -524,7 +527,7 @@ impl LogicalUnit {
         Ok(())
     }
 
-    fn report_luns(&self, cdb: &[u8], din: &mut Vec<u8>) -> Result<(), Sense> {
+    fn report_luns(&self, cdb: &[u8], din: &mut AlignedBuf) -> Result<(), Sense> {
         let alloc = be32(&cdb[6..10]) as usize;
         if alloc < 16 {
             return Err(Sense::INVALID_FIELD_IN_CDB);
@@ -535,7 +538,7 @@ impl LogicalUnit {
         Ok(())
     }
 
-    fn request_sense(&self, cdb: &[u8], din: &mut Vec<u8>) -> Result<(), Sense> {
+    fn request_sense(&self, cdb: &[u8], din: &mut AlignedBuf) -> Result<(), Sense> {
         let alloc = cdb[4] as usize;
         if cdb[1] & 0x01 != 0 {
             // Descriptor format, no descriptors.
@@ -548,14 +551,14 @@ impl LogicalUnit {
         Ok(())
     }
 
-    fn read_capacity10(&self, din: &mut Vec<u8>) -> Result<(), Sense> {
+    fn read_capacity10(&self, din: &mut AlignedBuf) -> Result<(), Sense> {
         let last = self.dev.num_blocks().saturating_sub(1).min(0xffff_ffff) as u32;
         din.extend_from_slice(&last.to_be_bytes());
         din.extend_from_slice(&self.dev.block_size().to_be_bytes());
         Ok(())
     }
 
-    fn read_capacity16(&self, cdb: &[u8], din: &mut Vec<u8>) -> Result<(), Sense> {
+    fn read_capacity16(&self, cdb: &[u8], din: &mut AlignedBuf) -> Result<(), Sense> {
         let alloc = be32(&cdb[10..14]) as usize;
         let mut b = [0u8; 32];
         b[0..8].copy_from_slice(&self.dev.num_blocks().saturating_sub(1).to_be_bytes());
@@ -571,7 +574,7 @@ impl LogicalUnit {
         Ok(())
     }
 
-    fn inquiry(&self, cdb: &[u8], din: &mut Vec<u8>) -> Result<(), Sense> {
+    fn inquiry(&self, cdb: &[u8], din: &mut AlignedBuf) -> Result<(), Sense> {
         let evpd = cdb[1] & 0x01 != 0;
         let page = cdb[2];
         let alloc = be16(&cdb[3..5]) as usize;
@@ -727,7 +730,7 @@ impl LogicalUnit {
         d
     }
 
-    fn mode_sense6(&self, cdb: &[u8], din: &mut Vec<u8>) -> Result<(), Sense> {
+    fn mode_sense6(&self, cdb: &[u8], din: &mut AlignedBuf) -> Result<(), Sense> {
         let dbd = cdb[1] & 0x08 != 0;
         let (pc, page, sub, alloc) = (cdb[2] >> 6, cdb[2] & 0x3f, cdb[3], cdb[4] as usize);
         let mut pages = Vec::new();
@@ -749,7 +752,7 @@ impl LogicalUnit {
         Ok(())
     }
 
-    fn mode_sense10(&self, cdb: &[u8], din: &mut Vec<u8>) -> Result<(), Sense> {
+    fn mode_sense10(&self, cdb: &[u8], din: &mut AlignedBuf) -> Result<(), Sense> {
         let llbaa = cdb[1] & 0x10 != 0;
         let dbd = cdb[1] & 0x08 != 0;
         let (pc, page, sub) = (cdb[2] >> 6, cdb[2] & 0x3f, cdb[3]);
@@ -853,7 +856,7 @@ mod tests {
     #[test]
     fn inquiry_standard() {
         let lu = lu(64);
-        let mut din = Vec::new();
+        let mut din = AlignedBuf::new();
         let o = lu.execute(Some(0), &cdb(&[0x12, 0, 0, 0, 255, 0]), &[], &mut din);
         assert_eq!(o, Outcome::GOOD);
         assert_eq!(din.len(), 74);
@@ -864,7 +867,7 @@ mod tests {
     #[test]
     fn inquiry_vpd_pages() {
         let lu = lu(64);
-        let mut din = Vec::new();
+        let mut din = AlignedBuf::new();
         for page in [0x00u8, 0x80, 0x83, 0xb0, 0xb1, 0xb2] {
             let o = lu.execute(Some(0), &cdb(&[0x12, 1, page, 0, 255, 0]), &[], &mut din);
             assert_eq!(o, Outcome::GOOD, "page {page:#x}");
@@ -879,7 +882,7 @@ mod tests {
     #[test]
     fn block_limits_report_the_unmap_granularity() {
         let lu = lu(64);
-        let mut din = Vec::new();
+        let mut din = AlignedBuf::new();
         assert_eq!(lu.execute(Some(0), &cdb(&[0x12, 1, 0xb0, 0, 255, 0]), &[], &mut din), Outcome::GOOD);
         let be32 = |at: usize| u32::from_be_bytes(din[at..at + 4].try_into().unwrap());
         // Optimal transfer length granularity: the physical block.
@@ -892,9 +895,9 @@ mod tests {
     #[test]
     fn read_capacity() {
         let lu = lu(64);
-        let mut din = Vec::new();
+        let mut din = AlignedBuf::new();
         lu.execute(Some(0), &cdb(&[0x25]), &[], &mut din);
-        assert_eq!(din, [0, 0, 0, 63, 0, 0, 2, 0]);
+        assert_eq!(din[..], [0, 0, 0, 63, 0, 0, 2, 0]);
         lu.execute(Some(0), &cdb(&[0x9e, 0x10, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 32]), &[], &mut din);
         assert_eq!(din.len(), 32);
         assert_eq!(din[7], 63);
@@ -905,14 +908,14 @@ mod tests {
     #[test]
     fn write_read_unmap() {
         let lu = lu(64);
-        let mut din = Vec::new();
+        let mut din = AlignedBuf::new();
         let data = vec![0xabu8; 1024];
         let w = cdb(&[0x2a, 0, 0, 0, 0, 4, 0, 0, 2, 0]);
         assert_eq!(lu.expected_data_out(&w), Some(1024));
         assert_eq!(lu.execute(Some(0), &w, &data, &mut din), Outcome::GOOD);
         let r = cdb(&[0x88, 0, 0, 0, 0, 0, 0, 0, 0, 4, 0, 0, 0, 2, 0, 0]);
         assert_eq!(lu.execute(Some(0), &r, &[], &mut din), Outcome::GOOD);
-        assert_eq!(din, data);
+        assert_eq!(din[..], data[..]);
         // UNMAP one block at LBA 4.
         let mut param = vec![0u8; 24];
         param[1] = 22;
@@ -929,7 +932,7 @@ mod tests {
     #[test]
     fn out_of_range() {
         let lu = lu(64);
-        let mut din = Vec::new();
+        let mut din = AlignedBuf::new();
         let r = cdb(&[0x28, 0, 0, 0, 0, 63, 0, 0, 2, 0]);
         assert_eq!(lu.execute(Some(0), &r, &[], &mut din), Outcome::check(Sense::LBA_OUT_OF_RANGE));
     }
@@ -937,7 +940,7 @@ mod tests {
     #[test]
     fn mode_sense_caching() {
         let lu = lu(64);
-        let mut din = Vec::new();
+        let mut din = AlignedBuf::new();
         let o = lu.execute(Some(0), &cdb(&[0x5a, 0x08, 0x08, 0, 0, 0, 0, 0, 255, 0]), &[], &mut din);
         assert_eq!(o, Outcome::GOOD);
         assert_eq!(din[3], 0x10);
@@ -1014,7 +1017,7 @@ mod tests {
                 (&[0x42, 0, 0, 0, 0, 0, 0, 0, 24, 0], &unmap_list, Sense::WRITE_ERROR),
             ];
             for (c, dout, medium) in commands {
-                let mut din = Vec::new();
+                let mut din = AlignedBuf::new();
                 let o = lu.execute(Some(0), &cdb(c), dout, &mut din);
                 assert_eq!(o, Outcome::check(want.unwrap_or(medium)), "{failure:?}, opcode {:#04x}", c[0]);
             }
@@ -1035,7 +1038,7 @@ mod tests {
     #[test]
     fn command_stats_count_flushes_and_fua_writes() {
         let lu = lu(64);
-        let mut din = Vec::new();
+        let mut din = AlignedBuf::new();
         assert_eq!(lu.stats.summary(), "");
         let data = vec![0u8; 512];
         // WRITE(10) with FUA, a plain WRITE(10), and SYNCHRONIZE CACHE(10).
@@ -1049,7 +1052,7 @@ mod tests {
     #[test]
     fn other_lun() {
         let lu = lu(64);
-        let mut din = Vec::new();
+        let mut din = AlignedBuf::new();
         assert_eq!(lu.execute(Some(1), &cdb(&[0x12, 0, 0, 0, 36, 0]), &[], &mut din), Outcome::GOOD);
         assert_eq!(din[0], 0x7f);
         assert_eq!(lu.execute(Some(1), &cdb(&[0x00]), &[], &mut din), Outcome::check(Sense::LUN_NOT_SUPPORTED));

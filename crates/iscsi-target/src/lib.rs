@@ -19,7 +19,9 @@ pub mod pdu;
 pub mod peer;
 pub mod random;
 pub mod scsi;
+mod sendq;
 pub mod text;
+pub mod wire;
 
 use std::collections::HashMap;
 use std::net::{Shutdown, TcpListener, TcpStream};
@@ -62,6 +64,20 @@ pub struct TargetConfig {
     /// `allowed_peer_pids` is set. The Microsoft iSCSI initiator's
     /// connections belong to the process of its service, MSiSCSI.
     pub allowed_peer_services: Vec<String>,
+    /// The sockets' send buffer size; `None` leaves it to the system.
+    pub send_buffer: Option<usize>,
+    /// The most a send call carries: whole PDUs up to this many bytes (a
+    /// longer PDU goes alone). Windows' initiator slows down a lot when one
+    /// send call hands it megabytes of large reads; 256 KiB is about what
+    /// a 256 KiB buffered writer sends at a time.
+    pub send_chunk: usize,
+    /// Once a response is ready, wait up to this long (spinning) for the
+    /// responses of the other commands then running, and send them all
+    /// with one send call; `None`: send what is ready at once. A batch that
+    /// already holds 256 KiB goes at once: large reads keep the connection
+    /// busy anyway, and waiting would leave it idle. (Windows' initiator
+    /// stalls when small responses arrive microseconds apart.)
+    pub coalesce: Option<std::time::Duration>,
 }
 
 impl TargetConfig {
@@ -79,6 +95,9 @@ impl TargetConfig {
             chap: None,
             allowed_peer_pids: None,
             allowed_peer_services: Vec::new(),
+            send_buffer: None,
+            send_chunk: 256 * 1024,
+            coalesce: None,
         }
     }
 }
@@ -119,6 +138,7 @@ pub(crate) struct Counters {
     pub queued_ns: AtomicU64,
     pub reads: AtomicU64,
     pub read_queued_ns: AtomicU64,
+    pub wire: wire::WireCounters,
 }
 
 /// A target with one logical unit.
@@ -134,6 +154,8 @@ pub struct Target {
     /// Open connections, so they can be closed at shutdown.
     conns: Mutex<HashMap<u64, TcpStream>>,
     next_conn: AtomicU64,
+    /// Each open connection's TCP statistics at the last report.
+    tcp_last: Mutex<HashMap<u64, wire::TcpInfo>>,
 }
 
 impl Target {
@@ -155,6 +177,7 @@ impl Target {
             next_tsih: AtomicU16::new(1),
             conns: Mutex::new(HashMap::new()),
             next_conn: AtomicU64::new(1),
+            tcp_last: Mutex::new(HashMap::new()),
         })
     }
 
@@ -175,6 +198,29 @@ impl Target {
             reads: self.counters.reads.load(Ordering::Relaxed),
             read_queued_ns: self.counters.read_queued_ns.load(Ordering::Relaxed),
         }
+    }
+
+    /// Where the connections' time went: pauses, waits for the writer,
+    /// sends. The maxima cover the time since the previous call, so only
+    /// one caller (the statistics line) should use this.
+    pub fn wire_stats(&self) -> wire::WireStats {
+        self.counters.wire.snapshot()
+    }
+
+    /// For each open connection, what its TCP stack reports, with what
+    /// grew since the previous call (Windows; empty elsewhere).
+    pub fn tcp_report(&self) -> Vec<String> {
+        let conns = self.conns.lock().unwrap_or_else(|e| e.into_inner());
+        let mut last = self.tcp_last.lock().unwrap_or_else(|e| e.into_inner());
+        last.retain(|id, _| conns.contains_key(id));
+        let mut out = Vec::new();
+        for (id, s) in conns.iter() {
+            if let Ok(info) = wire::tcp_info(s) {
+                out.push(info.describe(last.get(id)));
+                last.insert(*id, info);
+            }
+        }
+        out
     }
 
     /// Connections whose threads are still running.

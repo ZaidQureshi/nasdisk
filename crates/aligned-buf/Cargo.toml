@@ -1,0 +1,10 @@
+[package]
+name = "aligned-buf"
+description = "Heap buffers aligned for unbuffered (direct) I/O, and a pool of them"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+
+[dependencies]

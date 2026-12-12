@@ -409,6 +409,9 @@ impl Served {
                 tc.chap = chap;
                 tc.allowed_peer_pids = cfg.allowed_pids.clone();
                 tc.allowed_peer_services = cfg.allowed_services.clone();
+                tc.send_buffer = cfg.tcp_send_buffer;
+                tc.coalesce = (cfg.tcp_coalesce_us > 0).then(|| Duration::from_micros(cfg.tcp_coalesce_us.into()));
+                tc.send_chunk = cfg.tcp_send_chunk;
                 let target = Target::new(tc, Arc::new(EngineDevice(engine.clone())));
                 let listener = bind(cfg.listen)?;
                 info!(
@@ -454,6 +457,28 @@ impl Served {
             Served::Nbd(n) => n.stats(),
             #[cfg(target_os = "macos")]
             Served::Nfs(n) => n.stats(),
+        }
+    }
+
+    /// Where the iSCSI connections' time went; none for NBD and NFS.
+    fn wire_stats(&self) -> Option<iscsi_target::wire::WireStats> {
+        match self {
+            Served::Iscsi { target, .. } => Some(target.wire_stats()),
+            #[cfg(target_os = "linux")]
+            Served::Nbd(_) => None,
+            #[cfg(target_os = "macos")]
+            Served::Nfs(_) => None,
+        }
+    }
+
+    /// What the TCP stack reports about each iSCSI connection (Windows).
+    fn tcp_report(&self) -> Vec<String> {
+        match self {
+            Served::Iscsi { target, .. } => target.tcp_report(),
+            #[cfg(target_os = "linux")]
+            Served::Nbd(_) => Vec::new(),
+            #[cfg(target_os = "macos")]
+            Served::Nfs(_) => Vec::new(),
         }
     }
 
@@ -585,6 +610,7 @@ fn serve_disk(
 
     let interval = Duration::from_secs(cfg.stats_interval);
     let (mut last, mut last_target, mut last_at) = (engine.stats(), served.stats(), Instant::now());
+    let mut last_wire = served.wire_stats();
     let mut last_outages = 0;
     let mut next = last_at + interval;
     let mut detaching = false;
@@ -667,6 +693,21 @@ fn serve_disk(
                     note
                 );
             }
+            // Where the loopback connection's time went (iSCSI).
+            let now_wire = served.wire_stats();
+            let tcp = served.tcp_report();
+            if let (Some(now_w), Some(last_w)) = (&now_wire, &last_wire) {
+                let dw = now_w.since(last_w);
+                if dw.scsi_pdus > 0 {
+                    let mut line = dw.describe();
+                    for t in &tcp {
+                        line += "; ";
+                        line += t;
+                    }
+                    info!("last {} s connection: {}", interval.as_secs(), line);
+                }
+            }
+            last_wire = now_wire;
             last_outages = link.outages;
             (last, last_target, last_at) = (now, now_target, at);
             // Skip intervals missed while the machine slept.

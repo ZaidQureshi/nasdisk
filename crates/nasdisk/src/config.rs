@@ -71,6 +71,13 @@ pub enum NasSource {
     Path { path: PathBuf, sector: u32 },
 }
 
+/// The loopback connection's send buffer on Windows unless the
+/// configuration says otherwise (`tcp_send_buffer`).
+const DEFAULT_SEND_BUFFER: usize = 8 << 20;
+/// How long the writer waits to send responses together on Windows unless
+/// the configuration says otherwise (`tcp_coalesce_us`).
+const DEFAULT_COALESCE_US: u32 = 100;
+
 #[derive(Clone, Debug)]
 pub struct Config {
     pub file: PathBuf,
@@ -127,6 +134,22 @@ pub struct Config {
     /// The service's log file.
     #[cfg_attr(not(windows), allow(dead_code))]
     pub log_path: PathBuf,
+    /// The socket send buffer of the loopback connection (`None`: the
+    /// system sizes it). 8 MiB on Windows by default: with the size Windows
+    /// picks, a send of a large read waits for the initiator's
+    /// acknowledgements, which halved the speed of 1 MiB reads.
+    pub tcp_send_buffer: Option<usize>,
+    /// Wait up to this many microseconds for the responses of the commands
+    /// running and send them together; 0: send what is ready at once. 100
+    /// on Windows by default: Windows' iSCSI initiator stops reading the
+    /// connection for one or two 15.6 ms timer ticks when responses arrive
+    /// microseconds apart, which made parallel reads 2 to 6 times slower.
+    pub tcp_coalesce_us: u32,
+    /// The most one send call to the initiator carries, in whole PDUs.
+    /// 256 KiB by default: Windows' initiator held its window shut most of
+    /// the time when a send carried megabytes, which made 1 MiB reads 3
+    /// times slower.
+    pub tcp_send_chunk: usize,
 }
 
 fn yes_no(key: &str, v: &str) -> Result<bool, String> {
@@ -179,6 +202,9 @@ impl Config {
         let mut frontend = Frontend::native();
         let mut status_path = None;
         let mut log_path = None;
+        let mut tcp_send_buffer = cfg!(windows).then_some(DEFAULT_SEND_BUFFER);
+        let mut tcp_coalesce_us = if cfg!(windows) { DEFAULT_COALESCE_US } else { 0 };
+        let mut tcp_send_chunk = 256usize << 10;
 
         for (n, raw) in text.lines().enumerate() {
             let line = raw.split('#').next().unwrap_or("").trim();
@@ -271,6 +297,30 @@ impl Config {
                 }
                 "status_path" => status_path = Some(PathBuf::from(v)),
                 "log_path" => log_path = Some(PathBuf::from(v)),
+                "tcp_coalesce_us" => {
+                    tcp_coalesce_us = number(k, v).map_err(at)?;
+                    if tcp_coalesce_us > 10_000 {
+                        return Err(at("tcp_coalesce_us must be 0 (off) to 10000 microseconds".into()));
+                    }
+                }
+                "tcp_send_chunk" => {
+                    let b = parse_size(v).map_err(at)?;
+                    if !(4 << 10..=64 << 20).contains(&b) {
+                        return Err(at("tcp_send_chunk must be 4K to 64M".into()));
+                    }
+                    tcp_send_chunk = b as usize;
+                }
+                "tcp_send_buffer" => {
+                    tcp_send_buffer = if v.eq_ignore_ascii_case("auto") {
+                        None
+                    } else {
+                        let b = parse_size(v).map_err(at)?;
+                        if !(64 << 10..=64 << 20).contains(&b) {
+                            return Err(at("tcp_send_buffer must be auto, or 64K to 64M".into()));
+                        }
+                        Some(b as usize)
+                    }
+                }
                 _ => return Err(at(format!("unknown setting {k:?}"))),
             }
         }
@@ -349,6 +399,9 @@ impl Config {
             nas_initiator_name,
             status_path,
             log_path,
+            tcp_send_buffer,
+            tcp_coalesce_us,
+            tcp_send_chunk,
         })
     }
 }
@@ -474,6 +527,27 @@ mod tests {
         assert_eq!((c.nas_wait, c.nas_fail_fast), (10, 300));
         assert!(parse("nas_serial = a\ncache_path = x\nnas_wait = 30").unwrap_err().contains("25"));
         assert!(parse("nas_serial = a\ncache_path = x\nnas_wait = 0").is_err());
+    }
+
+    #[test]
+    fn loopback_connection_settings() {
+        let base = "nas_serial = a\ncache_path = x\n";
+        let c = parse(base).unwrap();
+        // Windows' initiator needs the 8 MiB send buffer and the responses
+        // sent together; elsewhere the system's defaults stand.
+        let (buffer, coalesce) = if cfg!(windows) { (Some(8 << 20), 100) } else { (None, 0) };
+        assert_eq!((c.tcp_send_buffer, c.tcp_coalesce_us, c.tcp_send_chunk), (buffer, coalesce, 256 << 10));
+        let c = parse(&format!("{base}tcp_coalesce_us = 0\ntcp_send_buffer = auto")).unwrap();
+        assert_eq!((c.tcp_coalesce_us, c.tcp_send_buffer), (0, None));
+        let c = parse(&format!("{base}tcp_send_buffer = 8M\ntcp_coalesce_us = 200\ntcp_send_chunk = 1M")).unwrap();
+        assert_eq!((c.tcp_send_buffer, c.tcp_coalesce_us, c.tcp_send_chunk), (Some(8 << 20), 200, 1 << 20));
+        assert!(parse(&format!("{base}tcp_send_chunk = 1K")).unwrap_err().contains("4K"));
+        assert!(parse(&format!("{base}tcp_send_buffer = 0")).unwrap_err().contains("64K"));
+        assert!(parse(&format!("{base}tcp_send_buffer = 1G")).is_err());
+        assert!(parse(&format!("{base}tcp_coalesce_us = 10001")).unwrap_err().contains("10000"));
+        // The switches of the speed tests that did not help are gone.
+        assert!(parse(&format!("{base}tcp_quick_ack = yes")).is_err());
+        assert!(parse(&format!("{base}priority = high")).is_err());
     }
 
     #[test]

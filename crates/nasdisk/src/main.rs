@@ -173,6 +173,14 @@ Unix socket, needs root) or iscsi (the iSCSI target on listen; the
 default on Windows). Relative paths are relative to the configuration
 file's folder.
 
+The loopback connection to the initiator (iscsi): tcp_send_buffer (8M on
+Windows, auto elsewhere; auto lets the system size it, or 64K to 64M),
+tcp_coalesce_us (100 on Windows, 0 elsewhere; up to 10000: wait that
+many microseconds for the responses of the commands running and send
+them together, as Windows' initiator stalls when responses arrive
+microseconds apart) and tcp_send_chunk (256K; 4K to 64M: the most one
+send call carries, in whole PDUs).
+
 serve options:
   --login               Log the initiator in to the disk once it is
                         served, and out before stopping, as the service

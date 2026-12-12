@@ -917,12 +917,20 @@ pub fn create_cache_file(path: &Path, size: u64, progress: &mut dyn FnMut(u64)) 
     if size % 4096 != 0 {
         return Err(io::Error::new(io::ErrorKind::InvalidInput, "the cache file size must be a multiple of 4 KiB"));
     }
+    // SetFileValidData needs the volume privilege enabled when the handle is
+    // opened: NTFS checks it then, not when the call is made. Enabled after
+    // the open, every cache was zero-filled, even elevated.
+    let privileged = enable_privilege("SeManageVolumePrivilege").is_ok();
     let file = create_restricted(path, FILE_ATTRIBUTE_NOT_CONTENT_INDEXED | FILE_FLAG_NO_BUFFERING)?;
     let h = file.as_raw_handle();
     let result = (|| {
         file.set_len(size)?;
-        // SAFETY: h is open for writing.
-        if enable_privilege("SeManageVolumePrivilege").is_ok() && unsafe { SetFileValidData(h, size as i64) } != 0 {
+        // SAFETY: h is open for writing. The unwritten parts may hold old
+        // disk contents, which only SYSTEM and Administrators can read
+        // (create_restricted), and which the cache never trusts: a new cache
+        // has no map checkpoint, its log starts on a zeroed header, and log
+        // records carry the cache's UUID and CRCs.
+        if privileged && unsafe { SetFileValidData(h, size as i64) } != 0 {
             file.sync_all()?;
             return Ok(Allocation::ValidDataSet);
         }
