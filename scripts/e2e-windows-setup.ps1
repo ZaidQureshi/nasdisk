@@ -497,7 +497,7 @@ try {
         (Get-FileHash (Join-Path $Installed 'nasdisk.exe')).Hash -eq (Get-FileHash $NewExe).Hash -and
         (Test-Path (Join-Path $Installed 'nasdisk-app.exe'))
     Result $ok 'app-install puts nasdisk and the app in Program Files, over the nasdisk.exe a drive runs' (Outcome $r)
-    $later = Get-DeletedAtRestart $Installed
+    $later = @(Get-DeletedAtRestart $Installed)
     Result ($later.Count -eq 1 -and $later[0] -like 'nasdisk.exe.*.old') 'the nasdisk.exe in use moved aside, for Windows to delete when it restarts' ($later -join ', ')
     $target = if (Test-Path $Link) { (New-Object -ComObject WScript.Shell).CreateShortcut($Link).TargetPath } else { '(no entry)' }
     Result ($target -eq (Join-Path $Installed 'nasdisk-app.exe')) 'the Start menu entry opens the installed app' $target
@@ -562,7 +562,7 @@ try {
     Result ($r.Code -eq 0) 'app-install again' (Outcome $r)
     $r = Invoke-Nasdisk 'app-uninstall-installed' @('app-uninstall') -Program (Join-Path $Installed 'nasdisk.exe')
     $names = @(Get-ChildItem $Installed -ErrorAction SilentlyContinue | ForEach-Object Name)
-    $later = Get-DeletedAtRestart $Installed
+    $later = @(Get-DeletedAtRestart $Installed)
     $ok = $r.Code -eq 0 -and (Outcome $r) -match 'deletes its last files when it restarts' -and
         $names -notcontains 'nasdisk.exe' -and $names -notcontains 'nasdisk-app.exe' -and $later.Count -ge 1
     Result $ok 'run from Program Files, app-uninstall moves its own file aside until Windows restarts' "$(Outcome $r); left: $($names -join ', ')"
