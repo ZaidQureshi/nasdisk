@@ -16,4 +16,4 @@ pub(crate) mod server;
 mod xdr;
 
 #[cfg(target_os = "macos")]
-pub(crate) use mac::Nfs;
+pub(crate) use mac::{mounts, Nfs};

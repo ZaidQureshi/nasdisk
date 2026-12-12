@@ -584,12 +584,18 @@ fn run(prog: &str, args: &[&str], wait: Duration) -> Result<Output, String> {
 // ----- system calls -------------------------------------------------------
 
 /// One mounted file system.
-struct Mount {
-    fs_type: String,
+pub(crate) struct Mount {
+    pub fs_type: String,
     /// What is mounted (/dev/disk6s1, or the NFS source).
-    from: String,
+    pub from: String,
     /// Where.
-    on: String,
+    pub on: String,
+    /// Its size and the space free for anyone, in bytes.
+    pub size: u64,
+    pub free: u64,
+    /// On a disk of this Mac (not a network file system).
+    pub local: bool,
+    pub read_only: bool,
 }
 
 /// `struct statfs` with 64-bit inodes (sys/mount.h).
@@ -615,6 +621,8 @@ struct StatFs {
 }
 
 const MNT_NOWAIT: c_int = 2;
+const MNT_RDONLY: u32 = 0x1;
+const MNT_LOCAL: u32 = 0x1000;
 const MNT_FORCE: c_int = 0x0008_0000;
 /// _IOW('A', 1, uint32_t) (sys/fsctl.h).
 const FSIOC_SYNC_VOLUME: u64 = 0x8004_4101;
@@ -646,7 +654,7 @@ fn cstr(b: &[c_char]) -> String {
 
 /// Every mounted file system, as the kernel last knew it (nothing is
 /// asked of any file system, so a missing NFS server cannot hold it up).
-fn mounts() -> Vec<Mount> {
+pub(crate) fn mounts() -> Vec<Mount> {
     for _ in 0..3 {
         // SAFETY: a null buffer asks for the count.
         let n = unsafe { getfsstat(std::ptr::null_mut(), 0, MNT_NOWAIT) };
@@ -670,6 +678,10 @@ fn mounts() -> Vec<Mount> {
                     fs_type: cstr(&s.f_fstypename),
                     from: cstr(&s.f_mntfromname),
                     on: cstr(&s.f_mntonname),
+                    size: s.f_blocks.saturating_mul(s.f_bsize.into()),
+                    free: s.f_bavail.saturating_mul(s.f_bsize.into()),
+                    local: s.f_flags & MNT_LOCAL != 0,
+                    read_only: s.f_flags & MNT_RDONLY != 0,
                 })
                 .collect();
         }

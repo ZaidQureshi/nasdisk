@@ -13,6 +13,7 @@
 
 use crate::admin::parse_args;
 use crate::config::{Config, Frontend};
+use crate::drives::{config_arg, Installed};
 use crate::rootfiles::{check_root_only, install_program, must_be_root, write_atomic};
 use crate::serve::{self, Host};
 use crate::shutdown::{self, Mode, Reason};
@@ -152,6 +153,64 @@ fn parse_job(text: &str) -> Job {
         Some("running") => Job::Running,
         _ => Job::Waiting(field("last exit code = ")),
     }
+}
+
+/// The process id in `launchctl print`'s answer for a running job.
+fn job_pid(text: &str) -> Option<u32> {
+    text.lines().map(str::trim).find_map(|l| l.strip_prefix("pid = ")).and_then(|p| p.trim().parse().ok())
+}
+
+/// Whether `launchctl print-disabled system` lists the label as disabled
+/// (`"org.nasdisk.games" => disabled`, or `=> true` before macOS 11).
+fn is_disabled(text: &str, label: &str) -> bool {
+    let quoted = format!("\"{label}\"");
+    text.lines().map(str::trim).any(|l| {
+        l.strip_prefix(&quoted)
+            .and_then(|r| r.trim().strip_prefix("=>"))
+            .is_some_and(|v| matches!(v.trim(), "disabled" | "true"))
+    })
+}
+
+/// The program's arguments in a daemon definition.
+fn program_arguments(plist: &str) -> Vec<String> {
+    crate::nfs::plist::parse(plist)
+        .and_then(|v| {
+            v.get("ProgramArguments").map(|a| a.array().iter().filter_map(|x| x.str()).map(str::to_string).collect())
+        })
+        .unwrap_or_default()
+}
+
+/// The drives installed as LaunchDaemons, for `nasdisk drives`. Needs no
+/// root.
+pub(crate) fn installed() -> Result<Vec<Installed>, String> {
+    let Ok(dir) = fs::read_dir(DAEMON_DIR) else { return Ok(Vec::new()) };
+    let disabled = launchctl(&["print-disabled", "system"]).unwrap_or_default();
+    let mut out: Vec<Installed> = dir
+        .flatten()
+        .filter_map(|e| {
+            let file = e.file_name().to_string_lossy().into_owned();
+            let name = file.strip_prefix("org.nasdisk.")?.strip_suffix(".plist")?.to_string();
+            let text = fs::read_to_string(e.path()).ok()?;
+            if !text.contains(MARK) {
+                return None;
+            }
+            let label = format!("org.nasdisk.{name}");
+            let (state, pid) = match launchctl(&["print", &format!("system/{label}")]) {
+                Ok(t) if parse_job(&t) == Job::Running => ("running", job_pid(&t)),
+                _ => ("stopped", None),
+            };
+            Some(Installed {
+                name,
+                state,
+                pid,
+                at_boot: Some(!is_disabled(&disabled, &label)),
+                config: config_arg(&program_arguments(&text)),
+                service: label,
+            })
+        })
+        .collect();
+    out.sort_by(|a, b| a.name.cmp(&b.name));
+    Ok(out)
 }
 
 fn install(args: &[String]) -> Result<(), String> {
@@ -456,6 +515,20 @@ mod tests {
         // It parses, as launchd will read it.
         let v = crate::nfs::plist::parse(&p).unwrap();
         assert_eq!(v.get("Label").and_then(|l| l.str()), Some("org.nasdisk.games"));
+    }
+
+    #[test]
+    fn the_drive_list_reads_back_what_install_writes() {
+        let c = cfg("games");
+        let p = daemon_plist(&c, Path::new(BIN), Path::new("/etc/nasdisk/a&b <c>.conf"));
+        assert_eq!(config_arg(&program_arguments(&p)), Some(PathBuf::from("/etc/nasdisk/a&b <c>.conf")));
+        let disabled = "disabled services = {\n\t\"com.apple.x\" => enabled\n\t\"org.nasdisk.games\" => disabled\n}\n";
+        assert!(is_disabled(disabled, "org.nasdisk.games"));
+        assert!(!is_disabled(disabled, "org.nasdisk.game"));
+        assert!(!is_disabled(disabled, "com.apple.x"));
+        assert!(is_disabled("\t\"org.nasdisk.a\" => true\n", "org.nasdisk.a"));
+        assert_eq!(job_pid("x = {\n\tstate = running\n\tpid = 412\n}"), Some(412));
+        assert_eq!(job_pid("x = {\n\tstate = waiting\n}"), None);
     }
 
     #[test]

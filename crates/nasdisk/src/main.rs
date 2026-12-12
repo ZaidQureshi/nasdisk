@@ -15,9 +15,12 @@ mod config;
 mod device;
 #[cfg(windows)]
 mod drive;
+mod drives;
 mod events;
+mod json;
 #[cfg(target_os = "macos")]
 mod launchd;
+mod localdisks;
 mod lock;
 mod nas;
 #[cfg_attr(windows, allow(dead_code))]
@@ -67,6 +70,11 @@ Commands:
                  drive away, write everything back to the NAS, release
                  the volume and stop; refused like stop
   status         Show what serve or the service is doing
+  drives         List the drives installed as services: what each is doing,
+                 its settings and where it is mounted (needs no admin rights)
+  local-disks    List the file systems on this computer's own disks where a
+                 cache could go, with their free space and whether each is
+                 on an SSD (needs no admin rights)
   cache-create   Create the cache file and initialize it
   cache-info     Show the cache's state
   cache-discard  Empty the cache, dropping writes its write log has not yet
@@ -88,8 +96,9 @@ Commands:
   read-tree      Time reading every file under a folder with several
                  threads, as a game loads its files (only reads)
 
-All commands but list-disks, ram-target, probe-flush, bench-read and
-read-tree need --config FILE (or -c FILE), the configuration file. Example:
+All commands but drives, local-disks, list-disks, ram-target,
+probe-flush, bench-read and read-tree need --config FILE (or -c FILE), the
+configuration file. Example:
 
   nas_serial = 0123456789abcdef    # the NAS volume's SCSI serial number
   cache_path = C:\\ProgramData\\nasdisk\\cache.bin
@@ -140,6 +149,9 @@ service install options:
 service start options:
   --wait SECONDS        How long to wait for the drive (default 180;
                         Windows)
+
+status, drives and local-disks options:
+  --json                Print JSON, for programs such as the nasdisk app
 
 cache-create options:
   --size SIZE           Cache size (default: cache_size)
@@ -234,6 +246,8 @@ fn main() -> ExitCode {
         Some("serve") => serve::serve(&args[1..]),
         Some("stop") => serve::stop(&args[1..]),
         Some("status") => status::status(&args[1..]),
+        Some("drives") => drives::drives(&args[1..]),
+        Some("local-disks") => localdisks::local_disks(&args[1..]),
         #[cfg(windows)]
         Some("service") => service::command(&args[1..]),
         #[cfg(windows)]
