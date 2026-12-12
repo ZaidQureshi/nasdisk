@@ -387,9 +387,26 @@ impl Initiator {
 
     /// Logs in straight to the full feature phase with the given extra keys.
     fn login(addr: SocketAddr, keys: &[(&str, &str)]) -> Initiator {
+        let (ini, r, _) = Initiator::login_conn(addr, keys, 0, 0, 7);
+        assert_eq!(r.bhs[36], 0, "login status class (detail {})", r.bhs[37]);
+        assert_eq!(r.bhs[1] & 0x83, 0x83, "transit to the full feature phase");
+        ini
+    }
+
+    /// Sends a one-step login to the full feature phase, with the given
+    /// extra keys, for connection `cid` of session `tsih` (0: a new
+    /// session), numbering commands from `cmd_sn`. Returns the connection
+    /// and the response with its keys, whatever its status.
+    fn login_conn(
+        addr: SocketAddr,
+        keys: &[(&str, &str)],
+        tsih: u16,
+        cid: u16,
+        cmd_sn: u32,
+    ) -> (Initiator, Pdu, HashMap<String, String>) {
         let s = TcpStream::connect(addr).unwrap();
         s.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
-        let mut ini = Initiator { s, cmd_sn: 7, exp_stat_sn: 0, next_itt: 1 };
+        let mut ini = Initiator { s, cmd_sn, exp_stat_sn: 0, next_itt: 1 };
         let mut text = Vec::new();
         let base = [
             ("InitiatorName", "iqn.2026-12.test.nasdisk:initiator"),
@@ -409,15 +426,16 @@ impl Initiator {
         b[0] = 0x43; // login request, immediate
         b[1] = 0x80 | (1 << 2) | 3; // transit, operational stage -> full feature phase
         b[8..14].copy_from_slice(&[0x80, 0, 0, 0, 0, 1]); // ISID
+        b[14..16].copy_from_slice(&tsih.to_be_bytes());
         put32(&mut b, 16, 0xabc);
+        b[20..22].copy_from_slice(&cid.to_be_bytes());
         put32(&mut b, 24, ini.cmd_sn);
         ini.send(&b, &text);
         let r = ini.recv().unwrap();
         assert_eq!(r.opcode(), 0x23, "login response");
-        assert_eq!(r.bhs[36], 0, "login status class (detail {})", r.bhs[37]);
-        assert_eq!(r.bhs[1] & 0x83, 0x83, "transit to the full feature phase");
         ini.exp_stat_sn = r.u32_at(24).wrapping_add(1);
-        ini
+        let kv = text::parse(&r.data).into_iter().collect();
+        (ini, r, kv)
     }
 
     fn send(&mut self, bhs: &[u8; 48], data: &[u8]) {
@@ -575,6 +593,91 @@ fn write_with_immediate_data_then_read_back() {
         assert_eq!(ini.response(itt).0, 0);
         assert_eq!(ini.read10(10, 8), data);
     }
+}
+
+fn tsih_of(r: &Pdu) -> u16 {
+    u16::from_be_bytes([r.bhs[14], r.bhs[15]])
+}
+
+#[test]
+fn added_connections_join_the_session_up_to_max_connections() {
+    let addr = start_target_with(|cfg| cfg.prefs.max_connections = 2);
+    let (mut first, r, kv) = Initiator::login_conn(addr, &[("MaxConnections", "4")], 0, 0, 7);
+    assert_eq!(r.bhs[36], 0);
+    assert_eq!(kv.get("MaxConnections").map(String::as_str), Some("2"));
+    let tsih = tsih_of(&r);
+    assert_ne!(tsih, 0);
+    let data = pattern(4 * BS, 9);
+    let itt = first.command(&write10_cdb(8, 4), 0x80 | 0x20, data.len() as u32, &data);
+    assert_eq!(first.response(itt).0, 0);
+
+    // An added connection numbers its commands on from the session's CmdSN
+    // and serves the same disk.
+    let (mut second, r, _) = Initiator::login_conn(addr, &[], tsih, 1, first.cmd_sn);
+    assert_eq!((r.bhs[36], r.bhs[37]), (0, 0), "the added connection's login");
+    assert_eq!(r.bhs[1] & 0x83, 0x83);
+    assert_eq!(tsih_of(&r), tsih);
+    assert_eq!(second.read10(8, 4), data);
+    first.cmd_sn = second.cmd_sn;
+    assert_eq!(first.read10(8, 4), data);
+
+    // A third connection is one too many.
+    let (_, r, _) = Initiator::login_conn(addr, &[], tsih, 2, first.cmd_sn);
+    assert_eq!((r.bhs[36], r.bhs[37]), (2, 6), "too many connections");
+
+    // A closed connection frees its place.
+    drop(second);
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        let (_, r, _) = Initiator::login_conn(addr, &[], tsih, 3, first.cmd_sn);
+        if r.bhs[36] == 0 {
+            break;
+        }
+        assert_eq!((r.bhs[36], r.bhs[37]), (2, 6));
+        assert!(Instant::now() < deadline, "the closed connection still counts");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert_eq!(first.test_unit_ready(), 0);
+}
+
+#[test]
+fn connections_join_only_open_sessions_that_allow_more() {
+    let addr = start_target_with(|cfg| cfg.prefs.max_connections = 2);
+    let (_, r, _) = Initiator::login_conn(addr, &[], 77, 1, 7);
+    assert_eq!((r.bhs[36], r.bhs[37]), (2, 0x0a), "no such session");
+
+    // A session that asked for one connection.
+    let (first, r, kv) = Initiator::login_conn(addr, &[("MaxConnections", "1")], 0, 0, 7);
+    assert_eq!(r.bhs[36], 0);
+    assert_eq!(kv.get("MaxConnections").map(String::as_str), Some("1"));
+    let (_, r, _) = Initiator::login_conn(addr, &[], tsih_of(&r), 1, first.cmd_sn);
+    assert_eq!((r.bhs[36], r.bhs[37]), (2, 0x0a));
+
+    // A session whose leading connection has closed.
+    let (first, r, _) = Initiator::login_conn(addr, &[("MaxConnections", "2")], 0, 0, 7);
+    assert_eq!(r.bhs[36], 0);
+    let tsih = tsih_of(&r);
+    let cmd_sn = first.cmd_sn;
+    drop(first);
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        // Until the target sees the close, a connection may still join (or
+        // find the session full of ones that just joined and closed).
+        let (_, r, _) = Initiator::login_conn(addr, &[], tsih, 1, cmd_sn);
+        if (r.bhs[36], r.bhs[37]) == (2, 0x0a) {
+            break;
+        }
+        assert!(Instant::now() < deadline, "the session outlives its leading connection");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+
+    // A target that allows one connection per session (the default).
+    let addr = start_target(2);
+    let (first, r, kv) = Initiator::login_conn(addr, &[("MaxConnections", "4")], 0, 0, 7);
+    assert_eq!(r.bhs[36], 0);
+    assert_eq!(kv.get("MaxConnections").map(String::as_str), Some("1"));
+    let (_, r, _) = Initiator::login_conn(addr, &[], tsih_of(&r), 1, first.cmd_sn);
+    assert_eq!((r.bhs[36], r.bhs[37]), (2, 0x0a));
 }
 
 #[test]
