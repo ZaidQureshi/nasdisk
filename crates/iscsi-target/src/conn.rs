@@ -273,7 +273,7 @@ pub fn run(stream: TcpStream, target: Arc<Target>) -> io::Result<()> {
         local,
         text_accum: Vec::new(),
         arrived: Instant::now(),
-        flow,
+        flow: flow.clone(),
         mcs,
     };
     let res = ffp.run(&mut rd);
@@ -281,20 +281,21 @@ pub fn run(stream: TcpStream, target: Arc<Target>) -> io::Result<()> {
         debug!("{}: reader stopped: {}", peer, e);
         let _ = stream.shutdown(Shutdown::Both);
     }
-    if let Some(m) = &member {
+    // In a session of several connections: whether this one closed between
+    // requests, with no write waiting for data and no command running. Its
+    // last responses may still be on their way out, which is checked once
+    // the writer has finished.
+    let quiet = member.is_some() && res.is_ok() && {
         ffp.drop_doomed();
-        if res.is_ok() && ffp.idle() {
-            // Closed between requests with no task left: nothing is lost
-            // with it, and the session goes on without it.
-            m.logged_out().store(true, Ordering::Release);
-        } else {
-            // ErrorRecoveryLevel 0: a connection that fails, or ends without
-            // a logout while it has tasks, takes its session, and the
-            // session's other connections, with it; the initiator then logs
-            // in again rather than wait for tasks, or commands, the
-            // connection took with it.
-            m.end_unless_logged_out();
-        }
+        ffp.pending.is_empty() && running.lock().running.is_empty()
+    };
+    if let (Some(m), false) = (&member, quiet) {
+        // ErrorRecoveryLevel 0: a connection that fails, or ends without a
+        // logout while it has tasks, takes its session, and the session's
+        // other connections, with it; the initiator then logs in again
+        // rather than wait for tasks, or commands, the connection took with
+        // it.
+        m.end_unless_logged_out();
     }
     drop(ffp); // closes the channel, so the writer finishes and exits
     match wh.join() {
@@ -305,6 +306,15 @@ pub fn run(stream: TcpStream, target: Arc<Target>) -> io::Result<()> {
     let _ = stream.shutdown(Shutdown::Both);
     info!("{}: connection closed", peer);
     if let Some(m) = member {
+        if quiet {
+            if lock(&flow).busy == 0 {
+                // Every response went out: nothing is lost with the
+                // connection, and the session goes on without it.
+                m.logged_out().store(true, Ordering::Release);
+            } else {
+                m.end_unless_logged_out();
+            }
+        }
         // The session stays open until the commands still running have
         // finished, so that none of them changes the disk after a new
         // session for the same initiator has started.
@@ -818,12 +828,6 @@ impl Ffp {
         // The writer only goes away after an I/O error; the reader will see
         // the same error on its next read.
         let _ = self.tx.send(out);
-    }
-
-    /// Whether the connection has no task: none waits for data, and every
-    /// response has gone out.
-    fn idle(&self) -> bool {
-        self.pending.is_empty() && lock(&self.flow).busy == 0
     }
 
     /// A SCSI command arrived. If the connection had nothing to work on,

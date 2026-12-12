@@ -872,6 +872,9 @@ fn a_connection_that_fails_ends_its_session() {
     };
     let mut fresh = Initiator::login(addr, &[]);
     assert!(t0.elapsed() >= Duration::from_millis(250), "the new session did not wait: {:?}", t0.elapsed());
+    // But not for connection 0, whose initiator side stays open: on
+    // Windows, the target's read on it does not end until it closes.
+    assert!(t0.elapsed() < Duration::from_secs(2), "the new session waited {:?}", t0.elapsed());
     release.join().unwrap();
     assert_eq!(fresh.test_unit_ready(), 0);
 }
@@ -914,7 +917,10 @@ fn an_idle_connection_that_closes_leaves_the_session_going() {
 fn a_new_login_with_the_same_isid_replaces_the_session() {
     let addr = start_target_with(|cfg| cfg.prefs.max_connections = 2);
     let (_, mut c) = mcs_session(addr, 2, &[]);
+    // At once, although the old connections' initiator sides stay open.
+    let t0 = Instant::now();
     let mut fresh = Initiator::login(addr, &[]);
+    assert!(t0.elapsed() < Duration::from_secs(2), "the new session waited {:?}", t0.elapsed());
     c[0].assert_closed();
     c[1].assert_closed();
     assert_eq!(fresh.test_unit_ready(), 0);

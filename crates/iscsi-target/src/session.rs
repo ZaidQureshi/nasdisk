@@ -412,7 +412,10 @@ impl Session {
 
     /// Ends the session: closes every connection but `keep`'s (the one
     /// whose logout ends it, which closes after the response). Later calls
-    /// do nothing.
+    /// do nothing. The session leaves the target's sessions once its
+    /// connections' threads have ended, which may take a while: on Windows,
+    /// closing a socket does not wake a read waiting on it in another
+    /// thread, so those threads end when the initiator closes its side.
     pub fn end(&self, keep: Option<u64>, why: &str) {
         let mut st = lock(&self.state);
         if st.ended {
@@ -455,6 +458,14 @@ impl Session {
     pub fn others(&self, id: u64) -> Vec<Arc<Running>> {
         let st = lock(&self.state);
         st.members.iter().filter(|m| m.id != id).filter_map(|m| m.link.as_ref().map(|l| l.running.clone())).collect()
+    }
+
+    /// Whether commands of the session's connections still run on the
+    /// worker pools.
+    pub fn commands_running(&self) -> bool {
+        let running: Vec<Arc<Running>> =
+            lock(&self.state).members.iter().filter_map(|m| m.link.as_ref().map(|l| l.running.clone())).collect();
+        running.iter().any(|r| !r.lock().running.is_empty())
     }
 }
 
@@ -556,7 +567,7 @@ impl Target {
 
     /// A new session of `initiator` with `isid` replaces any open one with
     /// the same names (session reinstatement, RFC 7143 section 6.3.5):
-    /// closes it, and waits a little for its commands to finish, so that
+    /// ends it, and waits a little for its commands to finish, so that
     /// none of them changes the disk after the new session has started.
     pub(crate) fn reinstate(&self, initiator: &str, isid: &[u8; 6]) {
         let old: Vec<Arc<Session>> =
@@ -564,7 +575,7 @@ impl Target {
         for s in old {
             s.end(None, "a new login replaces it");
             let deadline = Instant::now() + REINSTATE_WAIT;
-            while lock(&self.sessions).get(&s.tsih).is_some_and(|o| Arc::ptr_eq(o, &s)) {
+            while s.commands_running() {
                 if Instant::now() >= deadline {
                     warn!("session TSIH {} still has commands running; the new session starts anyway", s.tsih);
                     break;
