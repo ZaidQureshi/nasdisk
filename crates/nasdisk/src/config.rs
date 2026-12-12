@@ -89,6 +89,13 @@ pub enum NasSource {
     Path { path: PathBuf, sector: u32 },
 }
 
+/// The loopback connection's send buffer on Windows unless the
+/// configuration says otherwise (`tcp_send_buffer`).
+const DEFAULT_SEND_BUFFER: usize = 8 << 20;
+/// How long the writer waits to send responses together on Windows unless
+/// the configuration says otherwise (`tcp_coalesce_us`).
+const DEFAULT_COALESCE_US: u32 = 100;
+
 #[derive(Clone, Debug)]
 pub struct Config {
     pub file: PathBuf,
@@ -145,10 +152,13 @@ pub struct Config {
     /// The service's log file.
     #[cfg_attr(not(windows), allow(dead_code))]
     pub log_path: PathBuf,
-    /// Switches for speed tests of the loopback connection (Windows):
-    /// acknowledge every TCP segment at once, and the socket send buffer
-    /// size (`None`: Windows sizes it).
+    /// A switch for speed tests of the loopback connection (Windows):
+    /// acknowledge every TCP segment at once.
     pub tcp_quick_ack: bool,
+    /// The socket send buffer of the loopback connection (`None`: the
+    /// system sizes it). 8 MiB on Windows by default: with the size Windows
+    /// picks, a send of a large read waits for the initiator's
+    /// acknowledgements, which halved the speed of 1 MiB reads.
     pub tcp_send_buffer: Option<usize>,
     /// Send each response to the initiator on its own instead of the ready
     /// ones together.
@@ -157,7 +167,10 @@ pub struct Config {
     /// microseconds, to time where pauses come from; 0: never.
     pub tcp_idle_ping_us: u32,
     /// Wait up to this many microseconds for the responses of the commands
-    /// running and send them together; 0: send what is ready at once.
+    /// running and send them together; 0: send what is ready at once. 100
+    /// on Windows by default: Windows' iSCSI initiator stops reading the
+    /// connection for one or two 15.6 ms timer ticks when responses arrive
+    /// microseconds apart, which made parallel reads 2 to 6 times slower.
     pub tcp_coalesce_us: u32,
     /// Leave at least this many microseconds between sends; 0: no gap.
     pub tcp_send_gap_us: u32,
@@ -221,10 +234,10 @@ impl Config {
         let mut status_path = None;
         let mut log_path = None;
         let mut tcp_quick_ack = false;
-        let mut tcp_send_buffer = None;
+        let mut tcp_send_buffer = cfg!(windows).then_some(DEFAULT_SEND_BUFFER);
         let mut tcp_send_each = false;
         let mut tcp_idle_ping_us = 0u32;
-        let mut tcp_coalesce_us = 0u32;
+        let mut tcp_coalesce_us = if cfg!(windows) { DEFAULT_COALESCE_US } else { 0 };
         let mut tcp_send_gap_us = 0u32;
         let mut tcp_in_order = false;
         let mut timer_resolution = 0u32;
@@ -586,8 +599,13 @@ mod tests {
         let base = "nas_serial = a\ncache_path = x\n";
         let c = parse(base).unwrap();
         assert!(!c.tcp_quick_ack && !c.tcp_send_each && c.tcp_idle_ping_us == 0 && !c.tcp_in_order);
-        assert_eq!((c.tcp_coalesce_us, c.tcp_send_gap_us), (0, 0));
-        assert_eq!((c.tcp_send_buffer, c.timer_resolution, c.priority), (None, 0, Priority::Normal));
+        // Windows' initiator needs the 8 MiB send buffer and the responses
+        // sent together; elsewhere the system's defaults stand.
+        let (buffer, coalesce) = if cfg!(windows) { (Some(8 << 20), 100) } else { (None, 0) };
+        assert_eq!((c.tcp_coalesce_us, c.tcp_send_gap_us), (coalesce, 0));
+        assert_eq!((c.tcp_send_buffer, c.timer_resolution, c.priority), (buffer, 0, Priority::Normal));
+        let c = parse(&format!("{base}tcp_coalesce_us = 0\ntcp_send_buffer = auto")).unwrap();
+        assert_eq!((c.tcp_coalesce_us, c.tcp_send_buffer), (0, None));
         let c = parse(&format!(
             "{base}tcp_quick_ack = yes\ntcp_send_buffer = 8M\ntimer_resolution = 1\npriority = above_normal\ntcp_send_each = yes\ntcp_idle_ping_us = 1000\ntcp_coalesce_us = 100\ntcp_send_gap_us = 25\ntcp_in_order = yes"
         ))

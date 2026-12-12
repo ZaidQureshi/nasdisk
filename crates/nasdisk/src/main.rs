@@ -125,18 +125,22 @@ Unix socket, needs root) or iscsi (the iSCSI target on listen; the
 default on Windows). Relative paths are relative to the configuration
 file's folder.
 
+The loopback connection to the initiator (iscsi): tcp_send_buffer (8M on
+Windows, auto elsewhere; auto lets the system size it, or 64K to 64M)
+and tcp_coalesce_us (100 on Windows, 0 elsewhere; up to 10000: wait that
+many microseconds for the responses of the commands running and send
+them together, as Windows' initiator stalls when responses arrive
+microseconds apart).
+
 Switches for speed tests (Windows): tcp_quick_ack (no: acknowledge every
-TCP segment of the loopback connection at once), tcp_send_buffer (auto,
-or 64K to 64M), tcp_send_each (no: send each response to the initiator
-on its own, not the ready ones together), tcp_idle_ping_us (0: never;
-50 to 1000000: ping the initiator once a pause between commands lasts
-that many microseconds, and log the times), tcp_coalesce_us (0; up to
-10000: wait that long for the responses of the commands running and
-send them together), tcp_send_gap_us (0; up to 10000: leave that long
-between sends), tcp_in_order (no: send responses in the order their
-commands were run), timer_resolution (0: Windows' own; 1 to 15
-milliseconds to ask for while serving) and priority (normal,
-above_normal or high).
+TCP segment of the loopback connection at once), tcp_send_each (no: send
+each response to the initiator on its own, not the ready ones together),
+tcp_idle_ping_us (0: never; 50 to 1000000: ping the initiator once a
+pause between commands lasts that many microseconds, and log the times),
+tcp_send_gap_us (0; up to 10000: leave that long between sends),
+tcp_in_order (no: send responses in the order their commands were run),
+timer_resolution (0: Windows' own; 1 to 15 milliseconds to ask for while
+serving) and priority (normal, above_normal or high).
 
 serve options:
   --login               Log the initiator in to the disk once it is

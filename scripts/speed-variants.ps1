@@ -81,7 +81,17 @@ param(
     # 1M sequential MiB/s.
     [double[]]$Beat = @(12135, 12194, 1011),
     # The highest p99 latency in ms a kept variant may have: 4K QD4, 4K QD32.
-    [double[]]$MaxP99Ms = @(2, 5)
+    [double[]]$MaxP99Ms = @(2, 5),
+    # Run the tests on the installed build first (round 0, as it serves
+    # now); with -KeepBest its results replace -Beat, so that the variants
+    # are measured against numbers from the same session.
+    [switch]$MeasureInstalled,
+    # How much slower than -Beat a kept variant may be on any one test (a
+    # fraction: 0.05 allows 5%), and how much faster it must be overall
+    # (the geometric mean of the three ratios must exceed 1 + MinGain).
+    # Both 0: it must beat every test.
+    [double]$MaxLoss = 0,
+    [double]$MinGain = 0
 )
 
 Set-StrictMode -Version Latest
@@ -95,6 +105,8 @@ $AllVariants = [ordered]@{
     priority    = [ordered]@{ priority = 'high' }
     timer       = [ordered]@{ timer_resolution = '1' }
     workers     = [ordered]@{ workers = '32' }
+    workers16   = [ordered]@{ workers = '16' }
+    workers32   = [ordered]@{ workers = '32' }
     all         = [ordered]@{ tcp_quick_ack = 'yes'; tcp_send_buffer = '8M'; priority = 'high'; timer_resolution = '1'; workers = '32' }
     send_each   = [ordered]@{ tcp_send_each = 'yes' }
     ping        = [ordered]@{ tcp_idle_ping_us = '1000' }
@@ -106,6 +118,9 @@ $AllVariants = [ordered]@{
     gap100      = [ordered]@{ tcp_send_buffer = '8M'; tcp_send_gap_us = '100' }
     in_order    = [ordered]@{ tcp_send_buffer = '8M'; tcp_in_order = 'yes' }
     coalesce_gap = [ordered]@{ tcp_send_buffer = '8M'; tcp_coalesce_us = '100'; tcp_send_gap_us = '25' }
+    coalesce50  = [ordered]@{ tcp_send_buffer = '8M'; tcp_coalesce_us = '50' }
+    coalesce200 = [ordered]@{ tcp_send_buffer = '8M'; tcp_coalesce_us = '200' }
+    no_coalesce = [ordered]@{ tcp_coalesce_us = '0' }
 }
 # The tests each variant runs: reads only.
 $Tests = @(
@@ -119,6 +134,7 @@ foreach ($v in $Variants) {
 }
 if ($KeepTestBuild -and $KeepBest) { throw 'Use only one of -KeepTestBuild and -KeepBest' }
 if ($Beat.Count -ne 3 -or $MaxP99Ms.Count -ne 2) { throw '-Beat takes 3 numbers and -MaxP99Ms 2' }
+if ($MaxLoss -lt 0 -or $MaxLoss -ge 1 -or $MinGain -lt 0) { throw '-MaxLoss must be from 0 to below 1, and -MinGain 0 or more' }
 if (-not $OutDir) { $OutDir = Join-Path $ConfigDir "results\speed-variants-$Name-$(Get-Date -Format 'yyyyMMdd-HHmmss')" }
 $principal = New-Object Security.Principal.WindowsPrincipal([Security.Principal.WindowsIdentity]::GetCurrent())
 if (-not $principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) {
@@ -443,8 +459,9 @@ function Restore-Conf {
         (Get-Service -Name $ServiceName).Status)
 }
 
-# The fastest variant that beat the installed build on every test, within
-# the p99 limits, or $null. Notes each variant's verdict.
+# The fastest variant that beat the installed build (on every test, or
+# within -MaxLoss on each and by -MinGain overall), within the p99 limits,
+# or $null. Notes each variant's verdict.
 function Select-Best {
     $best = $null
     $bestScore = 0.0
@@ -456,9 +473,11 @@ function Select-Best {
         $q4, $q32, $seq = $rows[0], $rows[1], $rows[2]
         $score = [math]::Pow(($q4.IOPS / $Beat[0]) * ($q32.IOPS / $Beat[1]) * ($seq.'MiB/s' / $Beat[2]), 1.0 / 3)
         $why = @()
-        if ($q4.IOPS -le $Beat[0]) { $why += "4K QD4 $($q4.IOPS) IOPS is not above $($Beat[0])" }
-        if ($q32.IOPS -le $Beat[1]) { $why += "4K QD32 $($q32.IOPS) IOPS is not above $($Beat[1])" }
-        if ($seq.'MiB/s' -le $Beat[2]) { $why += "1M $($seq.'MiB/s') MiB/s is not above $($Beat[2])" }
+        $floor = 1.0 - $MaxLoss
+        if ($q4.IOPS -le $Beat[0] * $floor) { $why += "4K QD4 $($q4.IOPS) IOPS is not above $($Beat[0] * $floor)" }
+        if ($q32.IOPS -le $Beat[1] * $floor) { $why += "4K QD32 $($q32.IOPS) IOPS is not above $($Beat[1] * $floor)" }
+        if ($seq.'MiB/s' -le $Beat[2] * $floor) { $why += "1M $($seq.'MiB/s') MiB/s is not above $($Beat[2] * $floor)" }
+        if ($score -le 1.0 + $MinGain) { $why += ('overall {0:N3}x is not above {1:N3}x' -f $score, (1.0 + $MinGain)) }
         if ($null -eq $q4.P99Ms -or $q4.P99Ms -gt $MaxP99Ms[0]) { $why += "4K QD4 p99 $($q4.P99Ms) ms is above $($MaxP99Ms[0])" }
         if ($null -eq $q32.P99Ms -or $q32.P99Ms -gt $MaxP99Ms[1]) { $why += "4K QD32 p99 $($q32.P99Ms) ms is above $($MaxP99Ms[1])" }
         if ($why.Count) {
@@ -550,6 +569,15 @@ try {
     Add-Note ('Test build: {0} ({1}, SHA256 {2})' -f $Exe, ((Invoke-Exe $Exe @('--version')).Output -join ' '),
         (Get-FileHash -LiteralPath $Exe -Algorithm SHA256).Hash)
     if ($CacheBench) { Invoke-CacheBench 'installed build serving' }
+    if ($MeasureInstalled) {
+        # Round 0: the installed build as it serves now, nothing changed.
+        foreach ($t in $Tests) { Invoke-Test "0 installed, $($t.Name)" $t }
+        if ($KeepBest) {
+            $r0 = @($results | Where-Object { $_.Test -like '0 installed, *' })
+            $script:Beat = @($r0[0].IOPS, $r0[1].IOPS, $r0[2].'MiB/s')
+            Add-Note ('The variants must beat the installed build as measured now: {0} / {1} IOPS, {2} MiB/s' -f $Beat[0], $Beat[1], $Beat[2])
+        }
+    }
 
     # 2 and 3. Each variant.
     $first = $true
@@ -581,8 +609,8 @@ try {
     }
     Add-Note 'All variants done'
     if ($KeepBest) {
-        Add-Note ('Against the installed build ({0} / {1} IOPS, {2} MiB/s; p99 limits {3} / {4} ms):' -f
-            $Beat[0], $Beat[1], $Beat[2], $MaxP99Ms[0], $MaxP99Ms[1])
+        Add-Note ('Against the installed build ({0} / {1} IOPS, {2} MiB/s; p99 limits {3} / {4} ms; each test at most {5:P0} slower, overall more than {6:P0} faster):' -f
+            $Beat[0], $Beat[1], $Beat[2], $MaxP99Ms[0], $MaxP99Ms[1], $MaxLoss, $MinGain)
         $script:Best = Select-Best
         Add-Note $(if ($script:Best) { "Fastest candidate: $($script:Best)" } else { 'No variant beat the installed build on every test' })
     }
