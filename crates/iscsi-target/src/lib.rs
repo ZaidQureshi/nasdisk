@@ -68,6 +68,14 @@ pub struct TargetConfig {
     pub quick_ack: bool,
     /// The sockets' send buffer size; `None` leaves it to the system.
     pub send_buffer: Option<usize>,
+    /// Send each response on its own, with one send call apiece, instead
+    /// of sending the responses that are ready together.
+    pub send_each: bool,
+    /// Ping the initiator (a NOP-In that it must answer) once a connection
+    /// has had nothing to work on for this long since its last response,
+    /// once per pause, and time the answer and the next command; `None`:
+    /// never. For finding out where pauses come from.
+    pub idle_ping: Option<std::time::Duration>,
 }
 
 impl TargetConfig {
@@ -87,6 +95,8 @@ impl TargetConfig {
             allowed_peer_services: Vec::new(),
             quick_ack: false,
             send_buffer: None,
+            send_each: false,
+            idle_ping: None,
         }
     }
 }

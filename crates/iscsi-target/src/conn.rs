@@ -15,7 +15,7 @@ use std::io::{self, BufWriter, Read, Write};
 use std::net::{Shutdown, SocketAddr, TcpStream};
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::sync::atomic::{AtomicU32, Ordering};
-use std::sync::mpsc::{self, Receiver, Sender};
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
@@ -230,6 +230,20 @@ struct Flow {
     busy: u32,
     /// When `busy` last dropped to zero; taken when the pause is counted.
     idle_since: Option<Instant>,
+    /// Whether the current pause has had its ping (`TargetConfig::idle_ping`).
+    pinged: bool,
+    /// The last ping sent.
+    ping: Option<Ping>,
+}
+
+/// A ping (a NOP-In the initiator must answer) sent during a pause.
+#[derive(Clone, Copy, Debug)]
+struct Ping {
+    ttt: u32,
+    sent: Instant,
+    answered: bool,
+    /// Whether the pause's next command has arrived.
+    commanded: bool,
 }
 
 impl Flow {
@@ -238,9 +252,23 @@ impl Flow {
         self.busy = self.busy.saturating_sub(n);
         if self.busy == 0 {
             self.idle_since = Some(now);
+            self.pinged = false;
+        }
+    }
+
+    /// When the current pause's ping is due, if the connection is pausing
+    /// and has not had it yet.
+    fn ping_due(&self, after: Duration) -> Option<Instant> {
+        match self.idle_since {
+            Some(since) if self.busy == 0 && !self.pinged => Some(since + after),
+            _ => None,
         }
     }
 }
+
+/// Target transfer tags of pings: the high bit set, so that they are
+/// told apart from those of R2Ts, which count up from 1.
+const PING_TTT: u32 = 0x8000_0000;
 
 fn lock(flow: &Mutex<Flow>) -> MutexGuard<'_, Flow> {
     flow.lock().unwrap_or_else(|e| e.into_inner())
@@ -336,6 +364,7 @@ pub fn run(stream: TcpStream, target: Arc<Target>) -> io::Result<()> {
         pool: pool.clone(),
         target: target.clone(),
         flow: flow.clone(),
+        pings: 0,
     };
     let wh = std::thread::Builder::new().name("iscsi-writer".into()).spawn(move || writer.run(rx))?;
 
@@ -796,6 +825,10 @@ impl Ffp {
                 w.idle.record(self.arrived.saturating_duration_since(since));
             }
         }
+        if let Some(p) = f.ping.as_mut().filter(|p| !p.commanded) {
+            p.commanded = true;
+            w.ping_to_command.record(self.arrived.saturating_duration_since(p.sent));
+        }
     }
 
     fn reject(&self, reason: u8, bhs: &Bhs) {
@@ -1129,7 +1162,18 @@ impl Ffp {
         pdu::read_data(rd, &mut data)?;
         let itt = bhs.itt();
         if itt == RESERVED_TAG {
-            return Ok(()); // answer to a NOP-In, or a ping that wants no reply
+            // The answer to a NOP-In, or a ping that wants no reply.
+            let ttt = bhs.u32_at(20);
+            let mut f = lock(&self.flow);
+            if let Some(p) = f.ping.as_mut().filter(|p| p.ttt == ttt && !p.answered) {
+                p.answered = true;
+                let w = &self.target.counters.wire;
+                w.ping_answer.record(self.arrived.saturating_duration_since(p.sent));
+                if !p.commanded {
+                    w.ping_answer_first.fetch_add(1, Ordering::Relaxed);
+                }
+            }
+            return Ok(());
         }
         if !self.accept_cmd_sn(bhs) {
             return Ok(());
@@ -1351,6 +1395,8 @@ struct Writer {
     pool: Arc<BufPool>,
     target: Arc<Target>,
     flow: Arc<Mutex<Flow>>,
+    /// The number of the last ping sent.
+    pings: u32,
 }
 
 impl Writer {
@@ -1365,10 +1411,10 @@ impl Writer {
     fn pump(&mut self, rx: &Receiver<Out>) -> io::Result<()> {
         // When each SCSI response of the batch being sent was ready to run.
         let mut ready: Vec<Instant> = Vec::new();
-        while let Ok(msg) = rx.recv() {
+        while let Some(msg) = self.next(rx)? {
             let start = Instant::now();
             let mut close = self.send_timed(msg, &mut ready)?;
-            while !close {
+            while !close && !self.target.config.send_each {
                 match rx.try_recv() {
                     Ok(m) => close = self.send_timed(m, &mut ready)?,
                     Err(_) => break,
@@ -1390,6 +1436,54 @@ impl Writer {
                 return Ok(());
             }
         }
+        Ok(())
+    }
+
+    /// Waits for the next message, pinging the initiator when a pause
+    /// grows long enough (`TargetConfig::idle_ping`). `None` once the
+    /// reader has gone.
+    fn next(&mut self, rx: &Receiver<Out>) -> io::Result<Option<Out>> {
+        let Some(after) = self.target.config.idle_ping else {
+            return Ok(rx.recv().ok());
+        };
+        loop {
+            let due = lock(&self.flow).ping_due(after);
+            let Some(due) = due else {
+                return Ok(rx.recv().ok());
+            };
+            match rx.recv_timeout(due.saturating_duration_since(Instant::now())) {
+                Ok(m) => return Ok(Some(m)),
+                Err(RecvTimeoutError::Disconnected) => return Ok(None),
+                Err(RecvTimeoutError::Timeout) => self.ping(after)?,
+            }
+        }
+    }
+
+    /// Sends the current pause's ping if it is due: a NOP-In with a target
+    /// transfer tag, which the initiator answers with a NOP-Out. It does
+    /// not advance StatSN (RFC 7143, 11.19).
+    fn ping(&mut self, after: Duration) -> io::Result<()> {
+        let ttt = {
+            let mut f = lock(&self.flow);
+            match f.ping_due(after) {
+                Some(due) if Instant::now() >= due => {}
+                _ => return Ok(()),
+            }
+            self.pings = self.pings.wrapping_add(1);
+            let mut ttt = PING_TTT | (self.pings & !PING_TTT);
+            if ttt == RESERVED_TAG {
+                self.pings = self.pings.wrapping_add(1);
+                ttt = PING_TTT | (self.pings & !PING_TTT);
+            }
+            f.pinged = true;
+            f.ping = Some(Ping { ttt, sent: Instant::now(), answered: false, commanded: false });
+            ttt
+        };
+        let mut h = self.header(op::NOP_IN, 0x80, RESERVED_TAG, false);
+        h.set_u32(20, ttt);
+        pdu::write_pdu(&mut self.w, &h, &[])?;
+        self.w.flush()?;
+        self.target.counters.wire.pings.fetch_add(1, Ordering::Relaxed);
         Ok(())
     }
 

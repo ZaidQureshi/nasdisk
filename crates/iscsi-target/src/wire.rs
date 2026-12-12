@@ -139,6 +139,14 @@ pub struct WireCounters {
     pub socket_reads: AtomicU64,
     /// SCSI command PDUs received.
     pub scsi_pdus: AtomicU64,
+    /// Pings sent during pauses (see `TargetConfig::idle_ping`).
+    pub pings: AtomicU64,
+    /// From a ping being sent to the initiator's answer arriving.
+    pub ping_answer: Hist,
+    /// Of the answers, those that arrived before the pause's next command.
+    pub ping_answer_first: AtomicU64,
+    /// From a ping being sent to the pause's next command arriving.
+    pub ping_to_command: Hist,
 }
 
 impl WireCounters {
@@ -150,6 +158,10 @@ impl WireCounters {
             turnaround: self.turnaround.snapshot(),
             socket_reads: self.socket_reads.load(Ordering::Relaxed),
             scsi_pdus: self.scsi_pdus.load(Ordering::Relaxed),
+            pings: self.pings.load(Ordering::Relaxed),
+            ping_answer: self.ping_answer.snapshot(),
+            ping_answer_first: self.ping_answer_first.load(Ordering::Relaxed),
+            ping_to_command: self.ping_to_command.snapshot(),
         }
     }
 }
@@ -163,6 +175,10 @@ pub struct WireStats {
     pub turnaround: HistSnap,
     pub socket_reads: u64,
     pub scsi_pdus: u64,
+    pub pings: u64,
+    pub ping_answer: HistSnap,
+    pub ping_answer_first: u64,
+    pub ping_to_command: HistSnap,
 }
 
 impl WireStats {
@@ -174,12 +190,16 @@ impl WireStats {
             turnaround: self.turnaround.since(&earlier.turnaround),
             socket_reads: self.socket_reads.wrapping_sub(earlier.socket_reads),
             scsi_pdus: self.scsi_pdus.wrapping_sub(earlier.scsi_pdus),
+            pings: self.pings.wrapping_sub(earlier.pings),
+            ping_answer: self.ping_answer.since(&earlier.ping_answer),
+            ping_answer_first: self.ping_answer_first.wrapping_sub(earlier.ping_answer_first),
+            ping_to_command: self.ping_to_command.since(&earlier.ping_to_command),
         }
     }
 
     /// One line part for a statistics line.
     pub fn describe(&self) -> String {
-        format!(
+        let mut s = format!(
             "{} commands in {} socket reads; pauses with nothing to do: {}; command to response sent: {}; \
              responses waiting for the writer: {}; send batches: {}",
             self.scsi_pdus,
@@ -188,7 +208,17 @@ impl WireStats {
             self.turnaround.describe(),
             self.writer_wait.describe(),
             self.send.describe()
-        )
+        );
+        if self.pings > 0 || self.ping_answer.count() > 0 || self.ping_to_command.count() > 0 {
+            s += &format!(
+                "; pings in pauses: {} sent; answers: {} ({} before the next command); ping to next command: {}",
+                self.pings,
+                self.ping_answer.describe(),
+                self.ping_answer_first,
+                self.ping_to_command.describe()
+            );
+        }
+        s
     }
 }
 

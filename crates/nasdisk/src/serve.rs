@@ -365,6 +365,8 @@ fn serve_disk(
     tc.allowed_peer_services = cfg.allowed_services.clone();
     tc.quick_ack = cfg.tcp_quick_ack;
     tc.send_buffer = cfg.tcp_send_buffer;
+    tc.send_each = cfg.tcp_send_each;
+    tc.idle_ping = (cfg.tcp_idle_ping_us > 0).then(|| Duration::from_micros(cfg.tcp_idle_ping_us.into()));
     let target = Target::new(tc, Arc::new(EngineDevice(engine.clone())));
 
     let listener = bind(cfg.listen)?;

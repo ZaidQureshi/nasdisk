@@ -113,6 +113,12 @@ pub struct Config {
     /// size (`None`: Windows sizes it).
     pub tcp_quick_ack: bool,
     pub tcp_send_buffer: Option<usize>,
+    /// Send each response to the initiator on its own instead of the ready
+    /// ones together.
+    pub tcp_send_each: bool,
+    /// Ping the initiator once a pause between commands reaches this many
+    /// microseconds, to time where pauses come from; 0: never.
+    pub tcp_idle_ping_us: u32,
     /// The timer resolution to ask Windows for while serving, in
     /// milliseconds; 0 leaves Windows' own.
     pub timer_resolution: u32,
@@ -170,6 +176,8 @@ impl Config {
         let mut log_path = None;
         let mut tcp_quick_ack = false;
         let mut tcp_send_buffer = None;
+        let mut tcp_send_each = false;
+        let mut tcp_idle_ping_us = 0u32;
         let mut timer_resolution = 0u32;
         let mut priority = Priority::Normal;
 
@@ -254,6 +262,13 @@ impl Config {
                 "status_path" => status_path = Some(PathBuf::from(v)),
                 "log_path" => log_path = Some(PathBuf::from(v)),
                 "tcp_quick_ack" => tcp_quick_ack = yes_no(k, v).map_err(at)?,
+                "tcp_send_each" => tcp_send_each = yes_no(k, v).map_err(at)?,
+                "tcp_idle_ping_us" => {
+                    tcp_idle_ping_us = number(k, v).map_err(at)?;
+                    if tcp_idle_ping_us != 0 && !(50..=1_000_000).contains(&tcp_idle_ping_us) {
+                        return Err(at("tcp_idle_ping_us must be 0 (never) or 50 to 1000000 microseconds".into()));
+                    }
+                }
                 "tcp_send_buffer" => {
                     tcp_send_buffer = if v.eq_ignore_ascii_case("auto") {
                         None
@@ -357,6 +372,8 @@ impl Config {
             log_path,
             tcp_quick_ack,
             tcp_send_buffer,
+            tcp_send_each,
+            tcp_idle_ping_us,
             timer_resolution,
             priority,
         })
@@ -459,13 +476,13 @@ mod tests {
     fn speed_test_switches() {
         let base = "nas_serial = a\ncache_path = x\n";
         let c = parse(base).unwrap();
-        assert!(!c.tcp_quick_ack);
+        assert!(!c.tcp_quick_ack && !c.tcp_send_each && c.tcp_idle_ping_us == 0);
         assert_eq!((c.tcp_send_buffer, c.timer_resolution, c.priority), (None, 0, Priority::Normal));
         let c = parse(&format!(
-            "{base}tcp_quick_ack = yes\ntcp_send_buffer = 8M\ntimer_resolution = 1\npriority = above_normal"
+            "{base}tcp_quick_ack = yes\ntcp_send_buffer = 8M\ntimer_resolution = 1\npriority = above_normal\ntcp_send_each = yes\ntcp_idle_ping_us = 1000"
         ))
         .unwrap();
-        assert!(c.tcp_quick_ack);
+        assert!(c.tcp_quick_ack && c.tcp_send_each && c.tcp_idle_ping_us == 1000);
         assert_eq!((c.tcp_send_buffer, c.timer_resolution, c.priority), (Some(8 << 20), 1, Priority::AboveNormal));
         assert_eq!(parse(&format!("{base}tcp_send_buffer = auto")).unwrap().tcp_send_buffer, None);
         assert_eq!(parse(&format!("{base}priority = HIGH")).unwrap().priority, Priority::High);

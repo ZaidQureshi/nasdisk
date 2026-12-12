@@ -320,10 +320,13 @@ impl Initiator {
         self.s.read_exact(&mut data)?;
         data.truncate(n);
         let p = Pdu { bhs, data };
-        // Track StatSN from PDUs that carry status.
+        // Track StatSN from PDUs that carry status. A target's ping (a
+        // NOP-In with the reserved ITT) carries the next StatSN without
+        // using it up.
         let has_status = match p.opcode() {
             0x25 => p.bhs[1] & 0x01 != 0,
             0x31 => false,
+            0x20 => p.itt() != 0xffff_ffff,
             _ => true,
         };
         if has_status {
@@ -656,6 +659,138 @@ fn wire_stats_time_each_command_and_the_pauses_between_them() {
         );
         assert!(d.describe().starts_with("6 commands in "), "{}", d.describe());
     }
+}
+
+/// With send_each, responses that are ready together still go out one
+/// send apiece.
+#[test]
+fn send_each_sends_every_response_on_its_own() {
+    let disk = HeldDisk::new();
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let mut cfg = TargetConfig::new(IQN, "TESTSERIAL0001");
+    cfg.workers = 8;
+    cfg.send_each = true;
+    let target = Target::new(cfg, disk.clone());
+    let served = target.clone();
+    std::thread::spawn(move || iscsi_target::serve(listener, served));
+    let mut ini = Initiator::login(addr, &[]);
+    disk.hold(true);
+    let before = target.wire_stats();
+    let mut itts: Vec<u32> = (0..6u32)
+        .map(|i| {
+            let mut cdb = [0u8; 10];
+            cdb[0] = 0x28;
+            cdb[2..6].copy_from_slice(&i.to_be_bytes());
+            cdb[8] = 1;
+            ini.command(&cdb, 0x80 | 0x40, BS as u32, &[])
+        })
+        .collect();
+    // All six finish at once.
+    disk.wait_held(6);
+    disk.hold(false);
+    for _ in 0..6 {
+        let p = ini.recv().unwrap();
+        assert_eq!((p.opcode(), p.bhs[1] & 0x01), (0x25, 0x01), "Data-In with status");
+        itts.retain(|&t| t != p.itt());
+    }
+    assert!(itts.is_empty(), "no response for {itts:?}");
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let d = loop {
+        let d = target.wire_stats().since(&before);
+        if d.turnaround.count() >= 6 || Instant::now() > deadline {
+            break d;
+        }
+        std::thread::sleep(Duration::from_millis(1));
+    };
+    assert_eq!(d.turnaround.count(), 6);
+    assert_eq!(d.send.count(), 6, "one send per response");
+}
+
+/// With idle_ping, the target pings the initiator once per pause between
+/// commands, never while a command runs, and times the answer and the
+/// next command.
+#[test]
+fn idle_ping_pings_once_per_pause_and_times_the_answer() {
+    let disk = HeldDisk::new();
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let mut cfg = TargetConfig::new(IQN, "TESTSERIAL0001");
+    cfg.workers = 8;
+    cfg.idle_ping = Some(Duration::from_millis(5));
+    let target = Target::new(cfg, disk.clone());
+    let served = target.clone();
+    std::thread::spawn(move || iscsi_target::serve(listener, served));
+    let mut ini = Initiator::login(addr, &[]);
+    // A missing ping fails the test instead of hanging it.
+    let wait = Some(Duration::from_secs(5));
+    ini.s.set_read_timeout(wait).unwrap();
+    let quiet = |ini: &mut Initiator, ms: u64| {
+        ini.s.set_read_timeout(Some(Duration::from_millis(ms))).unwrap();
+        let r = ini.recv();
+        ini.s.set_read_timeout(wait).unwrap();
+        match r {
+            Ok(p) => panic!("unexpected PDU {:#04x} (ITT {:#x})", p.opcode(), p.itt()),
+            Err(e) => assert!(matches!(e.kind(), io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut), "{e}"),
+        }
+    };
+    // No pause has begun before the first response: no ping.
+    quiet(&mut ini, 30);
+    assert_eq!(ini.read10(0, 1), vec![0u8; BS]);
+    // The pause after it gets a ping.
+    let ping = ini.recv().unwrap();
+    // A command running for longer than idle_ping gets none.
+    assert_eq!(ping.opcode(), 0x20, "NOP-In");
+    let ping1 = ping.u32_at(20);
+    disk.hold(true);
+    let mut cdb = [0u8; 10];
+    cdb[0] = 0x28;
+    cdb[8] = 1;
+    let itt = ini.command(&cdb, 0x80 | 0x40, BS as u32, &[]);
+    disk.wait_held(1);
+    std::thread::sleep(Duration::from_millis(30));
+    disk.hold(false);
+    let r = ini.recv().unwrap();
+    assert_eq!((r.opcode(), r.itt()), (0x25, itt), "the read's Data-In comes first, with no ping before it");
+    // The next pause's ping.
+    let ping = ini.recv().unwrap();
+    assert_eq!(ping.opcode(), 0x20, "NOP-In");
+    assert_eq!(ping.bhs[1], 0x80, "F bit");
+    assert_eq!(ping.itt(), 0xffff_ffff, "a ping wants an answer through its TTT, not an ITT");
+    let ttt = ping.u32_at(20);
+    assert!(ttt != 0xffff_ffff && ttt & 0x8000_0000 != 0 && ttt != ping1, "TTT {ttt:#x} after {ping1:#x}");
+    assert_eq!(ping.u32_at(24), ini.exp_stat_sn, "StatSN: the next one, not used up");
+    assert!(ping.data.is_empty());
+    // Only one ping per pause.
+    quiet(&mut ini, 30);
+    let before = target.wire_stats();
+    // Answer it (an immediate NOP-Out that does not use up a CmdSN), then
+    // send the pause's next command.
+    let mut b = [0u8; 48];
+    b[0] = 0x40;
+    b[1] = 0x80;
+    b[8..16].copy_from_slice(&ping.bhs[8..16]);
+    put32(&mut b, 16, 0xffff_ffff);
+    put32(&mut b, 20, ttt);
+    put32(&mut b, 24, ini.cmd_sn);
+    put32(&mut b, 28, ini.exp_stat_sn);
+    ini.send(&b, &[]);
+    std::thread::sleep(Duration::from_millis(10));
+    assert_eq!(ini.test_unit_ready(), 0);
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let d = loop {
+        let d = target.wire_stats().since(&before);
+        if d.ping_to_command.count() >= 1 || Instant::now() > deadline {
+            break d;
+        }
+        std::thread::sleep(Duration::from_millis(1));
+    };
+    assert_eq!(d.ping_answer.count(), 1, "{}", d.describe());
+    assert_eq!(d.ping_answer_first, 1, "answered before the next command");
+    assert_eq!(d.ping_to_command.count(), 1);
+    assert!(d.ping_to_command.at_least_us(32_768) >= 1, "the 40 ms from the ping to the TUR: {}", d.describe());
+    assert!(d.ping_answer.sum_ns < d.ping_to_command.sum_ns);
+    assert!(d.describe().contains("pings in pauses: "), "{}", d.describe());
 }
 
 #[test]

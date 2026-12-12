@@ -1,10 +1,10 @@
 <#
 .SYNOPSIS
     Measures a nasdisk drive's cached reads under each of the speed-test
-    switches (tcp_quick_ack, tcp_send_buffer, priority, timer_resolution,
-    workers): a test build of nasdisk serves the drive with one set of
-    switches at a time while DiskSpd reads a file on the drive that the
-    cache holds.
+    switches (tcp_quick_ack, tcp_send_buffer, tcp_send_each,
+    tcp_idle_ping_us, priority, timer_resolution, workers): a test build of
+    nasdisk serves the drive with one set of switches at a time while
+    DiskSpd reads a file on the drive that the cache holds.
 
 .DESCRIPTION
     Must run elevated. Written for Windows PowerShell 5.1. The drive is only
@@ -82,6 +82,10 @@ $AllVariants = [ordered]@{
     timer       = [ordered]@{ timer_resolution = '1' }
     workers     = [ordered]@{ workers = '32' }
     all         = [ordered]@{ tcp_quick_ack = 'yes'; tcp_send_buffer = '8M'; priority = 'high'; timer_resolution = '1'; workers = '32' }
+    send_each   = [ordered]@{ tcp_send_each = 'yes' }
+    ping        = [ordered]@{ tcp_idle_ping_us = '1000' }
+    workers1    = [ordered]@{ workers = '1' }
+    tcp_all     = [ordered]@{ tcp_quick_ack = 'yes'; tcp_send_buffer = '8M'; tcp_send_each = 'yes' }
 }
 # The tests each variant runs: reads only.
 $Tests = @(
@@ -442,7 +446,11 @@ try {
     }
     if (-not (Test-Path -LiteralPath $TestFile -PathType Leaf)) { throw "Not found: $TestFile" }
     $help = @(& $Exe --help 2>&1 | ForEach-Object { "$_" }) -join "`n"
-    if ($help -notmatch 'tcp_quick_ack') { throw "$Exe does not know the speed-test switches; build the branch that has them" }
+    foreach ($v in $Variants) {
+        foreach ($k in $AllVariants[$v].Keys) {
+            if ($help -notmatch "\b$k\b") { throw "$Exe does not know the setting $k (variant $v); build the branch that has it" }
+        }
+    }
     $script:OrigConf = @(Get-Content -LiteralPath $ConfPath)
     $logSetting = Get-ConfValue $script:OrigConf 'log_path'
     $script:LogPath = if (-not $logSetting) { Join-Path $ConfigDir "$Name.log" }

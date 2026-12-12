@@ -99,8 +99,12 @@ the configuration file's folder.
 
 Switches for speed tests (Windows): tcp_quick_ack (no: acknowledge every
 TCP segment of the loopback connection at once), tcp_send_buffer (auto,
-or 64K to 64M), timer_resolution (0: Windows' own; 1 to 15 milliseconds
-to ask for while serving) and priority (normal, above_normal or high).
+or 64K to 64M), tcp_send_each (no: send each response to the initiator
+on its own, not the ready ones together), tcp_idle_ping_us (0: never;
+50 to 1000000: ping the initiator once a pause between commands lasts
+that many microseconds, and log the times), timer_resolution (0:
+Windows' own; 1 to 15 milliseconds to ask for while serving) and
+priority (normal, above_normal or high).
 
 serve options:
   --login               Log the initiator in to the disk once it is
