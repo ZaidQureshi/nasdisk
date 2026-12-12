@@ -56,9 +56,20 @@ destroy its contents.
    `nasdisk.exe` is signed (Properties → Digital Signatures shows the
    publisher). New releases can still get a SmartScreen warning until
    enough people have downloaded them.
-2. Unzip it into a folder such as `C:\Tools\nasdisk`. Installing the
-   service later copies the program to `C:\Program Files\nasdisk`.
-3. Open **PowerShell as administrator** for all of the following.
+2. Unzip it into a folder such as `C:\Tools\nasdisk`.
+3. Double-click `nasdisk-app.exe` and choose **Install nasdisk**. After one
+   administrator prompt, nasdisk and the app are in
+   `C:\Program Files\nasdisk`, with nasdisk in the Start menu and under
+   Installed apps; the unzipped folder is no longer needed. (From
+   PowerShell as administrator, `nasdisk app-install` does the same.)
+
+The app does the rest of this guide in one go: open nasdisk from the Start
+menu and choose **Add a drive**. It finds the volume on the NAS, makes the
+cache, and sets the drive up and mounts it (steps 3 to 7 below). Its Manage
+screen mounts and unmounts a drive, resizes its cache, grows it and
+removes it. To do the same by hand, open **PowerShell as administrator**
+for all of the following. (Installing the service copies the program to
+`C:\Program Files\nasdisk` too, if `nasdisk app-install` has not.)
 
 ## 3. Connect Windows to the NAS volume
 
@@ -186,24 +197,50 @@ After this, Windows mounts it as G: at every boot once the service is up.
 - `nasdisk detach -c <conf>` writes everything back to the NAS and
   releases the volume. Do this before deleting or replacing the cache,
   moving the volume to another PC, or reinstalling Windows.
+- To make the drive bigger: give the zvol a bigger size on the NAS, then
+  stop the drive, run `nasdisk image-grow -c <conf>` (admin), which makes
+  the drive as big as the volume (what it holds stays, and the cache stays
+  warm), start it again, and extend its volume in Disk Management. The
+  nasdisk app's Manage, Grow the drive, does all of it.
 
 ## Upgrading
 
+Unzip the new release and run its `nasdisk-app.exe`: it offers to install
+the new version over the old one. Or, from PowerShell as administrator:
+
+```
+C:\Tools\nasdisk-new\nasdisk.exe app-install
+```
+
+All drives share the installed program. A drive that is mounted keeps
+running the old one until it is unmounted (or Windows restarts); its next
+mount runs the new one. To switch a drive over at once:
+
 ```
 & 'C:\Program Files\nasdisk\nasdisk.exe' stop -c C:\ProgramData\nasdisk\games.conf
-C:\Tools\nasdisk-new\nasdisk.exe service install -c C:\ProgramData\nasdisk\games.conf --start
+& 'C:\Program Files\nasdisk\nasdisk.exe' service start -c C:\ProgramData\nasdisk\games.conf
 ```
 
-With several drives, stop all of their services before installing, since
-they share the program file.
+(`service install` from the new folder also puts the new program in place,
+for the drive it installs and for every other drive's next mount.)
 
 ## Uninstalling
+
+Remove each drive first: in the app, Manage, then Remove (it writes
+everything back to the NAS and deletes the cache and settings). Then
+uninstall nasdisk from **Settings → Apps → Installed apps**, which opens
+the app to do it, or run `nasdisk app-uninstall` from PowerShell as
+administrator. A file that is in use then (the app, or nasdisk itself)
+goes when Windows restarts.
+
+By hand, for each drive:
 
 ```
 & 'C:\Program Files\nasdisk\nasdisk.exe' detach -c C:\ProgramData\nasdisk\games.conf
 & 'C:\Program Files\nasdisk\nasdisk.exe' service uninstall -c C:\ProgramData\nasdisk\games.conf
 ```
 
-Then delete the cache file and `C:\Program Files\nasdisk`. The data stays
-on the NAS volume; to use it again, set nasdisk up with the same volume
-and skip `image-format`.
+Then delete the cache file, and run `nasdisk app-uninstall` (or delete
+`C:\Program Files\nasdisk` if nasdisk was installed without it). The data
+stays on the NAS volume; to use it again, set nasdisk up with the same
+volume and skip `image-format`.

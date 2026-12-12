@@ -1,0 +1,44 @@
+# The nasdisk app: a window for setting up and using nasdisk drives.
+#
+# A workspace of its own, with its own lock file: the third-party code the
+# window needs (egui and what it draws with) stays here, and the command
+# line program, the service and the root Cargo.lock keep none.
+[workspace]
+
+[package]
+name = "nasdisk-app"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.95"
+license = "MIT OR Apache-2.0"
+description = "The nasdisk app: set up, mount and unmount nasdisk drives"
+repository = "https://github.com/ZaidQureshi/nasdisk"
+publish = false
+
+[lib]
+name = "nasdisk_app"
+path = "src/lib.rs"
+
+[[bin]]
+name = "nasdisk-app"
+path = "src/main.rs"
+
+[dependencies]
+# No default features: no default fonts (one of them is under the Ubuntu
+# Font Licence, which is not an open source licence; the app ships Inter,
+# under the SIL Open Font License), no OpenGL (unreliable on Windows
+# without graphics drivers; wgpu draws with Direct3D 12, Metal or Vulkan,
+# and falls back to drawing on the CPU), no persistence.
+eframe = { version = "=0.38.0", default-features = false, features = ["accesskit", "clipboard", "wgpu", "x11", "wayland"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+
+[dev-dependencies]
+egui_kittest = { version = "=0.38.0", features = ["wgpu", "snapshot"] }
+
+[profile.release]
+opt-level = "s"
+lto = "fat"
+codegen-units = 1
+panic = "abort"
+strip = true

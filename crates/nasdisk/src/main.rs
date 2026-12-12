@@ -15,13 +15,18 @@ mod config;
 mod device;
 #[cfg(windows)]
 mod drive;
+mod drives;
 mod events;
+mod install;
+mod json;
 #[cfg(target_os = "macos")]
 mod launchd;
+mod localdisks;
 mod lock;
 mod nas;
 #[cfg_attr(windows, allow(dead_code))]
 mod nas_iscsi;
+mod nasfind;
 #[cfg(target_os = "linux")]
 mod nbd;
 #[cfg(unix)]
@@ -35,15 +40,17 @@ mod rootfiles;
 mod serve;
 #[cfg(windows)]
 mod service;
+mod setup;
 mod shutdown;
 mod status;
 #[cfg(target_os = "linux")]
 mod systemd;
 
 use iscsi_target::params::Prefs;
-use iscsi_target::{info, logging, Target, TargetConfig};
+use iscsi_target::{info, logging, warn, Target, TargetConfig};
 use ramdisk::RamDisk;
 use std::net::TcpListener;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::Arc;
 
@@ -67,6 +74,42 @@ Commands:
                  drive away, write everything back to the NAS, release
                  the volume and stop; refused like stop
   status         Show what serve or the service is doing
+  drives         List the drives installed as services: what each is doing,
+                 its settings and where it is mounted (needs no admin rights)
+  local-disks    List the file systems on this computer's own disks where a
+                 cache could go, with their free space and whether each is
+                 on an SSD (needs no admin rights)
+  nas-find       List the volumes a NAS offers over iSCSI: each target's
+                 size, serial number and whether it is blank, a nasdisk
+                 volume or holds other data (only reads; needs no admin
+                 rights)
+  setup          Set a drive up in one go, from a request on standard input
+                 (the nasdisk app's way in; Windows only for now): log in to
+                 the NAS volume, format it if asked, create the cache,
+                 install and start the service, and mount the drive
+  remove         Take a drive away in one go, from a request on standard
+                 input: write everything back, release the volume, remove
+                 the service and delete the cache and settings
+  resize-cache   Give a drive a new, empty cache of another size or on
+                 another disk, from a request on standard input: write
+                 everything back, release the volume, make the new cache
+                 and mount the drive again (Windows for now)
+  grow           Make a drive as big as its NAS volume, once the volume is
+                 bigger on the NAS, from a request naming it on standard
+                 input: unmount it, grow it and its file system, and mount
+                 it again; what it holds stays (Windows for now)
+  mount          Mount a drive set up as a service, from a request naming
+                 it on standard input: start its service (Windows for now)
+  unmount        Unmount it: stop its service, refused while a program has
+                 the drive open (Windows for now)
+  allow-mount    Let the account that asks mount and unmount a drive
+                 without administrator rights (setup does this for the
+                 account that sets the drive up; Windows)
+  app-install    Install nasdisk and the app beside it in Program Files,
+                 with an entry in the Start menu and one under Installed
+                 apps (Windows; the app's Install button runs it)
+  app-uninstall  Take them away again, once no drives are left (Windows;
+                 Installed apps runs it through the app)
   cache-create   Create the cache file and initialize it
   cache-info     Show the cache's state
   cache-discard  Empty the cache, dropping writes its write log has not yet
@@ -74,6 +117,9 @@ Commands:
   image-format   Format the NAS volume for nasdisk (DESTROYS ITS DATA)
   image-info     Show the NAS volume's header
   image-release  Untie the volume from a lost cache's write log
+  image-grow     Make the drive as big as the NAS volume, once the volume
+                 is bigger on the NAS (not while the drive is served; its
+                 file system is grown afterwards)
   chap-create    Write a new random CHAP secret for the loopback login
   list-disks     List the disks Windows sees, with their serial numbers
   ram-target     Serve a RAM disk over iSCSI (to benchmark the loopback
@@ -88,8 +134,11 @@ Commands:
   read-tree      Time reading every file under a folder with several
                  threads, as a game loads its files (only reads)
 
-All commands but list-disks, ram-target, probe-flush, bench-read and
-read-tree need --config FILE (or -c FILE), the configuration file. Example:
+All commands but drives, local-disks, nas-find, setup, remove,
+resize-cache, grow, mount, unmount, allow-mount, app-install,
+app-uninstall, list-disks, ram-target, probe-flush, bench-read and
+read-tree need --config FILE (or -c FILE), the configuration file.
+Example:
 
   nas_serial = 0123456789abcdef    # the NAS volume's SCSI serial number
   cache_path = C:\\ProgramData\\nasdisk\\cache.bin
@@ -149,6 +198,34 @@ service start options:
   --wait SECONDS        How long to wait for the drive (default 180;
                         Windows)
 
+status, drives, local-disks and nas-find options:
+  --json                Print JSON, for programs such as the nasdisk app
+
+nas-find options:
+  --portal ADDRESS[:PORT]  The NAS's iSCSI portal (port 3260 by default)
+  --chap-user USER      Log in with CHAP as USER; the secret is read from
+                        the first line of standard input
+  --initiator NAME      The iSCSI name to log in as (default: on Windows the
+                        Windows initiator's, else nas_initiator_name's
+                        default)
+
+setup, remove, resize-cache, grow, mount, unmount, allow-mount, app-install
+and app-uninstall options:
+  --pipe NAME           Read the request from, and write progress to, the
+                        pipe the nasdisk app made (Windows)
+  The request is key = value lines, up to a line \"end\". setup needs name,
+  nas_portal, nas_target and nas_serial (as nas-find shows them), cache_dir
+  (a file system local-disks lists), cache_size and mount_at (a drive
+  letter), and takes log_size (0), nas_chap_user with nas_chap_secret,
+  format (no; yes erases the volume and makes a new nasdisk volume),
+  erase_other_data (no; needed with format for a volume that holds other
+  data), label (the name) and at_startup (yes). remove needs name and takes
+  delete_cache (yes). resize-cache needs name and cache_size, and takes
+  log_size (the one it has) and cache_dir (where it is). mount, unmount and
+  allow-mount need name, and so does grow. app-install and app-uninstall
+  take no request, and read none without --pipe. Progress comes as
+  \"step:\" lines, then \"done:\" or \"error:\".
+
 cache-create options:
   --size SIZE           Cache size (default: cache_size)
   --log-size SIZE       Write log size, at least 64M, or 0 for a
@@ -192,9 +269,16 @@ ram-target options:
   --prefault            Allocate all RAM disk memory at start (for benchmarks)
   --block-size N        Logical block size, 512 or 4096 (default 512)
   --serial TEXT         The disk's serial number (default NASDISKRAM0001)
+  --vendor TEXT         The disk's vendor, up to 8 characters (default
+                        NASDISK; Windows takes disks of that vendor for
+                        nasdisk's own drives)
   --chap-user NAME      With --chap-secret-file: logins need CHAP (by
                         default they need no authentication)
   --chap-secret-file F  The CHAP secret, as chap-create writes it
+  --resize-file FILE    A file to watch: when it holds a bigger size (such
+                        as 10G), the disk grows to it, as a zvol made
+                        bigger on the NAS does (for tests)
+  --max-size SIZE       The most --resize-file can make it (default: --size)
   -v, --verbose         More logging (repeat for protocol traces)
   -q, --quiet           Warnings and errors only
 
@@ -242,6 +326,18 @@ fn main() -> ExitCode {
         Some("serve") => serve::serve(&args[1..]),
         Some("stop") => serve::stop(&args[1..]),
         Some("status") => status::status(&args[1..]),
+        Some("drives") => drives::drives(&args[1..]),
+        Some("local-disks") => localdisks::local_disks(&args[1..]),
+        Some("nas-find") => nasfind::nas_find(&args[1..]),
+        Some("setup") => setup::setup(&args[1..]),
+        Some("remove") => setup::remove(&args[1..]),
+        Some("mount") => setup::mount(&args[1..]),
+        Some("unmount") => setup::unmount(&args[1..]),
+        Some("allow-mount") => setup::allow_mount(&args[1..]),
+        Some("resize-cache") => setup::resize_cache(&args[1..]),
+        Some("grow") => setup::grow(&args[1..]),
+        Some("app-install") => install::app_install(&args[1..]),
+        Some("app-uninstall") => install::app_uninstall(&args[1..]),
         #[cfg(windows)]
         Some("service") => service::command(&args[1..]),
         #[cfg(windows)]
@@ -264,6 +360,7 @@ fn main() -> ExitCode {
         Some("cache-info") => admin::cache_info(&args[1..]),
         Some("cache-discard") => admin::cache_discard(&args[1..]),
         Some("image-release") => admin::image_release(&args[1..]),
+        Some("image-grow") => admin::image_grow(&args[1..]),
         Some("image-format") => admin::image_format(&args[1..]),
         Some("image-info") => admin::image_info(&args[1..]),
         Some("chap-create") => admin::chap_create(&args[1..]),
@@ -333,8 +430,11 @@ fn ram_target(args: &[String]) -> Result<(), String> {
     let mut level = logging::INFO;
     let mut block: u32 = 512;
     let mut serial = "NASDISKRAM0001".to_string();
+    let mut vendor = None;
     let mut chap_user = None;
     let mut chap_secret_file = None;
+    let mut resize_file = None;
+    let mut max_size = None;
 
     let mut it = args.iter();
     while let Some(a) = it.next() {
@@ -365,8 +465,17 @@ fn ram_target(args: &[String]) -> Result<(), String> {
                 }
             }
             "--serial" => serial = value(&mut it, a)?.to_string(),
+            "--vendor" => {
+                let v = value(&mut it, a)?;
+                if v.is_empty() || v.len() > 8 || !v.bytes().all(|b| b.is_ascii_graphic()) {
+                    return Err("--vendor must be 1 to 8 printable characters without spaces".into());
+                }
+                vendor = Some(v.to_string());
+            }
             "--chap-user" => chap_user = Some(value(&mut it, a)?.to_string()),
             "--chap-secret-file" => chap_secret_file = Some(value(&mut it, a)?.to_string()),
+            "--resize-file" => resize_file = Some(PathBuf::from(value(&mut it, a)?)),
+            "--max-size" => max_size = Some(parse_size(value(&mut it, a)?)?),
             "-v" | "--verbose" => level = (level + 1).min(logging::TRACE),
             "-vv" => level = logging::TRACE,
             "-q" | "--quiet" => level = logging::WARN,
@@ -387,13 +496,24 @@ fn ram_target(args: &[String]) -> Result<(), String> {
 
     // 4 KiB physical blocks behind 512-byte ones, 64 KiB behind 4 KiB ones
     // (as a TrueNAS zvol with its default block size).
-    let dev = Arc::new(RamDisk::new(size, block, if block == 512 { 3 } else { 4 }));
+    let room = max_size.unwrap_or(size);
+    if room < size {
+        return Err("--max-size cannot be smaller than --size".into());
+    }
+    let dev = Arc::new(RamDisk::with_room(size, room, block, if block == 512 { 3 } else { 4 }));
+    if let Some(file) = resize_file {
+        let dev = dev.clone();
+        std::thread::spawn(move || watch_resize_file(&file, &dev));
+    }
     if prefault {
         let t = std::time::Instant::now();
         dev.prefault();
         info!("allocated {} MiB of RAM disk memory in {:.1} s", size >> 20, t.elapsed().as_secs_f64());
     }
     let mut cfg = TargetConfig::new(iqn, serial);
+    if let Some(v) = vendor {
+        cfg.vendor = v;
+    }
     cfg.chap = chap;
     cfg.alias = Some("nasdisk ramdisk".into());
     cfg.product = "nasdisk ramdisk".into();
@@ -414,6 +534,25 @@ fn ram_target(args: &[String]) -> Result<(), String> {
         if target.config.chap.is_some() { " with CHAP" } else { "" }
     );
     iscsi_target::serve(listener, target).map_err(|e| e.to_string())
+}
+
+/// Grows the RAM disk when `file` holds a bigger size, as a zvol made bigger
+/// on the NAS grows.
+fn watch_resize_file(file: &Path, dev: &RamDisk) {
+    let mut last = String::new();
+    loop {
+        std::thread::sleep(std::time::Duration::from_millis(500));
+        let Ok(text) = std::fs::read_to_string(file) else { continue };
+        let text = text.trim().to_string();
+        if text == last {
+            continue;
+        }
+        match parse_size(&text).and_then(|bytes| dev.grow(bytes)) {
+            Ok(()) => info!("the RAM disk is now {text}"),
+            Err(e) => warn!("cannot make the RAM disk {text}: {e}"),
+        }
+        last = text;
+    }
 }
 
 #[cfg(test)]

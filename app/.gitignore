@@ -1,0 +1,5 @@
+/target
+# Left by the UI tests when a screenshot differs (or is redrawn).
+/tests/snapshots/*.diff.png
+/tests/snapshots/*.new.png
+/tests/snapshots/*.old.png

@@ -14,12 +14,14 @@
 
 use crate::admin::parse_args;
 use crate::config::{Config, Frontend};
+use crate::drives::{config_arg, split_systemd, Installed};
 use crate::rootfiles::{check_root_only, install_program, must_be_root, write_atomic};
 use crate::serve::{self, Cx, Host};
 use crate::shutdown::{self, Mode, Reason};
 use crate::status::{self, read_status, State};
 use crate::value;
 use iscsi_target::{info, logging, warn};
+use std::collections::HashMap;
 use std::fs;
 use std::os::linux::net::SocketAddrExt;
 use std::os::unix::net::{SocketAddr, UnixDatagram};
@@ -222,6 +224,78 @@ fn unit_state(unit: &str) -> String {
         .output()
         .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
         .unwrap_or_default()
+}
+
+/// `systemctl show` for several units: each unit's properties by its Id.
+fn parse_show(text: &str) -> HashMap<String, HashMap<String, String>> {
+    let mut out = HashMap::new();
+    for block in text.split("\n\n") {
+        let props: HashMap<String, String> =
+            block.lines().filter_map(|l| l.split_once('=')).map(|(k, v)| (k.to_string(), v.to_string())).collect();
+        if let Some(id) = props.get("Id").cloned() {
+            out.insert(id, props);
+        }
+    }
+    out
+}
+
+/// The service's state as `nasdisk drives` names it.
+fn drive_state(active: Option<&str>) -> &'static str {
+    match active {
+        Some("active" | "reloading") => "running",
+        Some("inactive") => "stopped",
+        Some("activating") => "starting",
+        Some("deactivating") => "stopping",
+        Some("failed") => "failed",
+        _ => "unknown",
+    }
+}
+
+/// The drives installed as systemd units, for `nasdisk drives`. Needs no
+/// root.
+pub(crate) fn installed() -> Result<Vec<Installed>, String> {
+    let Ok(dir) = fs::read_dir(UNIT_DIR) else { return Ok(Vec::new()) };
+    let mut units: Vec<(String, String, Option<PathBuf>)> = dir
+        .flatten()
+        .filter_map(|e| {
+            let unit = e.file_name().to_string_lossy().into_owned();
+            let name = unit.strip_prefix("nasdisk-")?.strip_suffix(".service")?.to_string();
+            let text = fs::read_to_string(e.path()).ok()?;
+            if !text.starts_with(MARK) {
+                return None;
+            }
+            let config =
+                text.lines().find_map(|l| l.strip_prefix("ExecStart=")).and_then(|c| config_arg(&split_systemd(c)));
+            Some((name, unit, config))
+        })
+        .collect();
+    if units.is_empty() {
+        return Ok(Vec::new());
+    }
+    units.sort();
+    // One systemctl for all of them.
+    let shown = Command::new("systemctl")
+        .args(["show", "--property=Id,ActiveState,UnitFileState,MainPID"])
+        .args(units.iter().map(|u| &u.1))
+        .output()
+        .map(|o| String::from_utf8_lossy(&o.stdout).into_owned())
+        .unwrap_or_default();
+    let props = parse_show(&shown);
+    Ok(units
+        .into_iter()
+        .map(|(name, unit, config)| {
+            let p = props.get(&unit);
+            let get = |k: &str| p.and_then(|p| p.get(k)).map(String::as_str);
+            Installed {
+                name,
+                state: drive_state(get("ActiveState")),
+                pid: get("MainPID").and_then(|v| v.parse().ok()).filter(|&p| p != 0),
+                at_boot: get("UnitFileState").map(|s| s == "enabled"),
+                config,
+                service: unit,
+            }
+        })
+        .collect())
 }
 
 /// Whether systemd has a job queued or running for the unit.
@@ -658,6 +732,24 @@ mod tests {
         assert_eq!(n("/mnt/ünï").unwrap(), "mnt-\\xc3\\xbcn\\xc3\\xaf.mount");
         assert!(n("/").is_err() && n("mnt").is_err() && n("/mnt//x").is_err() && n("/mnt/../x").is_err());
         assert!(n("/mnt/x/").is_err());
+    }
+
+    #[test]
+    fn the_drive_list_reads_back_what_install_writes() {
+        let c = cfg("data");
+        let conf = r#"/etc/nas disk/my "100%" \x.conf"#;
+        let s = service_unit(&c, Path::new("/usr/local/bin/nasdisk"), Path::new(conf));
+        let exec = s.lines().find_map(|l| l.strip_prefix("ExecStart=")).unwrap();
+        assert_eq!(config_arg(&split_systemd(exec)), Some(PathBuf::from(conf)));
+
+        let shown = "Id=nasdisk-a.service\nActiveState=active\nUnitFileState=enabled\nMainPID=42\n\n\
+                     MainPID=0\nId=nasdisk-b.service\nActiveState=inactive\nUnitFileState=disabled\n";
+        let p = parse_show(shown);
+        assert_eq!(p["nasdisk-a.service"]["MainPID"], "42");
+        assert_eq!(p["nasdisk-b.service"]["UnitFileState"], "disabled");
+        assert_eq!(drive_state(p["nasdisk-a.service"].get("ActiveState").map(String::as_str)), "running");
+        assert_eq!(drive_state(Some("activating")), "starting");
+        assert_eq!(drive_state(None), "unknown");
     }
 
     #[test]

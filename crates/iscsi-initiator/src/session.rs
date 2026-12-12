@@ -582,6 +582,110 @@ fn get<'a>(keys: &'a [(String, String)], k: &str) -> Option<&'a str> {
     keys.iter().rev().find(|(kk, _)| kk == k).map(|(_, v)| v.as_str())
 }
 
+/// The answer to a key the target offers on its own during the operational
+/// stage: accept it (the first choice of a list, or None if it is one),
+/// unless it answers one of `ours`, or is a refusal.
+fn answer_offer(ours: &[(String, String)], k: &str, v: &str) -> Option<(String, String)> {
+    let offered_by_us = ours.iter().any(|(ok, _)| ok == k);
+    let special = matches!(v, "Reject" | "Irrelevant" | "NotUnderstood");
+    if offered_by_us || special {
+        return None;
+    }
+    let answer = if v.contains(',') {
+        if v.split(',').any(|x| x == "None") {
+            "None".to_string()
+        } else {
+            v.split(',').next().unwrap_or("").to_string()
+        }
+    } else {
+        v.to_string()
+    };
+    Some((k.to_string(), answer))
+}
+
+/// A target that a portal offers, as a discovery session's SendTargets
+/// answer names it.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct DiscoveredTarget {
+    pub name: String,
+    /// Where the target says it can be reached: `address:port`, an IPv6
+    /// address in brackets, without the portal group tag. Often addresses
+    /// of the NAS that this computer cannot reach; the portal that was
+    /// asked works.
+    pub addresses: Vec<String>,
+}
+
+/// Asks the portal in `o` which targets it offers (RFC 7143, 4.3): a
+/// discovery session with `o`'s initiator name and CHAP (`o.target` is not
+/// used), one `SendTargets=All`, then a logout.
+pub fn discover(o: &LoginOptions) -> Result<Vec<DiscoveredTarget>, LoginError> {
+    let mut s = connect(&o.portal, o.login_timeout)?;
+    s.set_nodelay(true)?;
+    s.set_read_timeout(Some(o.login_timeout))?;
+    s.set_write_timeout(Some(o.login_timeout))?;
+    let mut l = Login { s: &mut s, isid: o.isid, cmd_sn: 1, exp_stat_sn: 0, exp_cmd_sn: 1, max_cmd_sn: 1, tsih: 0 };
+    let mut neg = Negotiated::default();
+    l.security(o, None, &mut neg)?;
+
+    // Operational stage: only the keys a discovery session uses.
+    let ours: Vec<(String, String)> = vec![
+        ("HeaderDigest".into(), "None".into()),
+        ("DataDigest".into(), "None".into()),
+        ("MaxRecvDataSegmentLength".into(), o.max_recv.to_string()),
+    ];
+    let mut send = ours.clone();
+    let mut rounds = 0;
+    loop {
+        rounds += 1;
+        if rounds > 6 {
+            return Err(LoginError::Protocol("operational negotiation did not finish".into()));
+        }
+        let (f, got) = l.exchange(1, 3, true, &send)?;
+        send = Vec::new();
+        for (k, v) in &got {
+            match k.as_str() {
+                "HeaderDigest" | "DataDigest" if v != "None" => {
+                    return Err(LoginError::Protocol(format!("the target insists on {k} {v}")))
+                }
+                "HeaderDigest" | "DataDigest" | "MaxRecvDataSegmentLength" => {}
+                _ => send.extend(answer_offer(&ours, k, v)),
+            }
+        }
+        if f & 0x80 != 0 && f & 3 == 3 {
+            break;
+        }
+    }
+    l.cmd_sn = l.exp_cmd_sn;
+    let keys = l.text(&[("SendTargets".to_string(), "All".to_string())])?;
+    l.logout();
+    Ok(parse_send_targets(&keys))
+}
+
+/// The targets in a SendTargets answer: each `TargetName` with the
+/// `TargetAddress` keys that follow it.
+fn parse_send_targets(keys: &[(String, String)]) -> Vec<DiscoveredTarget> {
+    let mut out: Vec<DiscoveredTarget> = Vec::new();
+    for (k, v) in keys {
+        match k.as_str() {
+            "TargetName" => out.push(DiscoveredTarget { name: v.clone(), addresses: Vec::new() }),
+            "TargetAddress" => {
+                if let Some(t) = out.last_mut() {
+                    // `address[:port][,tag]`; an IPv6 address is in brackets.
+                    let address = match v.rfind(',') {
+                        Some(i) if !v[i..].contains(']') => &v[..i],
+                        _ => v.as_str(),
+                    };
+                    if !address.is_empty() {
+                        t.addresses.push(with_port(address));
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    out
+}
+
 /// Connects to the first address of `portal` that answers.
 fn connect(portal: &str, timeout: Duration) -> Result<TcpStream, LoginError> {
     let addr_text = with_port(portal);
@@ -612,56 +716,7 @@ impl Session {
         let mut l = Login { s: &mut s, isid: o.isid, cmd_sn: 1, exp_stat_sn: 0, exp_cmd_sn: 1, max_cmd_sn: 1, tsih: 0 };
         let mut neg = Negotiated::default();
 
-        // Security stage.
-        let mut keys: Vec<(String, String)> = vec![
-            ("InitiatorName".into(), o.initiator.clone()),
-            ("SessionType".into(), "Normal".into()),
-            ("TargetName".into(), o.target.clone()),
-            ("AuthMethod".into(), if o.chap.is_some() { "CHAP,None".into() } else { "None".into() }),
-        ];
-        let (mut flags, got) = l.exchange(0, 1, o.chap.is_none(), &keys)?;
-        neg.target_keys.extend(got.iter().cloned());
-        let method = get(&got, "AuthMethod").unwrap_or("None").to_string();
-        neg.auth = method.clone();
-        match method.as_str() {
-            "CHAP" => {
-                let Some((user, secret)) = &o.chap else {
-                    return Err(LoginError::Protocol("the target wants CHAP and no CHAP secret was given".into()));
-                };
-                let (_, got) = l.exchange(0, 1, false, &[("CHAP_A".to_string(), "5".to_string())])?;
-                neg.target_keys.extend(got.iter().cloned());
-                if get(&got, "CHAP_A") != Some("5") {
-                    return Err(LoginError::Protocol(format!(
-                        "the target chose CHAP algorithm {:?}, not MD5",
-                        get(&got, "CHAP_A")
-                    )));
-                }
-                let id: u8 = get(&got, "CHAP_I")
-                    .and_then(|v| v.trim().parse().ok())
-                    .ok_or_else(|| LoginError::Protocol("no usable CHAP_I".into()))?;
-                let challenge = get(&got, "CHAP_C")
-                    .and_then(chap::decode_binary)
-                    .ok_or_else(|| LoginError::Protocol("no usable CHAP_C".into()))?;
-                let answer = chap::response(id, secret, &challenge);
-                keys = vec![("CHAP_N".into(), user.clone()), ("CHAP_R".into(), chap::encode_hex(&answer))];
-                let (f, got) = l.exchange(0, 1, true, &keys)?;
-                neg.target_keys.extend(got.iter().cloned());
-                flags = f;
-            }
-            "None" => {}
-            m => return Err(LoginError::Protocol(format!("the target chose authentication method {m:?}"))),
-        }
-        // Until the target agrees to move on to the operational stage.
-        let mut rounds = 0;
-        while !(flags & 0x80 != 0 && flags & 3 == 1) {
-            rounds += 1;
-            if rounds > 4 {
-                return Err(LoginError::Protocol("the target never left the security stage".into()));
-            }
-            let (f, got) = l.exchange(0, 1, true, &[])?;
-            neg.target_keys.extend(got.iter().cloned());
-            flags = f;
-        }
+        l.security(o, Some(&o.target), &mut neg)?;
 
         // Operational parameter stage.
         let ours: Vec<(String, String)> = vec![
@@ -716,24 +771,7 @@ impl Session {
                     }
                     "TargetAlias" => neg.target_alias = Some(v.clone()),
                     "TargetAddress" | "TargetPortalGroupTag" | "TargetName" => {}
-                    _ => {
-                        // A key the target offers on its own: accept it, unless
-                        // it is an answer to one of ours.
-                        let offered_by_us = ours.iter().any(|(ok, _)| ok == k);
-                        let special = matches!(v.as_str(), "Reject" | "Irrelevant" | "NotUnderstood");
-                        if !offered_by_us && !special {
-                            let answer = if v.contains(',') {
-                                if v.split(',').any(|x| x == "None") {
-                                    "None".to_string()
-                                } else {
-                                    v.split(',').next().unwrap_or("").to_string()
-                                }
-                            } else {
-                                v.clone()
-                            };
-                            send.push((k.clone(), answer));
-                        }
-                    }
+                    _ => send.extend(answer_offer(&ours, k, v)),
                 }
             }
             if f & 0x80 != 0 && f & 3 == 3 {
@@ -1007,6 +1045,136 @@ struct Login<'a> {
 }
 
 impl Login<'_> {
+    /// The security stage: CHAP or none, until the target lets the login
+    /// move on to the operational stage. A normal session names its
+    /// target; a discovery session (`target` None) names none.
+    fn security(&mut self, o: &LoginOptions, target: Option<&str>, neg: &mut Negotiated) -> Result<(), LoginError> {
+        let mut keys: Vec<(String, String)> = vec![
+            ("InitiatorName".into(), o.initiator.clone()),
+            ("SessionType".into(), if target.is_some() { "Normal".into() } else { "Discovery".into() }),
+        ];
+        if let Some(t) = target {
+            keys.push(("TargetName".into(), t.to_string()));
+        }
+        keys.push(("AuthMethod".into(), if o.chap.is_some() { "CHAP,None".into() } else { "None".into() }));
+        let (mut flags, got) = self.exchange(0, 1, o.chap.is_none(), &keys)?;
+        neg.target_keys.extend(got.iter().cloned());
+        let method = get(&got, "AuthMethod").unwrap_or("None").to_string();
+        neg.auth = method.clone();
+        match method.as_str() {
+            "CHAP" => {
+                let Some((user, secret)) = &o.chap else {
+                    return Err(LoginError::Protocol("the target wants CHAP and no CHAP secret was given".into()));
+                };
+                let (_, got) = self.exchange(0, 1, false, &[("CHAP_A".to_string(), "5".to_string())])?;
+                neg.target_keys.extend(got.iter().cloned());
+                if get(&got, "CHAP_A") != Some("5") {
+                    return Err(LoginError::Protocol(format!(
+                        "the target chose CHAP algorithm {:?}, not MD5",
+                        get(&got, "CHAP_A")
+                    )));
+                }
+                let id: u8 = get(&got, "CHAP_I")
+                    .and_then(|v| v.trim().parse().ok())
+                    .ok_or_else(|| LoginError::Protocol("no usable CHAP_I".into()))?;
+                let challenge = get(&got, "CHAP_C")
+                    .and_then(chap::decode_binary)
+                    .ok_or_else(|| LoginError::Protocol("no usable CHAP_C".into()))?;
+                let answer = chap::response(id, secret, &challenge);
+                keys = vec![("CHAP_N".into(), user.clone()), ("CHAP_R".into(), chap::encode_hex(&answer))];
+                let (f, got) = self.exchange(0, 1, true, &keys)?;
+                neg.target_keys.extend(got.iter().cloned());
+                flags = f;
+            }
+            "None" => {}
+            m => return Err(LoginError::Protocol(format!("the target chose authentication method {m:?}"))),
+        }
+        // Until the target agrees to move on to the operational stage.
+        let mut rounds = 0;
+        while !(flags & 0x80 != 0 && flags & 3 == 1) {
+            rounds += 1;
+            if rounds > 4 {
+                return Err(LoginError::Protocol("the target never left the security stage".into()));
+            }
+            let (f, got) = self.exchange(0, 1, true, &[])?;
+            neg.target_keys.extend(got.iter().cloned());
+            flags = f;
+        }
+        Ok(())
+    }
+
+    /// One text exchange in full feature phase, before any reader thread:
+    /// a Text Request, and more empty ones for as long as the target has
+    /// more to say (RFC 7143, 11.10 and 11.11).
+    fn text(&mut self, keys: &[(String, String)]) -> Result<Vec<(String, String)>, LoginError> {
+        const ITT: u32 = 1;
+        let mut data = text::encode(keys);
+        let mut ttt = RESERVED_TAG;
+        let mut collected = Vec::new();
+        for _ in 0..256 {
+            let mut b = Bhs::new(op::TEXT_REQ);
+            b.set_flags(0x80);
+            b.set_data_len(data.len());
+            b.set_itt(ITT);
+            b.set_u32(20, ttt);
+            b.set_u32(24, self.cmd_sn);
+            b.set_u32(28, self.exp_stat_sn);
+            pdu::write_pdu(self.s, &b, &data)?;
+            self.cmd_sn = self.cmd_sn.wrapping_add(1);
+            let r = loop {
+                let r = pdu::read_bhs(self.s)?;
+                pdu::skip(self.s, r.ahs_len())?;
+                if r.data_len() > 1 << 20 {
+                    return Err(LoginError::Protocol(format!("a text response of {} bytes", r.data_len())));
+                }
+                let mut d = vec![0u8; r.data_len()];
+                pdu::read_data(self.s, &mut d)?;
+                match r.opcode() {
+                    op::TEXT_RSP if r.itt() == ITT => {
+                        collected.extend_from_slice(&d);
+                        break r;
+                    }
+                    // A ping that wants no answer, or an event: nothing to do
+                    // in the moment a discovery session lasts.
+                    op::NOP_IN | op::ASYNC_MSG => continue,
+                    op::REJECT => {
+                        return Err(LoginError::Protocol(format!(
+                            "the target rejected the text request ({:#04x})",
+                            r.flags()
+                        )))
+                    }
+                    other => {
+                        return Err(LoginError::Protocol(format!("expected a text response, got opcode {other:#04x}")))
+                    }
+                }
+            };
+            self.exp_stat_sn = r.u32_at(24).wrapping_add(1);
+            if r.flags() & 0x80 != 0 {
+                return Ok(text::parse(&collected));
+            }
+            // More to come: ask for it with an empty request.
+            ttt = r.u32_at(20);
+            data = Vec::new();
+        }
+        Err(LoginError::Protocol("the target's text response never ended".into()))
+    }
+
+    /// Closes the session (best effort: the connection closes anyway).
+    fn logout(&mut self) {
+        let mut b = Bhs::new(op::LOGOUT_REQ);
+        b.0[0] |= 0x40;
+        b.set_flags(0x80);
+        b.set_itt(2);
+        b.set_u32(24, self.cmd_sn);
+        b.set_u32(28, self.exp_stat_sn);
+        if pdu::write_pdu(self.s, &b, &[]).is_ok() {
+            if let Ok(r) = pdu::read_bhs(self.s) {
+                let _ = pdu::skip(self.s, r.ahs_len() + r.data_len());
+            }
+        }
+        let _ = self.s.shutdown(Shutdown::Both);
+    }
+
     /// Sends one login request and returns the response's flags and keys,
     /// following continued (C bit) responses to their end.
     fn exchange(
@@ -1339,6 +1507,30 @@ mod tests {
         assert_eq!(with_port("fd00::6"), "[fd00::6]:3260");
         assert_eq!(with_port("[fd00::6]"), "[fd00::6]:3260");
         assert_eq!(with_port("[fd00::6]:3262"), "[fd00::6]:3262");
+    }
+
+    #[test]
+    fn send_targets_answers() {
+        let keys: Vec<(String, String)> = [
+            ("TargetName", "iqn.2005-10.org.freenas.ctl:games"),
+            ("TargetAddress", "192.0.2.10:3260,1"),
+            ("TargetAddress", "[fd00::6]:3260,1"),
+            ("TargetName", "iqn.2005-10.org.freenas.ctl:media"),
+            ("TargetAddress", "nas.lan,2"),
+            ("TargetName", "iqn.2005-10.org.freenas.ctl:bare"),
+            ("TargetAddress", "[fd00::7]"),
+        ]
+        .iter()
+        .map(|(k, v)| (k.to_string(), v.to_string()))
+        .collect();
+        let t = parse_send_targets(&keys);
+        assert_eq!(t.len(), 3);
+        assert_eq!(t[0].name, "iqn.2005-10.org.freenas.ctl:games");
+        assert_eq!(t[0].addresses, ["192.0.2.10:3260", "[fd00::6]:3260"]);
+        assert_eq!(t[1].addresses, ["nas.lan:3260"]);
+        assert_eq!(t[2].addresses, ["[fd00::7]:3260"]);
+        // An address before any target name belongs to nothing.
+        assert!(parse_send_targets(&keys[1..2]).is_empty());
     }
 
     #[test]

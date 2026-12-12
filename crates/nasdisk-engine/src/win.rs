@@ -44,6 +44,7 @@ const IOCTL_STORAGE_MANAGE_DATA_SET_ATTRIBUTES: u32 = 0x002d_9404;
 const IOCTL_DISK_GET_DRIVE_GEOMETRY_EX: u32 = 0x0007_00a0;
 const IOCTL_DISK_GET_DISK_ATTRIBUTES: u32 = 0x0007_00f0;
 const IOCTL_DISK_SET_DISK_ATTRIBUTES: u32 = 0x0007_c0f4;
+const IOCTL_DISK_UPDATE_DRIVE_SIZE: u32 = 0x0007_c0c8;
 const IOCTL_VOLUME_GET_VOLUME_DISK_EXTENTS: u32 = 0x0056_0000;
 const FSCTL_LOCK_VOLUME: u32 = 0x0009_0018;
 const FSCTL_DISMOUNT_VOLUME: u32 = 0x0009_0020;
@@ -224,6 +225,7 @@ extern "system" {
     ) -> u32;
     fn LogoutIScsiTarget(session: *const IscsiUniqueId) -> u32;
     fn ReportIScsiPersistentLoginsW(count: *mut u32, logins: *mut c_void, buffer_size: *mut u32) -> u32;
+    fn GetIScsiInitiatorNodeNameW(name: *mut u16) -> u32;
 }
 
 const ISCSI_ANY_INITIATOR_PORT: u32 = u32::MAX;
@@ -756,6 +758,21 @@ fn set_disk_attributes(number: u32, attributes: u64, mask: u64, persist: bool) -
     Ok(())
 }
 
+/// Has Windows read a disk's size again: it keeps the size it read when
+/// the disk appeared, so an iSCSI disk whose volume grew on the NAS looks
+/// as big as before until then. Needs administrator rights.
+pub fn update_disk_size(number: u32) -> io::Result<()> {
+    let f = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE)
+        .open(disk_path(number))?;
+    // The disk's DISK_GEOMETRY comes back: 24 bytes.
+    let mut g = [0u8; 24];
+    ioctl(&f, IOCTL_DISK_UPDATE_DRIVE_SIZE, &[], &mut g)?;
+    Ok(())
+}
+
 /// Opens a physical disk for raw unbuffered I/O that many requests can use
 /// at once. Needs administrator rights.
 pub fn open_disk(number: u32, mode: IoMode) -> io::Result<FileStorage> {
@@ -840,7 +857,21 @@ fn enable_privilege(name: &str) -> io::Result<()> {
 
 /// Creates a new file that only SYSTEM and Administrators can open.
 fn create_restricted(path: &Path, flags: u32) -> io::Result<File> {
-    let sddl = wide(OsStr::new("D:P(A;;FA;;;SY)(A;;FA;;;BA)"));
+    create_with_sddl(path, "D:P(A;;FA;;;SY)(A;;FA;;;BA)", flags)
+}
+
+/// Creates a new file that SYSTEM, Administrators and the file's owner can
+/// change and every signed-in user can read: for the status file, which
+/// holds no secrets, in a folder that only administrators can open (a user
+/// opens the file by its path).
+pub fn create_readable_file(path: &Path) -> io::Result<File> {
+    create_with_sddl(path, "D:P(A;;FA;;;SY)(A;;FA;;;BA)(A;;FA;;;OW)(A;;FR;;;AU)", 0)
+}
+
+/// Creates a new file, for reading and writing, with the permissions an
+/// SDDL string gives (and none inherited from its folder).
+fn create_with_sddl(path: &Path, sddl: &str, flags: u32) -> io::Result<File> {
+    let sddl = wide(OsStr::new(sddl));
     let mut sd = null_mut();
     // SAFETY: valid NUL-terminated string and out pointer.
     if unsafe {
@@ -1184,6 +1215,19 @@ fn portal(address: &str, port: u16) -> io::Result<TargetPortal> {
     Ok(p)
 }
 
+/// The Windows initiator's iSCSI name (the iSCSI Initiator's Configuration
+/// tab shows it), which a NAS target may be set to admit.
+pub fn initiator_node_name() -> io::Result<String> {
+    // MAX_ISCSI_NAME_LEN (223) characters and a NUL.
+    let mut name = [0u16; 224];
+    // SAFETY: the buffer holds MAX_ISCSI_NAME_LEN + 1 characters, as the
+    // call needs.
+    match unsafe { GetIScsiInitiatorNodeNameW(name.as_mut_ptr()) } {
+        0 => Ok(String::from_utf16_lossy(&name[..name.iter().position(|&c| c == 0).unwrap_or(name.len())])),
+        e => Err(iscsi_error("GetIScsiInitiatorNodeNameW", e)),
+    }
+}
+
 /// Tells the initiator about a target at one portal (not persistently),
 /// so that it can be logged in to without discovery.
 pub fn add_static_target(target: &str, address: &str, port: u16) -> io::Result<()> {
@@ -1313,6 +1357,161 @@ pub fn flush_and_dismount(device: &str) -> io::Result<bool> {
     let locked = ioctl(&f, FSCTL_LOCK_VOLUME, &[], &mut []).is_ok();
     ioctl(&f, FSCTL_DISMOUNT_VOLUME, &[], &mut [])?;
     Ok(locked)
+}
+
+// ------------------------------------------------- drives and their space --
+
+const DRIVE_FIXED: u32 = 3;
+const STORAGE_DEVICE_SEEK_PENALTY_PROPERTY: u32 = 7;
+
+#[link(name = "kernel32")]
+extern "system" {
+    fn GetLogicalDriveStringsW(len: u32, buf: *mut u16) -> u32;
+    fn GetDriveTypeW(root: *const u16) -> u32;
+    fn GetVolumeInformationW(
+        root: *const u16,
+        label: *mut u16,
+        label_len: u32,
+        serial: *mut u32,
+        max_component: *mut u32,
+        flags: *mut u32,
+        fs_name: *mut u16,
+        fs_name_len: u32,
+    ) -> i32;
+    fn GetDiskFreeSpaceExW(dir: *const u16, free_to_caller: *mut u64, total: *mut u64, total_free: *mut u64) -> i32;
+    fn GetVolumePathNamesForVolumeNameW(volume: *const u16, names: *mut u16, len: u32, returned: *mut u32) -> i32;
+    fn GetVolumeNameForVolumeMountPointW(mount_point: *const u16, volume: *mut u16, len: u32) -> i32;
+}
+
+/// The strings of a list of NUL-terminated ones that ends in an empty one.
+fn multi_sz(b: &[u16]) -> Vec<String> {
+    b.split(|&c| c == 0).take_while(|s| !s.is_empty()).map(String::from_utf16_lossy).collect()
+}
+
+fn until_nul(b: &[u16]) -> String {
+    String::from_utf16_lossy(&b[..b.iter().position(|&c| c == 0).unwrap_or(b.len())])
+}
+
+/// The roots (`C:\`) of the drive letters on fixed disks: internal disks,
+/// and also disks on USB or iSCSI. Needs no special rights.
+pub fn fixed_drive_roots() -> Vec<String> {
+    let mut buf = vec![0u16; 512];
+    // SAFETY: the buffer's length is passed.
+    let n = unsafe { GetLogicalDriveStringsW(buf.len() as u32, buf.as_mut_ptr()) } as usize;
+    if n == 0 || n > buf.len() {
+        return Vec::new();
+    }
+    multi_sz(&buf[..n])
+        .into_iter()
+        // SAFETY: a NUL-terminated root path.
+        .filter(|root| unsafe { GetDriveTypeW(wide(OsStr::new(root)).as_ptr()) } == DRIVE_FIXED)
+        .collect()
+}
+
+/// Where a volume (`\\?\Volume{...}`, without the trailing backslash) is
+/// mounted: its drive letter (`G:\`) and the folders it is mounted on.
+pub fn volume_mount_points(device: &str) -> io::Result<Vec<String>> {
+    let name = wide(OsStr::new(&format!("{device}\\")));
+    let mut buf = vec![0u16; 1024];
+    let mut need = 0u32;
+    for _ in 0..3 {
+        // SAFETY: the buffer's length is passed.
+        if unsafe { GetVolumePathNamesForVolumeNameW(name.as_ptr(), buf.as_mut_ptr(), buf.len() as u32, &mut need) }
+            != 0
+        {
+            return Ok(multi_sz(&buf));
+        }
+        let e = io::Error::last_os_error();
+        if e.raw_os_error() != Some(ERROR_MORE_DATA as i32) {
+            return Err(e);
+        }
+        buf = vec![0u16; need as usize + 64];
+    }
+    Err(io::Error::other("the volume's mount points kept changing"))
+}
+
+/// A mounted file system: its label, type, size and free space.
+#[derive(Clone, Debug)]
+pub struct VolumeSpace {
+    pub label: String,
+    pub file_system: String,
+    pub size: u64,
+    pub free: u64,
+}
+
+/// Asks the file system mounted at `root` (`C:\`, or a folder it is
+/// mounted on, ending in a backslash) for its label, type and space.
+pub fn volume_space(root: &str) -> io::Result<VolumeSpace> {
+    let w = wide(OsStr::new(root));
+    let (mut label, mut fs) = ([0u16; 261], [0u16; 261]);
+    // SAFETY: the buffers' lengths are passed; the other outputs may be null.
+    let ok = unsafe {
+        GetVolumeInformationW(
+            w.as_ptr(),
+            label.as_mut_ptr(),
+            label.len() as u32,
+            null_mut(),
+            null_mut(),
+            null_mut(),
+            fs.as_mut_ptr(),
+            fs.len() as u32,
+        )
+    };
+    if ok == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    let (mut caller, mut total, mut free) = (0u64, 0u64, 0u64);
+    // SAFETY: valid out pointers.
+    if unsafe { GetDiskFreeSpaceExW(w.as_ptr(), &mut caller, &mut total, &mut free) } == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(VolumeSpace { label: until_nul(&label), file_system: until_nul(&fs), size: total, free })
+}
+
+/// What a drive letter's volume is stored on.
+#[derive(Clone, Debug)]
+pub struct DriveStorage {
+    /// The physical disks the volume has extents on.
+    pub disks: Vec<u32>,
+    /// The disk's STORAGE_BUS_TYPE (NVMe 17, SATA 11, SAS 10, USB 7,
+    /// iSCSI 9, virtual 14 or 15, ...).
+    pub bus_type: u32,
+    pub vendor: String,
+    pub product: String,
+    /// Whether reads pay for seeking: a hard disk. `None` if the disk does
+    /// not say.
+    pub seek_penalty: Option<bool>,
+}
+
+/// What the volume at `root` (`C:\`) is stored on, answered from what
+/// Windows read when its disk arrived: the disk is sent nothing, so this
+/// does not wait on a disk whose target is away. Needs no special rights.
+pub fn drive_storage(root: &str) -> io::Result<DriveStorage> {
+    let letter = root.trim_end_matches('\\');
+    let f = OpenOptions::new()
+        .access_mode(0)
+        .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE)
+        .open(format!("\\\\.\\{letter}"))?;
+    let d = descriptor(&f)?;
+    let mut q = [0u8; 12];
+    q[0..4].copy_from_slice(&STORAGE_DEVICE_SEEK_PENALTY_PROPERTY.to_le_bytes());
+    q[4..8].copy_from_slice(&PROPERTY_STANDARD_QUERY.to_le_bytes());
+    // DEVICE_SEEK_PENALTY_DESCRIPTOR: Version, Size, IncursSeekPenalty.
+    let mut out = [0u8; 12];
+    let seek_penalty = match ioctl(&f, IOCTL_STORAGE_QUERY_PROPERTY, &q, &mut out) {
+        Ok(n) if n >= 9 => Some(out[8] != 0),
+        _ => None,
+    };
+    let mut volume = [0u16; 64];
+    let w = wide(OsStr::new(&format!("{letter}\\")));
+    // SAFETY: the buffer's length is passed.
+    let disks =
+        if unsafe { GetVolumeNameForVolumeMountPointW(w.as_ptr(), volume.as_mut_ptr(), volume.len() as u32) } != 0 {
+            volume_disks(until_nul(&volume).trim_end_matches('\\')).unwrap_or_default()
+        } else {
+            Vec::new()
+        };
+    Ok(DriveStorage { disks, bus_type: d.bus_type, vendor: d.vendor, product: d.product, seek_penalty })
 }
 
 // The iscsidsc.h structures' sizes on 64-bit Windows.

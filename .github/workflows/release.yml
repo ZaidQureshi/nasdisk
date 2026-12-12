@@ -1,7 +1,8 @@
-# Builds nasdisk.exe, signs it with Azure Artifact Signing, builds the Linux
-# programs (x86_64, arm64) and the macOS one (Apple silicon and Intel in one
-# file), and puts them all in a DRAFT GitHub release for a pushed tag
-# vX.Y.Z. A maintainer reviews the draft and publishes it.
+# Builds nasdisk.exe and the app (nasdisk-app.exe), signs both with Azure
+# Artifact Signing, builds the Linux programs (x86_64, arm64) and the macOS
+# one (Apple silicon and Intel in one file), and puts them all in a DRAFT
+# GitHub release for a pushed tag vX.Y.Z. A maintainer reviews the draft
+# and publishes it.
 # Setup: docs/releasing.md.
 name: Release
 
@@ -36,9 +37,11 @@ jobs:
       - name: Check the tag matches the version
         shell: pwsh
         run: |
-          $version = (Select-String -Path Cargo.toml -Pattern '^version = "(.+)"').Matches[0].Groups[1].Value
-          if ("v$version" -ne $env:GITHUB_REF_NAME) {
-            throw "Tag $env:GITHUB_REF_NAME does not match Cargo.toml version $version"
+          foreach ($manifest in 'Cargo.toml', 'app\Cargo.toml') {
+            $version = (Select-String -Path $manifest -Pattern '^version = "(.+)"').Matches[0].Groups[1].Value
+            if ("v$version" -ne $env:GITHUB_REF_NAME) {
+              throw "Tag $env:GITHUB_REF_NAME does not match $manifest version $version"
+            }
           }
 
       - name: Rust toolchain
@@ -48,6 +51,11 @@ jobs:
         run: cargo test --release --locked
 
       - name: Build
+        run: cargo build --release --locked
+
+      # The app is a workspace of its own (app/), with its own lock file.
+      - name: Build the app
+        working-directory: app
         run: cargo build --release --locked
 
       - name: Azure login
@@ -63,7 +71,9 @@ jobs:
           endpoint: ${{ env.SIGNING_ENDPOINT }}
           signing-account-name: ${{ env.SIGNING_ACCOUNT }}
           certificate-profile-name: ${{ env.SIGNING_PROFILE }}
-          files: ${{ github.workspace }}\target\release\nasdisk.exe
+          files: |
+            ${{ github.workspace }}\target\release\nasdisk.exe
+            ${{ github.workspace }}\app\target\release\nasdisk-app.exe
           file-digest: SHA256
           timestamp-rfc3161: http://timestamp.acs.microsoft.com
           timestamp-digest: SHA256
@@ -81,21 +91,26 @@ jobs:
           exclude-azure-developer-cli-credential: true
           exclude-interactive-browser-credential: true
 
-      - name: Verify the signature
+      - name: Verify the signatures
         shell: pwsh
         run: |
-          $sig = Get-AuthenticodeSignature target\release\nasdisk.exe
-          $sig | Format-List Status, StatusMessage, SignerCertificate, TimeStamperCertificate
-          if ($sig.Status -ne 'Valid') { throw "Signature is $($sig.Status)" }
-          if (-not $sig.TimeStamperCertificate) { throw 'Signature has no timestamp' }
+          foreach ($file in 'target\release\nasdisk.exe', 'app\target\release\nasdisk-app.exe') {
+            $sig = Get-AuthenticodeSignature $file
+            $sig | Format-List Path, Status, StatusMessage, SignerCertificate, TimeStamperCertificate
+            if ($sig.Status -ne 'Valid') { throw "The signature of $file is $($sig.Status)" }
+            if (-not $sig.TimeStamperCertificate) { throw "The signature of $file has no timestamp" }
+          }
 
       - name: Package
         shell: pwsh
         run: |
           $name = "nasdisk-$env:GITHUB_REF_NAME-windows-x64"
           New-Item -ItemType Directory -Path dist, "dist\$name" | Out-Null
-          Copy-Item target\release\nasdisk.exe, README.md, LICENSE-MIT, LICENSE-APACHE, CHANGELOG.md "dist\$name"
+          Copy-Item target\release\nasdisk.exe, app\target\release\nasdisk-app.exe, README.md, LICENSE-MIT, LICENSE-APACHE, CHANGELOG.md "dist\$name"
           Copy-Item docs\install.md "dist\$name\INSTALL.md"
+          # The licences of the crates and the font the app is built from.
+          python scripts\third-party-notices.py "dist\$name\THIRD-PARTY-NOTICES.txt" app\Cargo.toml x86_64-pc-windows-msvc "the Inter 4.0 font" OFL-1.1 app\fonts\LICENSE-Inter.txt
+          if ($LASTEXITCODE -ne 0) { throw 'third-party-notices.py failed' }
           Compress-Archive -Path "dist\$name" -DestinationPath "dist\$name.zip"
           Copy-Item target\release\nasdisk.exe dist\nasdisk.exe
           Copy-Item target\release\nasdisk.pdb "dist\nasdisk-$env:GITHUB_REF_NAME.pdb"
@@ -272,4 +287,4 @@ jobs:
             --draft \
             --verify-tag \
             --title "nasdisk $TAG" \
-            --notes "nasdisk $TAG: a signed Windows x64 build, Linux builds for x86_64 and arm64 (experimental; they need glibc 2.34 or newer), and a macOS build for Apple silicon and Intel (experimental; macOS 15 or newer, not signed by Apple). See CHANGELOG.md for what changed and INSTALL.md (in each archive) to set it up. Check a download with SHA256SUMS.txt, or with: gh attestation verify FILE --repo $GITHUB_REPOSITORY"
+            --notes "nasdisk $TAG: a signed Windows x64 build with the nasdisk app, Linux builds for x86_64 and arm64 (experimental; they need glibc 2.34 or newer), and a macOS build for Apple silicon and Intel (experimental; macOS 15 or newer, not signed by Apple). See CHANGELOG.md for what changed and INSTALL.md (in each archive) to set it up. Check a download with SHA256SUMS.txt, or with: gh attestation verify FILE --repo $GITHUB_REPOSITORY"

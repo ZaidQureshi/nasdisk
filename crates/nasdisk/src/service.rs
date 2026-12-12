@@ -7,6 +7,7 @@
 use crate::admin::parse_args;
 use crate::config::Config;
 use crate::drive::{Drive, NasLoginState};
+use crate::drives::{config_arg, split_command_line, Installed};
 use crate::events::{self, Alerts, Level};
 use crate::serve::{self, Cx, Host};
 use crate::shutdown::{self, Reason};
@@ -28,11 +29,25 @@ type Handle = *mut c_void;
 
 const SC_MANAGER_CONNECT: u32 = 0x1;
 const SC_MANAGER_CREATE_SERVICE: u32 = 0x2;
+const SC_MANAGER_ENUMERATE_SERVICE: u32 = 0x4;
+const SERVICE_QUERY_CONFIG: u32 = 0x1;
+const SERVICE_CHANGE_CONFIG: u32 = 0x2;
+const SERVICE_NO_CHANGE: u32 = 0xFFFF_FFFF;
+const SERVICE_DEMAND_START: u32 = 3;
+const SERVICE_WIN32: u32 = 0x30;
+const SERVICE_STATE_ALL: u32 = 3;
+const SC_ENUM_PROCESS_INFO: u32 = 0;
+const ERROR_INSUFFICIENT_BUFFER: i32 = 122;
+const ERROR_MORE_DATA: i32 = 234;
 const SERVICE_QUERY_STATUS: u32 = 0x4;
 const SERVICE_START: u32 = 0x10;
 const SERVICE_USER_DEFINED_CONTROL: u32 = 0x100;
 const SERVICE_ALL_ACCESS: u32 = 0xF01FF;
 const DELETE: u32 = 0x10000;
+const READ_CONTROL: u32 = 0x2_0000;
+const WRITE_DAC: u32 = 0x4_0000;
+const DACL_SECURITY_INFORMATION: u32 = 0x4;
+const SDDL_REVISION_1: u32 = 1;
 const SERVICE_WIN32_OWN_PROCESS: u32 = 0x10;
 const SERVICE_AUTO_START: u32 = 2;
 const SERVICE_ERROR_NORMAL: u32 = 1;
@@ -107,6 +122,36 @@ struct FailureActions {
     actions: *const ScAction,
 }
 
+/// ENUM_SERVICE_STATUS_PROCESSW.
+#[repr(C)]
+struct EnumServiceStatusProcess {
+    name: *const u16,
+    display_name: *const u16,
+    service_type: u32,
+    current_state: u32,
+    controls_accepted: u32,
+    win32_exit_code: u32,
+    service_specific_exit_code: u32,
+    check_point: u32,
+    wait_hint: u32,
+    process_id: u32,
+    service_flags: u32,
+}
+
+/// QUERY_SERVICE_CONFIGW.
+#[repr(C)]
+struct QueryServiceConfig {
+    service_type: u32,
+    start_type: u32,
+    error_control: u32,
+    binary_path: *const u16,
+    load_order_group: *const u16,
+    tag_id: u32,
+    dependencies: *const u16,
+    service_start_name: *const u16,
+    display_name: *const u16,
+}
+
 type HandlerEx = extern "system" fn(u32, u32, *mut c_void, *mut c_void) -> u32;
 
 #[link(name = "advapi32")]
@@ -146,10 +191,43 @@ extern "system" {
     fn StartServiceW(service: Handle, argc: u32, argv: *const *const u16) -> i32;
     fn ControlService(service: Handle, control: u32, status: *mut ServiceStatus) -> i32;
     fn QueryServiceStatusEx(service: Handle, level: u32, buf: *mut u8, size: u32, needed: *mut u32) -> i32;
+    fn EnumServicesStatusExW(
+        scm: Handle,
+        level: u32,
+        kind: u32,
+        state: u32,
+        buf: *mut u8,
+        size: u32,
+        needed: *mut u32,
+        returned: *mut u32,
+        resume: *mut u32,
+        group: *const u16,
+    ) -> i32;
+    fn QueryServiceConfigW(service: Handle, config: *mut QueryServiceConfig, size: u32, needed: *mut u32) -> i32;
     fn CloseServiceHandle(h: Handle) -> i32;
     fn StartServiceCtrlDispatcherW(table: *const ServiceTableEntry) -> i32;
     fn RegisterServiceCtrlHandlerExW(name: *const u16, handler: HandlerEx, context: *mut c_void) -> Handle;
     fn SetServiceStatus(h: Handle, status: *const ServiceStatus) -> i32;
+    fn QueryServiceObjectSecurity(service: Handle, info: u32, sd: *mut c_void, size: u32, needed: *mut u32) -> i32;
+    fn SetServiceObjectSecurity(service: Handle, info: u32, sd: *const c_void) -> i32;
+    fn ConvertSecurityDescriptorToStringSecurityDescriptorW(
+        sd: *const c_void,
+        revision: u32,
+        info: u32,
+        text: *mut *mut u16,
+        len: *mut u32,
+    ) -> i32;
+    fn ConvertStringSecurityDescriptorToSecurityDescriptorW(
+        text: *const u16,
+        revision: u32,
+        sd: *mut *mut c_void,
+        size: *mut u32,
+    ) -> i32;
+}
+
+#[link(name = "kernel32")]
+extern "system" {
+    fn LocalFree(mem: *mut c_void) -> *mut c_void;
 }
 
 fn wide(s: impl AsRef<OsStr>) -> Vec<u16> {
@@ -230,6 +308,131 @@ pub(crate) fn describe(cfg: &Config) -> Option<String> {
     })
 }
 
+/// A NUL-terminated UTF-16 string from Windows.
+///
+/// # Safety
+///
+/// `p` is null or points to a NUL-terminated string.
+unsafe fn from_wide(p: *const u16) -> String {
+    if p.is_null() {
+        return String::new();
+    }
+    let mut n = 0;
+    while *p.add(n) != 0 {
+        n += 1;
+    }
+    String::from_utf16_lossy(std::slice::from_raw_parts(p, n))
+}
+
+/// The nasdisk services (`nasdisk-NAME`): their names, states and
+/// processes. Needs no administrator rights.
+fn nasdisk_services(m: &Sc) -> Result<Vec<(String, u32, u32)>, String> {
+    // ENUM_SERVICE_STATUS_PROCESSW holds pointers: an 8-byte aligned buffer.
+    let mut buf = vec![0u64; 8 << 10];
+    let mut resume = 0u32;
+    let mut out = Vec::new();
+    loop {
+        let (mut need, mut count) = (0u32, 0u32);
+        // SAFETY: the buffer's length in bytes is passed; resume carries on
+        // where a call that ran out of room stopped.
+        let ok = unsafe {
+            EnumServicesStatusExW(
+                m.0,
+                SC_ENUM_PROCESS_INFO,
+                SERVICE_WIN32,
+                SERVICE_STATE_ALL,
+                buf.as_mut_ptr().cast(),
+                (buf.len() * 8) as u32,
+                &mut need,
+                &mut count,
+                &mut resume,
+                null(),
+            )
+        };
+        let more = ok == 0;
+        if more {
+            let e = io::Error::last_os_error();
+            if e.raw_os_error() != Some(ERROR_MORE_DATA) {
+                return Err(format!("cannot list the services: {e}"));
+            }
+        }
+        // SAFETY: Windows wrote `count` entries at the start of the buffer,
+        // their strings after them.
+        let entries =
+            unsafe { std::slice::from_raw_parts(buf.as_ptr().cast::<EnumServiceStatusProcess>(), count as usize) };
+        for e in entries {
+            // SAFETY: the name is a NUL-terminated string in the buffer.
+            let name = unsafe { from_wide(e.name) };
+            if name.get(..8).is_some_and(|p| p.eq_ignore_ascii_case("nasdisk-")) && name.len() > 8 {
+                out.push((name, e.current_state, e.process_id));
+            }
+        }
+        if !more {
+            return Ok(out);
+        }
+        if need as usize > buf.len() * 8 {
+            buf = vec![0u64; need as usize / 8 + 1];
+        }
+    }
+}
+
+/// A service's start type and command line.
+fn service_config(s: &Sc) -> Result<(u32, String), String> {
+    let mut need = 0u32;
+    // SAFETY: a null buffer of size 0 asks for the size needed.
+    if unsafe { QueryServiceConfigW(s.0, null_mut(), 0, &mut need) } == 0 {
+        let e = io::Error::last_os_error();
+        if e.raw_os_error() != Some(ERROR_INSUFFICIENT_BUFFER) {
+            return Err(format!("cannot read the service's configuration: {e}"));
+        }
+    }
+    let mut buf = vec![0u64; need as usize / 8 + 1];
+    // SAFETY: the buffer is 8-byte aligned and its length is passed.
+    if unsafe { QueryServiceConfigW(s.0, buf.as_mut_ptr().cast(), (buf.len() * 8) as u32, &mut need) } == 0 {
+        return Err(format!("cannot read the service's configuration: {}", io::Error::last_os_error()));
+    }
+    // SAFETY: Windows filled the structure at the start of the buffer.
+    let c = unsafe { &*buf.as_ptr().cast::<QueryServiceConfig>() };
+    // SAFETY: the path is a NUL-terminated string in the buffer.
+    Ok((c.start_type, unsafe { from_wide(c.binary_path) }))
+}
+
+/// The drives installed as Windows services, for `nasdisk drives`. Needs no
+/// administrator rights.
+pub(crate) fn installed() -> Result<Vec<Installed>, String> {
+    let m = scm(SC_MANAGER_CONNECT | SC_MANAGER_ENUMERATE_SERVICE)?;
+    let mut out = Vec::new();
+    for (service, state, pid) in nasdisk_services(&m)? {
+        let wname = wide(&service);
+        // SAFETY: a valid manager handle and name.
+        let h = unsafe { OpenServiceW(m.0, wname.as_ptr(), SERVICE_QUERY_CONFIG) };
+        let (at_boot, config) = if h.is_null() {
+            (None, None)
+        } else {
+            match service_config(&Sc(h)) {
+                Ok((start, cmd)) => (Some(start == SERVICE_AUTO_START), config_arg(&split_command_line(&cmd))),
+                Err(_) => (None, None),
+            }
+        };
+        out.push(Installed {
+            name: service[8..].to_ascii_lowercase(),
+            state: match state {
+                SERVICE_STOPPED => "stopped",
+                SERVICE_START_PENDING => "starting",
+                SERVICE_STOP_PENDING => "stopping",
+                SERVICE_RUNNING => "running",
+                _ => "unknown",
+            },
+            pid: (state != SERVICE_STOPPED && pid != 0).then_some(pid),
+            at_boot,
+            config,
+            service,
+        });
+    }
+    out.sort_by(|a, b| a.name.cmp(&b.name));
+    Ok(out)
+}
+
 // ------------------------------------------------------------- install --
 
 /// `nasdisk service install|uninstall|start|test-alert`.
@@ -245,13 +448,6 @@ pub fn command(args: &[String]) -> Result<(), String> {
             Ok(())
         }
         _ => Err("service needs install, uninstall, start or test-alert".into()),
-    }
-}
-
-fn same_file(a: &Path, b: &Path) -> bool {
-    match (std::fs::canonicalize(a), std::fs::canonicalize(b)) {
-        (Ok(a), Ok(b)) => a == b,
-        _ => false,
     }
 }
 
@@ -279,14 +475,13 @@ fn install(args: &[String]) -> Result<(), String> {
     }
     let config = std::path::absolute(&cfg.file).map_err(|e| format!("{}: {e}", cfg.file.display()))?;
     let exe = std::env::current_exe().map_err(|e| format!("cannot find this program's path: {e}"))?;
-    let dir =
-        PathBuf::from(std::env::var_os("ProgramFiles").unwrap_or_else(|| r"C:\Program Files".into())).join("nasdisk");
+    let dir = crate::install::folder();
     std::fs::create_dir_all(&dir).map_err(|e| format!("cannot create {}: {e}", dir.display()))?;
     let dest = dir.join("nasdisk.exe");
-    if !same_file(&exe, &dest) {
-        std::fs::copy(&exe, &dest).map_err(|e| {
-            format!("cannot copy the program to {} ({e}); is another nasdisk service running from it?", dest.display())
-        })?;
+    // Another drive's service may run the one there: it moves aside, and
+    // that service runs the new one from its next start.
+    if crate::install::install_program(&exe, &dest, &crate::install::delete_at_restart)? {
+        println!("Drives that run the nasdisk.exe that was there keep running it until they are unmounted.");
     }
     events::register_source().map_err(|e| format!("cannot register the event log source: {e}"))?;
 
@@ -485,6 +680,180 @@ fn start_service(cfg: &Config, wait: Duration) -> Result<(), String> {
         }
         std::thread::sleep(Duration::from_millis(250));
     }
+}
+
+/// Opens a service by its name.
+fn open_by_name(service: &str, access: u32) -> Result<Sc, String> {
+    let m = scm(SC_MANAGER_CONNECT)?;
+    let name = wide(service);
+    // SAFETY: a valid manager handle and name.
+    let h = unsafe { OpenServiceW(m.0, name.as_ptr(), access) };
+    if h.is_null() {
+        return Err(format!("cannot open the service {service}: {}", io::Error::last_os_error()));
+    }
+    Ok(Sc(h))
+}
+
+/// Makes a service start at boot, or only when asked: for `nasdisk setup`
+/// (the Microsoft iSCSI Initiator service, and a drive that should not be
+/// mounted at startup).
+pub(crate) fn set_start_at_boot(service: &str, at_boot: bool) -> Result<(), String> {
+    let s = open_by_name(service, SERVICE_CHANGE_CONFIG)?;
+    let start = if at_boot { SERVICE_AUTO_START } else { SERVICE_DEMAND_START };
+    // SAFETY: a handle with SERVICE_CHANGE_CONFIG; SERVICE_NO_CHANGE and
+    // the null pointers leave everything else as it is.
+    let ok = unsafe {
+        ChangeServiceConfigW(
+            s.0,
+            SERVICE_NO_CHANGE,
+            start,
+            SERVICE_NO_CHANGE,
+            null(),
+            null(),
+            null_mut(),
+            null(),
+            null(),
+            null(),
+            null(),
+        )
+    };
+    if ok == 0 {
+        return Err(format!("cannot change how {service} starts: {}", io::Error::last_os_error()));
+    }
+    Ok(())
+}
+
+/// Starts a service by its name, if it is not running, and waits until it
+/// runs.
+pub(crate) fn start_by_name(service: &str, wait: Duration) -> Result<(), String> {
+    let s = open_by_name(service, SERVICE_START | SERVICE_QUERY_STATUS)?;
+    // SAFETY: no arguments.
+    if unsafe { StartServiceW(s.0, 0, null()) } == 0 {
+        let e = io::Error::last_os_error();
+        if e.raw_os_error() != Some(ERROR_SERVICE_ALREADY_RUNNING) {
+            return Err(format!("cannot start {service}: {e}"));
+        }
+    }
+    let t = Instant::now();
+    loop {
+        let (state, _) = query(&s)?;
+        if state == SERVICE_RUNNING {
+            return Ok(());
+        }
+        if state == SERVICE_STOPPED && t.elapsed() > Duration::from_secs(2) {
+            return Err(format!("{service} stopped right after it was started"));
+        }
+        if t.elapsed() > wait {
+            return Err(format!("{service} is still {} after {} s", state_name(state), wait.as_secs()));
+        }
+        std::thread::sleep(Duration::from_millis(200));
+    }
+}
+
+/// Whether this account may start the service and send it nasdisk's own
+/// stop and detach requests: whether `nasdisk mount` and `unmount` work
+/// without administrator rights.
+pub(crate) fn may_start_and_stop(service: &str) -> bool {
+    open_by_name(service, SERVICE_START | SERVICE_USER_DEFINED_CONTROL | SERVICE_QUERY_STATUS).is_ok()
+}
+
+/// Lets the account `sid` start the service and stop it with nasdisk's
+/// own requests, without administrator rights: adds it to the service's
+/// permissions (its DACL), keeping everything already there. Returns
+/// whether anything changed.
+pub(crate) fn allow_start_and_stop(service: &str, sid: &str) -> Result<bool, String> {
+    if !crate::setup::is_sid(sid) {
+        return Err(format!("{sid:?} is not an account's SID"));
+    }
+    let written = written_as(sid).map_err(|e| format!("cannot read the SID {sid}: {e}"))?;
+    let s = open_by_name(service, READ_CONTROL | WRITE_DAC)?;
+    let current = dacl_of(&s).map_err(|e| format!("cannot read the permissions of {service}: {e}"))?;
+    let Some(new) = crate::setup::dacl_with_user(&current, sid, &written)? else { return Ok(false) };
+    let sd = Sd::from_sddl(&new).map_err(|e| format!("cannot make the permissions {new:?}: {e}"))?;
+    // SAFETY: a handle with WRITE_DAC and a valid descriptor.
+    if unsafe { SetServiceObjectSecurity(s.0, DACL_SECURITY_INFORMATION, sd.0) } == 0 {
+        return Err(format!("cannot change the permissions of {service}: {}", io::Error::last_os_error()));
+    }
+    Ok(true)
+}
+
+/// How Windows writes the account `sid` (a checked SID) in permissions:
+/// the SID itself, or a short name for some accounts, such as `LA` for
+/// this computer's own Administrator account.
+fn written_as(sid: &str) -> io::Result<String> {
+    let sd = Sd::from_sddl(&format!("D:(A;;GA;;;{sid})"))?;
+    let text = dacl_text(sd.0)?;
+    Ok(text.strip_prefix("D:(A;;GA;;;").and_then(|t| t.strip_suffix(')')).unwrap_or(sid).to_string())
+}
+
+/// A security descriptor made from SDDL; freed with LocalFree, as the call
+/// that makes it requires.
+struct Sd(*mut c_void);
+
+impl Sd {
+    fn from_sddl(sddl: &str) -> io::Result<Sd> {
+        let text = wide(sddl);
+        let mut sd = null_mut();
+        // SAFETY: a NUL-terminated string; the descriptor is kept in `Sd`.
+        if unsafe {
+            ConvertStringSecurityDescriptorToSecurityDescriptorW(text.as_ptr(), SDDL_REVISION_1, &mut sd, null_mut())
+        } == 0
+        {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(Sd(sd))
+    }
+}
+
+impl Drop for Sd {
+    fn drop(&mut self) {
+        // SAFETY: from ConvertStringSecurityDescriptorToSecurityDescriptorW,
+        // freed once.
+        unsafe { LocalFree(self.0) };
+    }
+}
+
+/// The service's DACL in SDDL (`D:(A;;...;;;SY)...`).
+fn dacl_of(s: &Sc) -> io::Result<String> {
+    let mut needed = 0u32;
+    // SAFETY: no buffer: asks for the size it needs.
+    unsafe { QueryServiceObjectSecurity(s.0, DACL_SECURITY_INFORMATION, null_mut(), 0, &mut needed) };
+    if needed == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    // A security descriptor: an 8-byte aligned buffer.
+    let mut buf = vec![0u64; (needed as usize).div_ceil(8)];
+    // SAFETY: the buffer holds `needed` bytes.
+    if unsafe {
+        QueryServiceObjectSecurity(s.0, DACL_SECURITY_INFORMATION, buf.as_mut_ptr().cast(), needed, &mut needed)
+    } == 0
+    {
+        return Err(io::Error::last_os_error());
+    }
+    dacl_text(buf.as_ptr().cast())
+}
+
+/// A security descriptor's DACL in SDDL.
+fn dacl_text(sd: *const c_void) -> io::Result<String> {
+    let mut text = null_mut();
+    // SAFETY: `sd` is a valid security descriptor; the string is freed
+    // below with LocalFree, as the call requires.
+    if unsafe {
+        ConvertSecurityDescriptorToStringSecurityDescriptorW(
+            sd,
+            SDDL_REVISION_1,
+            DACL_SECURITY_INFORMATION,
+            &mut text,
+            null_mut(),
+        )
+    } == 0
+    {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: a NUL-terminated string from the call above, freed once.
+    let sddl = unsafe { from_wide(text) };
+    unsafe { LocalFree(text.cast()) };
+    Ok(sddl)
 }
 
 /// Sends a control to a service handle opened with

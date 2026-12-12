@@ -1,11 +1,15 @@
 //! The status file: what `serve` (or the service) is doing, rewritten every
-//! second through a temporary file, for `nasdisk status`, `nasdisk stop`
-//! and scripts. One `key = value` per line; numbers also appear raw (keys
-//! ending in `_bytes`, `_unix` for Unix seconds and `_unix_ms` for Unix
-//! milliseconds) beside the text meant for people.
+//! second through a temporary file, for `nasdisk status`, `nasdisk stop`,
+//! the nasdisk app and scripts. One `key = value` per line; numbers also
+//! appear raw (keys ending in `_bytes`, `_unix` for Unix seconds and
+//! `_unix_ms` for Unix milliseconds) beside the text meant for people. It
+//! holds no secrets, and every user of the computer may read it (on Windows
+//! too, where the folder it is in is for administrators only).
 
-use crate::admin::parse_args;
-use crate::config::Config;
+use crate::admin::{fmt_size, parse_args};
+use crate::config::{Config, NasSource};
+use crate::json::{self, obj};
+use nasdisk_engine::format::LINE_SIZE;
 use nasdisk_engine::{LinkState, LinkStatus, Stats};
 use std::collections::{BTreeMap, VecDeque};
 use std::path::{Path, PathBuf};
@@ -50,7 +54,11 @@ pub fn unix_ms(t: SystemTime) -> u64 {
 
 /// Whether a status line is one of the raw numbers for scripts.
 fn is_raw(line: &str) -> bool {
-    let key = line.split(" = ").next().unwrap_or("").trim();
+    is_raw_key(line.split(" = ").next().unwrap_or("").trim())
+}
+
+/// Whether a status key is one of the raw numbers for scripts.
+pub fn is_raw_key(key: &str) -> bool {
     key.ends_with("_bytes") || key.ends_with("_unix") || key.ends_with("_unix_ms")
 }
 
@@ -107,6 +115,14 @@ fn mib(b: u64) -> String {
 pub struct StatusFile {
     path: PathBuf,
     name: String,
+    /// The configuration file and the cache, for the app: on Windows only
+    /// administrators can read the configuration.
+    config: PathBuf,
+    cache_path: PathBuf,
+    /// The NAS volume (no secrets), so that the app can tell which volumes
+    /// are in use here.
+    nas_serial: Option<String>,
+    nas_target: Option<String>,
     state: State,
     since: SystemTime,
     /// Written back bytes over time (for the rate over the last 10 s), and
@@ -126,6 +142,13 @@ impl StatusFile {
         let mut s = StatusFile {
             path: cfg.status_path.clone(),
             name: cfg.name.clone(),
+            config: std::path::absolute(&cfg.file).unwrap_or_else(|_| cfg.file.clone()),
+            cache_path: std::path::absolute(&cfg.cache_path).unwrap_or_else(|_| cfg.cache_path.clone()),
+            nas_serial: match &cfg.nas {
+                NasSource::Serial(s) => Some(s.clone()),
+                NasSource::Path { .. } => None,
+            },
+            nas_target: cfg.nas_login.as_ref().map(|l| l.target.clone()),
             state: State::Starting,
             since: SystemTime::now(),
             wb: VecDeque::new(),
@@ -222,6 +245,14 @@ impl StatusFile {
         kv("version", env!("CARGO_PKG_VERSION"));
         kv("updated", &fmt_time(now));
         kv("updated_unix", &unix(now).to_string());
+        kv("config", &self.config.to_string_lossy());
+        kv("cache_path", &self.cache_path.to_string_lossy());
+        if let Some(serial) = &self.nas_serial {
+            kv("nas_serial", serial);
+        }
+        if let Some(target) = &self.nas_target {
+            kv("nas_target", target);
+        }
         if let Some(l) = link {
             let nas = match l.state {
                 LinkState::Up => "up".to_string(),
@@ -233,6 +264,12 @@ impl StatusFile {
         }
         kv("drive", &self.drive);
         if let Some(st) = stats {
+            let (size, filled) = (st.index.slots * LINE_SIZE, st.index.used * LINE_SIZE);
+            if size > 0 {
+                kv("cache", &format!("{}, {:.1}% filled", fmt_size(size), filled as f64 * 100.0 / size as f64));
+            }
+            kv("cache_size_bytes", &size.to_string());
+            kv("cache_filled_bytes", &filled.to_string());
             let log = &st.log;
             if log.size > 0 {
                 kv(
@@ -256,6 +293,7 @@ impl StatusFile {
                 _ => 0.0,
             };
             kv("writeback", &format!("{}/s over the last 10 s, {} in all", mib(rate as u64), mib(st.wb_bytes)));
+            kv("writeback_per_second_bytes", &(rate as u64).to_string());
             kv("written_back_bytes", &st.wb_bytes.to_string());
             let (read, hit) = match (self.reads.front(), self.reads.back()) {
                 (Some(a), Some(b)) => (b.1 - a.1, b.2 - a.2),
@@ -273,6 +311,8 @@ impl StatusFile {
             } else {
                 kv("reads", "none in the last minute");
             }
+            kv("reads_last_minute_bytes", &read.to_string());
+            kv("reads_from_ssd_last_minute_bytes", &hit.to_string());
             if self.state == State::Detaching {
                 kv("detach_left", &mib(log.used));
                 kv("detach_left_bytes", &log.used.to_string());
@@ -297,10 +337,25 @@ impl StatusFile {
 }
 
 /// Writes `path` through a temporary file, so readers never see half of it.
+/// On Windows the file gets its own permissions: SYSTEM, Administrators and
+/// its owner may change it, and every signed-in user may read it.
 fn replace_file(path: &Path, text: &str) -> std::io::Result<()> {
     let mut tmp = path.as_os_str().to_owned();
     tmp.push(".tmp");
     let tmp = PathBuf::from(tmp);
+    #[cfg(windows)]
+    {
+        use std::io::Write as _;
+        // A new file takes the permissions it is created with; one left by
+        // a crash would keep its own.
+        match std::fs::remove_file(&tmp) {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e),
+            _ => {}
+        }
+        let mut f = nasdisk_engine::win::create_readable_file(&tmp)?;
+        f.write_all(text.as_bytes())?;
+    }
+    #[cfg(not(windows))]
     std::fs::write(&tmp, text)?;
     // A reader can hold the file open for a moment (Windows refuses the
     // rename then).
@@ -351,7 +406,26 @@ pub fn age(st: &BTreeMap<String, String>) -> Option<u64> {
 
 /// `nasdisk status`: prints the status file, and says whether it is fresh.
 pub fn status(args: &[String]) -> Result<(), String> {
-    let cfg = parse_args(args, |_, _| Ok(false))?;
+    let mut as_json = false;
+    let cfg = parse_args(args, |a, _| {
+        as_json |= a == "--json";
+        Ok(a == "--json")
+    })?;
+    if as_json {
+        let (st, error) = match read_status(&cfg.status_path) {
+            Ok(st) => (Some(st), None),
+            Err(e) => (None, Some(e)),
+        };
+        let out = obj()
+            .add("name", cfg.name.as_str())
+            .add("config", cfg.file.as_path())
+            .add("status_path", cfg.status_path.as_path())
+            .add("status", st.as_ref().map(json::status_object))
+            .add("status_error", error)
+            .add("status_age_seconds", st.as_ref().and_then(age));
+        print!("{}", out.pretty());
+        return Ok(());
+    }
     #[cfg(windows)]
     if let Some(s) = crate::service::describe(&cfg) {
         println!("service = {s}");

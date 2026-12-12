@@ -3,7 +3,7 @@
 mod common;
 
 use common::*;
-use iscsi_initiator::{CommandError, Disk, LoginError, ScsiError, Sense, Session};
+use iscsi_initiator::{discover, CommandError, Disk, LoginError, ScsiError, Sense, Session};
 use std::io;
 use std::net::TcpListener;
 use std::sync::atomic::Ordering::SeqCst;
@@ -267,4 +267,36 @@ fn a_dropped_session_can_log_out() {
         thread::sleep(Duration::from_millis(5));
     }
     assert_eq!(target.connections(), 0);
+}
+
+#[test]
+fn discovery_names_the_target() {
+    let (port, _t, _dev) = start_target(512, 64 << 20);
+    // With CHAP, as a NAS that asks for it everywhere; and without, which
+    // this target allows for discovery.
+    for chap in [true, false] {
+        let mut o = options(port);
+        if !chap {
+            o.chap = None;
+        }
+        let found = discover(&o).unwrap();
+        assert_eq!(found.len(), 1, "{found:?}");
+        assert_eq!(found[0].name, IQN);
+        assert_eq!(found[0].addresses, [format!("127.0.0.1:{port}")]);
+    }
+    // The session ended with a logout: a normal login still works.
+    let s = Session::login(&options(port)).unwrap();
+    assert_eq!(s.negotiated().auth, "CHAP");
+}
+
+#[test]
+fn discovery_with_a_wrong_secret_is_refused() {
+    let (port, _t, _dev) = start_target(512, 64 << 20);
+    let mut o = options(port);
+    o.chap = Some((USER.into(), b"not-the-secret-01".to_vec()));
+    // Offered CHAP, this target chooses it for discovery too.
+    match discover(&o) {
+        Err(LoginError::Refused { class: 2, detail: 1 }) => {}
+        other => panic!("{other:?}"),
+    }
 }
