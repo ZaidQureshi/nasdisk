@@ -22,6 +22,10 @@
 #             longer than systemd waits for a device by default (90 s), as
 #             at a boot without the NAS: both wait, and the drive mounts
 #             once the NAS answers
+#   low memory  with swap off and all but about 1 GiB of memory held by
+#             another program, 768 MiB are written to the drive and synced:
+#             the kernel writes its dirty pages through serve while it is
+#             short of memory, and nothing hangs
 #   detach    nasdisk detach writes everything back and the unit ends
 #             cleanly; uninstall removes everything
 #
@@ -32,6 +36,7 @@ BIN=$(readlink -f "${1:-target/release/nasdisk}")
 OUT=$(mkdir -p "${2:-svc-e2e-results}" && readlink -f "${2:-svc-e2e-results}")
 WATCHDOG_TEST=${WATCHDOG_TEST:-yes}
 LATE_NAS_SECS=${LATE_NAS_SECS:-100}
+STRESS_TEST=${STRESS_TEST:-yes}
 NAME=e2esvc
 CONF=/etc/nasdisk/$NAME.conf
 STATE=/var/lib/nasdisk-e2e
@@ -132,6 +137,7 @@ copy_during() {
 
 cleanup() {
   [ -n "${HOLDER:-}" ] && kill "$HOLDER" 2> /dev/null
+  [ -n "${HOG:-}" ] && kill "$HOG" 2> /dev/null && swapon -a 2> /dev/null
   [ -n "$NAS_BLOCKED" ] && nas_rule -D
   if [ -f "/etc/systemd/system/$UNIT" ]; then
     systemctl stop "$MOUNT_UNIT" 2> /dev/null || umount -l "$MNT" 2> /dev/null
@@ -286,8 +292,8 @@ else
   result FAIL "shutdown in use" "unit $(systemctl is-active "$UNIT")"
 fi
 kill "$HOLDER" 2> /dev/null
+wait "$HOLDER" 2> /dev/null
 HOLDER=
-wait 2> /dev/null
 systemctl stop "$MOUNT_UNIT" 2> /dev/null || umount -l "$MNT"
 # The service alone first, so that the file system is checked before it
 # is mounted again.
@@ -327,6 +333,51 @@ else
   result FAIL "late NAS mount" "mount $(systemctl is-active "$MOUNT_UNIT"), unit $(systemctl is-active "$UNIT")"
 fi
 check "late NAS verify" "c reads back intact" verify "$MNT/c"
+
+# low memory: the kernel must write its dirty pages to the drive through
+# serve while it is short of memory itself. Swap off, so that the memory
+# held stays held.
+if [ "$STRESS_TEST" = yes ]; then
+  rm -rf "$MNT/a" "$MNT/b"
+  swapoff -a
+  hog_mib=$(($(awk '/MemAvailable/ { print int($2 / 1024) }' /proc/meminfo) - 1024))
+  python3 -c "
+import mmap, sys, time
+n = $hog_mib << 20
+m = mmap.mmap(-1, n)
+for i in range(0, n, 4096):
+    m[i] = 1
+print('held', flush=True)
+time.sleep(1200)
+" > "$OUT/hog.log" 2>&1 &
+  HOG=$!
+  old=$(main_pid)
+  t=$(date '+%Y-%m-%d %H:%M:%S')
+  if wait_for 180 grep -q held "$OUT/hog.log"; then
+    log "$hog_mib MiB held; $(awk '/MemAvailable/ { print int($2 / 1024) }' /proc/meminfo) MiB still available"
+    t0=$(date +%s)
+    if timeout -k 5 600 sh -c "head -c $((768 << 20)) /dev/urandom | tee '$MNT/stress.bin' | sha256sum > '$OUT/stress.sha' && sync -f '$MNT/stress.bin'"; then
+      result PASS "low memory" "768 MiB written and synced in $(($(date +%s) - t0)) s with $hog_mib MiB held and swap off"
+    else
+      result FAIL "low memory" "the write or sync failed or took over 600 s"
+    fi
+  else
+    result FAIL "low memory" "the memory hog did not start: $(tail -n 2 "$OUT/hog.log" | tr '\n' ' ')"
+  fi
+  kill "$HOG" 2> /dev/null
+  wait "$HOG" 2> /dev/null
+  HOG=
+  swapon -a
+  if [ "$(main_pid)" = "$old" ] && ! journal_has "$t" "Main process exited" &&
+    ! dmesg | grep -qE "blocked for more than|Out of memory: Killed process [0-9]+ \(nasdisk\)"; then
+    result PASS "low memory serve" "serve $old kept running; no hung task, no OOM kill of serve"
+  else
+    result FAIL "low memory serve" "serve $old -> $(main_pid); $(dmesg | grep -E 'blocked for more than|Out of memory' | tail -n 2 | tr '\n' ' ')"
+  fi
+  remount
+  check "low memory verify" "the 768 MiB read back intact" sh -c "[ \"\$(sha256sum < '$MNT/stress.bin')\" = \"\$(cat '$OUT/stress.sha')\" ]"
+  rm -f "$MNT/stress.bin"
+fi
 
 # detach, then uninstall.
 systemctl stop "$MOUNT_UNIT"
