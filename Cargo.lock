@@ -3,6 +3,13 @@
 version = 3
 
 [[package]]
+name = "iscsi-initiator"
+version = "0.1.0"
+dependencies = [
+ "iscsi-target",
+]
+
+[[package]]
 name = "iscsi-target"
 version = "0.1.0"
 
