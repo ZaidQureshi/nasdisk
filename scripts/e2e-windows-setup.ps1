@@ -374,6 +374,16 @@ try {
         $c
     }
 
+    # A settings folder that is there already, holding the status file of a
+    # drive that an older nasdisk serves: it gets the folder's permissions,
+    # which let everyone read it. Setting up another drive must keep it so.
+    $older = Join-Path $ProgramData 'e2e-older.status'
+    $olderFolder = -not (Test-Path $ProgramData)
+    if ($olderFolder) {
+        New-Item -ItemType Directory -Path $ProgramData -Force | Out-Null
+        'state = serving' | Set-Content -Path $older
+    }
+
     # A step that fails is undone: a wrong CHAP secret fails at the login.
     $r = Invoke-Nasdisk 'setup-wrong-secret' @('setup') (Request (With @{ nas_chap_secret = 'WrongSecret123' }))
     $left = @($Conf, (Join-Path $ProgramData 'e2e-nas-chap.txt')) | Where-Object { Test-Path $_ }
@@ -400,6 +410,12 @@ try {
     Result ((Get-Service MSiSCSI).StartType -eq 'Automatic') 'the iSCSI Initiator service starts at boot' (Get-Service MSiSCSI).StartType
     $acl = (Get-Acl (Join-Path $ProgramData 'e2e-nas-chap.txt')).Access | ForEach-Object { $_.IdentityReference.Value }
     Result (-not ($acl -match 'Users|Everyone|Authenticated')) 'the NAS secret file is for administrators only' ($acl -join ', ')
+    if ($olderFolder) {
+        $acl = (Get-Acl $older).Access | ForEach-Object { "$($_.IdentityReference.Value):$($_.FileSystemRights)" }
+        Result ([bool]($acl -match '^BUILTIN\\Users:.*Read')) "an older drive's status file stays readable for everyone" ($acl -join ', ')
+    } else {
+        Write-Host "skipped: $ProgramData was there before this test, so the older-drive check does not apply"
+    }
 
     # Files on it survive an unmount and a mount (what the app's buttons do).
     $data = [byte[]]::new(48MB)
@@ -581,6 +597,7 @@ try {
         ForEach-Object { Disconnect-IscsiTarget -SessionIdentifier $_.SessionIdentifier -Confirm:$false -ErrorAction SilentlyContinue }
     if ($nas) { Stop-Process -Id $nas.Id -Force -ErrorAction SilentlyContinue }
     if (Test-Path $UninstallKey) { & $Exe app-uninstall 2>&1 | Write-Host }
+    Remove-Item (Join-Path $ProgramData 'e2e-older.status') -ErrorAction SilentlyContinue
     Copy-Item (Join-Path $ProgramData '*.log') $Out -ErrorAction SilentlyContinue
 }
 

@@ -47,6 +47,15 @@ impl DriveInfo {
             .and_then(|s| s.nas_serial.as_deref())
             .or_else(|| self.status.as_ref().and_then(|s| s.nas_serial.as_deref()))
     }
+
+    /// The NAS target's iSCSI name, from the configuration or the status
+    /// file.
+    pub fn nas_target(&self) -> Option<&str> {
+        self.settings
+            .as_ref()
+            .and_then(|s| s.nas_target.as_deref())
+            .or_else(|| self.status.as_ref().and_then(|s| s.nas_target.as_deref()))
+    }
 }
 
 /// The configuration's settings, when it could be read.

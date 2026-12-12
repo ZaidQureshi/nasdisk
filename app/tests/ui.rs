@@ -483,7 +483,8 @@ impl Unzipped {
                 is_installed: false,
                 version: Some(version.into()),
                 installed_version: installed_version.map(Into::into),
-                app_installed: installed_version.is_some(),
+                same_nasdisk: installed_version == Some(version),
+                same_app: installed_version == Some(version),
             },
             install_fails: false,
             opened: Arc::new(AtomicBool::new(false)),
@@ -602,8 +603,34 @@ fn the_same_version_installed_opens_from_the_start_menu() {
     let mut h = harness_with(Arc::new(Unzipped::new(Some("0.2.0"), "0.2.0")), Theme::Light);
     h.run();
     assert!(has(&h, "nasdisk is installed on this PC"));
-    assert!(has(&h, "The installed one is the same version, and opens from the Start menu."));
+    assert!(has(&h, "The installed one is the same, and opens from the Start menu."));
     assert!(h.query_by_label("Install nasdisk").is_none());
+}
+
+#[test]
+fn the_same_version_built_differently_is_replaced() {
+    // A test build of the version that is installed, with no app there yet.
+    let mut backend = Unzipped::new(Some("0.2.0"), "0.2.0");
+    (backend.state.same_nasdisk, backend.state.same_app) = (false, false);
+    let mut h = harness_with(Arc::new(backend), Theme::Light);
+    h.run();
+    assert!(has(&h, "nasdisk 0.2.0 is there now, built differently: Install replaces it with this copy's."));
+    assert!(has(
+        &h,
+        "Drives that are mounted keep running nasdisk 0.2.0 until they are unmounted or Windows restarts."
+    ));
+    assert!(h.query_by_label("Install nasdisk").is_some());
+}
+
+#[test]
+fn the_same_nasdisk_installed_gets_the_app_beside_it() {
+    let mut backend = Unzipped::new(Some("0.2.0"), "0.2.0");
+    backend.state.same_app = false;
+    let mut h = harness_with(Arc::new(backend), Theme::Light);
+    h.run();
+    assert!(has(&h, "nasdisk 0.2.0 is there already: Install puts this app beside it."));
+    assert!(!has(&h, "keep running"));
+    assert!(h.query_by_label("Install nasdisk").is_some());
 }
 
 #[test]

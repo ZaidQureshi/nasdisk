@@ -154,19 +154,22 @@ pub fn drive_view(d: &DriveInfo, now: u64) -> DriveView {
         })
     });
 
-    let cache_size = st.and_then(|s| s.cache_size).or(d.settings.as_ref().and_then(|s| s.cache_size_bytes));
+    // The cache's size as it was set up (the file, write log included);
+    // the status file counts only what it can hold besides the write log.
+    let holds = st.and_then(|s| s.cache_size);
+    let cache_size = d.settings.as_ref().and_then(|s| s.cache_size_bytes).or(holds);
     let cache_path = st.and_then(|s| s.cache_path.clone()).or(d.settings.as_ref().and_then(|s| s.cache_path.clone()));
     let cache = match (cache_size, cache_path) {
         (Some(size), Some(path)) if size > 0 => {
             let place = format!("Cache on {}, {}", cache_place(&path), self::size(size));
             // A drive still running an older nasdisk (until it restarts
             // after an upgrade) does not say how full its cache is.
-            Some(match st.and_then(|s| s.cache_filled) {
-                Some(filled) => Bar {
-                    fraction: Some(filled as f32 / size as f32),
-                    text: format!("{place}: {}% filled", percent(filled, size)),
+            Some(match (st.and_then(|s| s.cache_filled), holds) {
+                (Some(filled), Some(holds)) if holds > 0 => Bar {
+                    fraction: Some(filled as f32 / holds as f32),
+                    text: format!("{place}: {}% filled", percent(filled, holds)),
                 },
-                None => Bar { fraction: None, text: place },
+                _ => Bar { fraction: None, text: place },
             })
         }
         _ => None,
@@ -312,6 +315,19 @@ mod tests {
         assert_eq!(v.nas, None);
         assert_eq!(v.reads, None);
         assert!(v.notes[0].contains("has not reported"));
+    }
+
+    #[test]
+    fn the_cache_is_as_big_as_it_was_set_up() {
+        // 11 GiB with a write log of 1 GiB: the status file says it holds
+        // 10 GiB besides the log, half of it filled.
+        let mut d = serving(100);
+        let st = d.status.as_mut().unwrap();
+        (st.cache_size, st.cache_filled) = (Some(10 << 30), Some(5 << 30));
+        d.settings =
+            Some(Settings { cache_size_bytes: Some(11 << 30), log_size_bytes: Some(1 << 30), ..Settings::default() });
+        let v = drive_view(&d, 101);
+        assert_eq!(v.cache, Some(Bar { fraction: Some(0.5), text: "Cache on C:, 11 GiB: 50% filled".into() }));
     }
 
     #[test]

@@ -59,6 +59,9 @@ pub(crate) fn initiator_name() -> String {
 /// Why a login failed, in the words of someone setting a drive up.
 fn login_problem(o: &LoginOptions, e: &LoginError) -> String {
     match e {
+        LoginError::Refused { class: 2, detail: 1 } if o.chap.is_none() => {
+            "the NAS asks for a CHAP user name and secret: enter the ones set on the NAS target".into()
+        }
         LoginError::Refused { class: 2, detail: 1 } => {
             "the NAS refused the CHAP user name and secret (check them against the NAS target's CHAP settings)".into()
         }
@@ -365,6 +368,18 @@ mod tests {
         o.chap = Some(("tester".into(), b"wrong-secret-0001".to_vec()));
         let e = find(&o).err().unwrap();
         assert!(e.contains("refused the CHAP user name and secret"), "{e}");
+    }
+
+    #[test]
+    fn a_missing_secret_is_explained() {
+        let port = serve(Arc::new(RamDisk::new(8 << 20, 512, 3)), "iqn.2026-12.local.nasdisk:find", "X");
+        let mut o = options(port);
+        o.chap = None;
+        let why = match find(&o) {
+            Err(e) => e,
+            Ok(f) => format!("{:?}", f[0].volume),
+        };
+        assert!(why.contains("the NAS asks for a CHAP user name and secret"), "{why}");
     }
 
     #[test]

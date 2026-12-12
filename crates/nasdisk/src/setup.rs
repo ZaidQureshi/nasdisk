@@ -676,8 +676,15 @@ pub(crate) mod imp {
     }
 
     /// Makes a folder that only SYSTEM and administrators can use, as
-    /// docs/install.md has it.
+    /// docs/install.md has it. A folder that is there already keeps its
+    /// permissions: it may hold drives set up before, whose status files an
+    /// older nasdisk writes with the folder's permissions, for everyone to
+    /// read. What needs protecting has permissions of its own: secrets and
+    /// caches are for administrators only whatever their folder allows.
     fn private_dir(dir: &Path) -> Result<(), String> {
+        if dir.is_dir() {
+            return Ok(());
+        }
         std::fs::create_dir_all(dir).map_err(|e| format!("cannot create {}: {e}", dir.display()))?;
         let icacls = system_program("icacls.exe");
         let rules = ["/inheritance:r", "/grant:r", "*S-1-5-18:(OI)(CI)F", "*S-1-5-32-544:(OI)(CI)F"].map(OsStr::new);
@@ -896,7 +903,7 @@ pub(crate) mod imp {
             crate::admin::image_format(&c(&["--yes-destroy-data", "--label", &r.label]))?;
         }
 
-        step(&format!("Creating a {} cache on {}", fmt_size(r.cache_size), disk.root));
+        step(&format!("Creating the cache: {} on {}", fmt_size(r.cache_size), disk.root));
         done.push(Undo::File(cache_path.clone()));
         crate::admin::cache_create(&c(&[]))?;
         done.push(Undo::File(loop_secret.clone()));

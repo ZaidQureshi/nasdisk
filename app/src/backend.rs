@@ -120,8 +120,10 @@ pub struct Install {
     pub version: Option<String>,
     /// The version of the nasdisk there now, if there is one.
     pub installed_version: Option<String>,
-    /// The app is there too.
-    pub app_installed: bool,
+    /// The nasdisk there now is the one beside this copy, byte for byte.
+    pub same_nasdisk: bool,
+    /// The app there now is this copy, byte for byte.
+    pub same_app: bool,
 }
 
 /// Where facts come from and changes go.
@@ -329,6 +331,16 @@ fn same_folder(a: &Path, b: &Path) -> bool {
     }
 }
 
+/// Two files hold the same bytes (false when either cannot be read).
+fn same_contents(a: &Path, b: &Path) -> bool {
+    match (std::fs::metadata(a), std::fs::metadata(b)) {
+        (Ok(x), Ok(y)) if x.len() == y.len() => {
+            matches!((std::fs::read(a), std::fs::read(b)), (Ok(x), Ok(y)) if x == y)
+        }
+        _ => false,
+    }
+}
+
 /// A nasdisk program's version, from `nasdisk --version`.
 fn version_of(program: &Path) -> Option<String> {
     if !program.is_file() {
@@ -464,13 +476,15 @@ impl Backend for System {
         let is_installed = same_folder(&here, &folder);
         let version = version_of(&self.nasdisk);
         let installed_version = if is_installed { version.clone() } else { version_of(&folder.join("nasdisk.exe")) };
+        let app = std::env::current_exe().ok()?;
         Some(Install {
             here: here.display().to_string(),
             folder: folder.display().to_string(),
             is_installed,
             version,
             installed_version,
-            app_installed: folder.join("nasdisk-app.exe").is_file(),
+            same_nasdisk: is_installed || same_contents(&self.nasdisk, &folder.join("nasdisk.exe")),
+            same_app: is_installed || same_contents(&app, &folder.join("nasdisk-app.exe")),
         })
     }
 

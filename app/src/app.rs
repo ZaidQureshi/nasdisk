@@ -156,6 +156,8 @@ struct Wizard {
     erase_ok: bool,
     cache_disk: Option<usize>,
     cache_gib: u64,
+    /// The volume `cache_gib` was first chosen for.
+    cache_sized_for: Option<usize>,
     fast_writes: bool,
     name: String,
     mount_at: String,
@@ -179,6 +181,7 @@ impl Default for Wizard {
             erase_ok: false,
             cache_disk: None,
             cache_gib: 0,
+            cache_sized_for: None,
             fast_writes: true,
             name: String::new(),
             mount_at: String::new(),
@@ -366,13 +369,8 @@ impl App {
                     w.finding = false;
                     match r {
                         Ok(mut v) => {
-                            // Volumes a drive here already uses.
-                            for x in v.iter_mut().filter(|x| !x.serial.is_empty()) {
-                                x.in_use_by = self
-                                    .drives
-                                    .iter()
-                                    .find(|d| d.nas_serial().is_some_and(|s| s.eq_ignore_ascii_case(&x.serial)))
-                                    .map(|d| d.name.clone());
+                            for x in v.iter_mut() {
+                                x.in_use_by = used_by(&self.drives, x);
                             }
                             w.error = None;
                             w.volume = v.iter().position(|x| x.usable() && x.contents == Contents::Blank);
@@ -910,10 +908,9 @@ impl App {
                  another computer.",
             );
             ui.add_space(4.0);
-            let st = d.status.as_ref();
-            let cache = match (st.and_then(|s| s.cache_size), st.and_then(|s| s.cache_path.as_deref())) {
-                (Some(size), Some(path)) => format!(" ({} on {})", view::size(size), view::cache_place(path)),
-                _ => String::new(),
+            let cache = match cache_now(d) {
+                Some(c) => format!(" ({} on {})", view::size(c.size), view::cache_place(&c.path)),
+                None => String::new(),
             };
             ui.add_enabled(
                 !r.running,
@@ -1149,7 +1146,7 @@ impl App {
             return;
         }
         let c = &self.installing;
-        let same_installed = i.app_installed && i.version.is_some() && i.installed_version == i.version;
+        let same_installed = i.same_nasdisk && i.same_app;
         let (mut install, mut open, mut hide) = (false, false, false);
         card(ui, theme, |ui| {
             if let Some(done) = &c.done {
@@ -1162,7 +1159,7 @@ impl App {
             } else if same_installed && c.error.is_none() && !c.running {
                 ui.label(RichText::new("nasdisk is installed on this PC").family(theme::semibold()).size(16.0));
                 ui.label(format!(
-                    "This copy runs from {}. The installed one is the same version, and opens from the Start menu.",
+                    "This copy runs from {}. The installed one is the same, and opens from the Start menu.",
                     i.here
                 ));
             } else {
@@ -1173,22 +1170,25 @@ impl App {
                     i.here, i.folder
                 ));
                 if let Some(old) = &i.installed_version {
-                    let text = match &i.version {
-                        Some(new) if new == old => {
-                            format!("nasdisk {old} is there already: Install adds the app beside it.")
+                    let mut text = match &i.version {
+                        _ if i.same_nasdisk => {
+                            format!("nasdisk {old} is there already: Install puts this app beside it.")
                         }
-                        Some(new) => {
-                            let mut t = format!("nasdisk {old} is there now: Install replaces it with nasdisk {new}.");
-                            if self.drives.iter().any(|d| d.service_state != "stopped") {
-                                t += &format!(
-                                    " Drives that are mounted keep running nasdisk {old} until they are unmounted or \
-                                     Windows restarts."
-                                );
-                            }
-                            t
+                        Some(new) if new != old => {
+                            format!("nasdisk {old} is there now: Install replaces it with nasdisk {new}.")
                         }
-                        None => format!("nasdisk {old} is there now: Install replaces it with this copy's."),
+                        // The same version built from other code (a test
+                        // build), or one that does not say.
+                        _ => format!(
+                            "nasdisk {old} is there now, built differently: Install replaces it with this copy's."
+                        ),
                     };
+                    if !i.same_nasdisk && self.drives.iter().any(|d| d.service_state != "stopped") {
+                        text += &format!(
+                            " Drives that are mounted keep running nasdisk {old} until they are unmounted or Windows \
+                             restarts."
+                        );
+                    }
                     ui.label(text);
                 }
                 steps(ui, theme, &self.progress, c.running, c.error.is_some());
@@ -1428,10 +1428,10 @@ impl App {
         match next_back(ui, theme, ok, true) {
             Some(true) => {
                 if let Some(v) = chosen {
-                    w.name = v.short_name().to_ascii_lowercase();
+                    w.name = suggested_name(v);
                     w.label = match &v.contents {
                         Contents::Nasdisk(l) => l.clone(),
-                        _ => capitalized(v.short_name()),
+                        _ => capitalized(&w.name),
                     };
                 }
                 w.step = 2;
@@ -1463,10 +1463,20 @@ impl App {
             }
             Some(Ok(d)) => d.clone(),
         };
+        // The volume's size, where the NAS told it: a cache need not be
+        // bigger than what holds all of it.
+        let volume_size = match &w.volumes {
+            Some(Ok(v)) => w.volume.and_then(|i| v.get(i)).map(|v| v.size).filter(|&s| s > 0),
+            _ => None,
+        };
+        let whole = volume_size.map(|s| whole_volume_cache_gib(s, w.fast_writes));
         if w.cache_disk.is_none() {
             w.cache_disk = disks.iter().position(|d| d.unsuitable.is_none() && d.kind == "ssd");
+        }
+        if w.cache_sized_for != w.volume {
             if let Some(d) = w.cache_disk.and_then(|i| disks.get(i)) {
-                w.cache_gib = default_cache_gib(d);
+                w.cache_gib = default_cache_gib(d, whole);
+                w.cache_sized_for = w.volume;
             }
         }
         ui.label(RichText::new("Where the cache lives").family(theme::semibold()));
@@ -1475,7 +1485,7 @@ impl App {
             let label = local_disk_label(d);
             if ui.add_enabled(ok, egui::RadioButton::new(w.cache_disk == Some(i), label)).clicked() {
                 w.cache_disk = Some(i);
-                w.cache_gib = default_cache_gib(d);
+                w.cache_gib = default_cache_gib(d, whole);
             }
         }
         let chosen = w.cache_disk.and_then(|i| disks.get(i)).cloned();
@@ -1484,14 +1494,16 @@ impl App {
             ui.add_space(8.0);
             let heading = ui.label(RichText::new("Cache size").family(theme::semibold()));
             if max >= MIN_CACHE_GIB {
+                let max = whole.map_or(max, |whole| max.min(whole.max(MIN_CACHE_GIB)));
                 w.cache_gib = w.cache_gib.clamp(MIN_CACHE_GIB, max);
                 ui.add(Slider::new(&mut w.cache_gib, MIN_CACHE_GIB..=max).suffix(" GiB").logarithmic(true))
                     .labelled_by(heading.id);
                 let left = d.free_bytes.saturating_sub(w.cache_gib * GIB);
-                ui.label(
-                    RichText::new(format!("Leaves {} free on {}.", view::size(left), view::short_place(&d.root)))
-                        .color(theme::weak(theme)),
-                );
+                let mut text = format!("Leaves {} free on {}.", view::size(left), view::short_place(&d.root));
+                if whole.is_some_and(|whole| w.cache_gib >= whole) {
+                    text += " Big enough to hold all of the volume.";
+                }
+                ui.label(RichText::new(text).color(theme::weak(theme)));
             } else {
                 ui.colored_label(theme::danger(theme), "Too little free space here for a cache.");
             }
@@ -1664,6 +1676,17 @@ impl App {
     }
 }
 
+/// The drive here that already uses a NAS volume: the one with its serial
+/// number, or, where the NAS showed no serial (it asks for a sign-in), the
+/// one with its target's name.
+fn used_by(drives: &[DriveInfo], v: &NasVolume) -> Option<String> {
+    let uses = |d: &&DriveInfo| match (v.serial.as_str(), d.nas_serial()) {
+        ("", _) | (_, None) => d.nas_target() == Some(v.target.as_str()),
+        (serial, Some(s)) => s.eq_ignore_ascii_case(serial),
+    };
+    drives.iter().find(uses).map(|d| d.name.clone())
+}
+
 /// The smallest cache the steps offer.
 const MIN_CACHE_GIB: u64 = 8;
 
@@ -1674,9 +1697,38 @@ fn max_cache_gib(d: &LocalDisk) -> u64 {
 }
 
 /// A first guess at the cache's size: a third of the free space, at most
-/// 1 TiB.
-fn default_cache_gib(d: &LocalDisk) -> u64 {
-    (d.free_bytes / 3 / GIB).clamp(MIN_CACHE_GIB, 1024).min(max_cache_gib(d).max(MIN_CACHE_GIB))
+/// 1 TiB, and no more than holds all of the volume (`whole` GiB, where
+/// known).
+fn default_cache_gib(d: &LocalDisk, whole: Option<u64>) -> u64 {
+    let gib = (d.free_bytes / 3 / GIB).clamp(MIN_CACHE_GIB, 1024).min(max_cache_gib(d).max(MIN_CACHE_GIB));
+    whole.map_or(gib, |whole| gib.min(whole.max(MIN_CACHE_GIB)))
+}
+
+/// The cache that holds all of a volume of `size` bytes, in GiB: room for
+/// all of it, the two maps of that room (a 8192nd each, see
+/// nasdisk_engine::format; counted twice to be safe), a few MiB of headers,
+/// and the write log that fast writes give a cache of that size.
+fn whole_volume_cache_gib(size: u64, fast: bool) -> u64 {
+    let mut gib = 0;
+    loop {
+        let log = if fast { write_log_size(gib * GIB) } else { 0 };
+        let need = (size + size / 2048 + log + (4 << 20)).div_ceil(GIB);
+        if need <= gib {
+            return gib;
+        }
+        gib = need;
+    }
+}
+
+/// The name a drive on a volume gets at first: the volume's name in lower
+/// case, without the "nasdisk-" its NAS target may start with (as
+/// scripts/setup-drive.ps1 names them).
+fn suggested_name(v: &NasVolume) -> String {
+    let name = v.short_name().to_ascii_lowercase();
+    match name.strip_prefix("nasdisk-") {
+        Some(rest) if !rest.is_empty() => rest.to_string(),
+        _ => name,
+    }
 }
 
 /// The write log for fast writes: a sixteenth of the cache, 1 to 64 GiB.
@@ -1998,5 +2050,61 @@ fn capitalized(s: &str) -> String {
     match c.next() {
         Some(f) => f.to_uppercase().chain(c).collect(),
         None => String::new(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::model::Settings;
+
+    fn volume(target: &str, size: u64, serial: &str) -> NasVolume {
+        NasVolume { target: target.into(), size, serial: serial.into(), contents: Contents::Blank, in_use_by: None }
+    }
+
+    fn drive(name: &str, target: &str, serial: Option<&str>) -> DriveInfo {
+        let settings =
+            Settings { nas_target: Some(target.into()), nas_serial: serial.map(Into::into), ..Settings::default() };
+        DriveInfo { name: name.into(), settings: Some(settings), ..DriveInfo::default() }
+    }
+
+    #[test]
+    fn a_volume_is_used_by_the_drive_with_its_serial_or_target() {
+        let games = "iqn.2005-10.org.freenas.ctl:nasdisk-games";
+        let drives = [drive("games", games, Some("093D9290AD13C59")), drive("other", "iqn.x:other", None)];
+        assert_eq!(used_by(&drives, &volume(games, 1 << 40, "093d9290ad13c59")), Some("games".into()));
+        // The NAS showed no serial (it asks for a sign-in): the name tells.
+        assert_eq!(used_by(&drives, &volume(games, 0, "")), Some("games".into()));
+        // A new volume behind the same name is not the drive's.
+        assert_eq!(used_by(&drives, &volume(games, 1 << 40, "1234")), None);
+        // A drive whose serial is not known: the name tells.
+        assert_eq!(used_by(&drives, &volume("iqn.x:other", 1 << 30, "77")), Some("other".into()));
+        assert_eq!(used_by(&drives, &volume("iqn.x:new", 1 << 30, "")), None);
+    }
+
+    #[test]
+    fn a_drive_is_named_after_its_volume() {
+        assert_eq!(suggested_name(&volume("iqn.2005-10.org.freenas.ctl:nasdisk-apptest", 0, "")), "apptest");
+        assert_eq!(suggested_name(&volume("iqn.2005-10.org.freenas.ctl:Games", 0, "")), "games");
+        assert_eq!(suggested_name(&volume("iqn.2005-10.org.freenas.ctl:nasdisk-", 0, "")), "nasdisk-");
+        assert_eq!(capitalized(&suggested_name(&volume("iqn.x:nasdisk-apptest", 0, ""))), "Apptest");
+    }
+
+    #[test]
+    fn the_cache_suggested_fits_the_volume() {
+        let c = LocalDisk { free_bytes: 633 * GIB, kind: "ssd".into(), ..LocalDisk::default() };
+        // A third of the free space, where the volume is bigger.
+        assert_eq!(default_cache_gib(&c, None), 211);
+        assert_eq!(default_cache_gib(&c, Some(whole_volume_cache_gib(8 << 40, true))), 211);
+        // 16 GiB: room for it and a 1 GiB write log for fast writes.
+        assert_eq!(whole_volume_cache_gib(16 * GIB, true), 18);
+        // 47 GiB: a 50 GiB cache gets a 3 GiB write log, so 51.
+        assert_eq!(whole_volume_cache_gib(47 * GIB, true), 51);
+        assert_eq!(whole_volume_cache_gib(16 * GIB, false), 17);
+        assert_eq!(default_cache_gib(&c, Some(18)), 18);
+        // Never under the smallest cache the steps offer.
+        assert_eq!(default_cache_gib(&c, Some(whole_volume_cache_gib(GIB, true))), MIN_CACHE_GIB);
+        // 8 TiB: its maps take 4 GiB.
+        assert_eq!(whole_volume_cache_gib(8 << 40, false), 8192 + 4 + 1);
     }
 }
