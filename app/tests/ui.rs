@@ -312,6 +312,69 @@ fn resize_a_cache() {
 }
 
 #[test]
+fn resize_with_another_write_log() {
+    let mut h = harness();
+    h.run();
+    // scratch: 200 GiB on D:, with a write log of 8 GiB.
+    h.query_all_by_label("Manage").nth(1).unwrap().click();
+    h.run();
+    h.get_by_label("Resize the cache\u{2026}").click();
+    h.run();
+    assert!(has(&h, "8 GiB for writes waiting for the NAS, 192 GiB for cached reads."));
+    // Only the write log changes: that is a change too.
+    h.get_by_role_and_label(Role::Slider, "Write log").set_value_accesskit(24.0);
+    h.run();
+    assert!(has(&h, "200 GiB on D:, with a write log of 24 GiB"));
+    assert!(has(&h, "24 GiB for writes waiting for the NAS, 176 GiB for cached reads."));
+    assert!(!h.get_by_label("Resize the cache").accesskit_node().is_disabled());
+    h.get_by_label("Use 12 GiB (suggested)").click();
+    h.run();
+    assert!(has(&h, "200 GiB on D:, with a write log of 12 GiB"));
+    assert!(h.query_by_label("Use 12 GiB (suggested)").is_none());
+    h.get_by_label("Resize the cache").click();
+    h.run();
+    assert!(has(&h, "Done: the cache of scratch is now 200 GiB on D:"));
+}
+
+#[test]
+fn add_a_drive_with_a_bigger_write_log() {
+    let mut h = harness();
+    h.run();
+    h.get_by_label("Add a drive").click();
+    h.run();
+    let address = "NAS address (name or IP address)";
+    h.get_by_role_and_label(Role::TextInput, address).focus();
+    h.run();
+    h.get_by_role_and_label(Role::TextInput, address).type_text("nas.local");
+    h.run();
+    h.get_by_label("Find volumes").click();
+    h.run();
+    h.get_by_label_contains("media: 4 TiB, blank").click();
+    h.run();
+    h.get_by_label("Next").click();
+    h.run();
+    // 204 GiB on C:: a write log of 12 GiB is suggested, and follows the cache.
+    assert!(has(&h, "12 GiB for writes waiting for the NAS, 192 GiB for cached reads."));
+    h.get_by_role_and_label(Role::Slider, "Cache size").set_value_accesskit(512.0);
+    h.run();
+    assert!(has(&h, "32 GiB for writes waiting for the NAS, 480 GiB for cached reads."));
+    h.get_by_role_and_label(Role::Slider, "Write log").set_value_accesskit(100.0);
+    h.run();
+    assert!(has(&h, "100 GiB for writes waiting for the NAS, 412 GiB for cached reads."));
+    // Safest writes have no write log, and no slider for it.
+    h.get_by_label("Safest: every write waits for the NAS").click();
+    h.run();
+    assert!(h.query_by_label("Write log").is_none());
+    h.get_by_label("Fast: a write is done once the SSD has it (recommended)").click();
+    h.run();
+    h.get_by_label("Next").click();
+    h.run();
+    h.get_by_label("Next").click();
+    h.run();
+    assert!(has(&h, "Fast, with a write log of 100 GiB in the cache"));
+}
+
+#[test]
 fn a_resize_that_fails_says_why() {
     let mut h = harness_with(Arc::new(LoginFails(Demo::at(NOW, true))), Theme::Light);
     h.run();

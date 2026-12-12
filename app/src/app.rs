@@ -159,6 +159,7 @@ struct Wizard {
     /// The volume `cache_gib` was first chosen for.
     cache_sized_for: Option<usize>,
     fast_writes: bool,
+    log: LogSize,
     name: String,
     mount_at: String,
     label: String,
@@ -183,6 +184,7 @@ impl Default for Wizard {
             cache_gib: 0,
             cache_sized_for: None,
             fast_writes: true,
+            log: LogSize::Suggested,
             name: String::new(),
             mount_at: String::new(),
             label: String::new(),
@@ -213,6 +215,7 @@ struct Resizing {
     disk: Option<usize>,
     cache_gib: u64,
     fast_writes: bool,
+    log: LogSize,
     running: bool,
     error: Option<String>,
     /// Scrolled into view already.
@@ -881,6 +884,7 @@ impl App {
                     disk: None,
                     cache_gib: (c.size + GIB / 2) / GIB,
                     fast_writes: c.log > 0,
+                    log: LogSize::Current(c.log),
                     running: false,
                     error: None,
                     shown: false,
@@ -1022,12 +1026,15 @@ impl App {
                         if ui.add_enabled(!r.running, RadioButton::new(r.fast_writes, fast)).clicked() {
                             r.fast_writes = true;
                         }
+                        let size = r.cache_gib * GIB;
+                        if r.fast_writes {
+                            write_log_control(ui, theme, !r.running, size, &mut r.log);
+                        }
                         let safest = "Safest: every write waits for the NAS";
                         if ui.add_enabled(!r.running, RadioButton::new(!r.fast_writes, safest)).clicked() {
                             r.fast_writes = false;
                         }
-                        let size = r.cache_gib * GIB;
-                        let log = new_write_log(r.fast_writes, now.log, size);
+                        let log = if r.fast_writes { r.log.bytes(size) } else { 0 };
                         let moved = r.disk != here;
                         ui.add_space(6.0);
                         egui::Grid::new("resize").num_columns(2).spacing([16.0, 6.0]).show(ui, |ui| {
@@ -1469,7 +1476,8 @@ impl App {
             Some(Ok(v)) => w.volume.and_then(|i| v.get(i)).map(|v| v.size).filter(|&s| s > 0),
             _ => None,
         };
-        let whole = volume_size.map(|s| whole_volume_cache_gib(s, w.fast_writes));
+        let (fast, log) = (w.fast_writes, w.log);
+        let whole = volume_size.map(|s| whole_volume_cache_gib(s, |cache| if fast { log.bytes(cache) } else { 0 }));
         if w.cache_disk.is_none() {
             w.cache_disk = disks.iter().position(|d| d.unsuitable.is_none() && d.kind == "ssd");
         }
@@ -1511,6 +1519,9 @@ impl App {
             ui.label(RichText::new("Writes").family(theme::semibold()));
             if ui.radio(w.fast_writes, "Fast: a write is done once the SSD has it (recommended)").clicked() {
                 w.fast_writes = true;
+            }
+            if w.fast_writes && max >= MIN_CACHE_GIB {
+                write_log_control(ui, theme, true, w.cache_gib * GIB, &mut w.log);
             }
             if ui.radio(!w.fast_writes, "Safest: every write waits for the NAS").clicked() {
                 w.fast_writes = false;
@@ -1602,7 +1613,7 @@ impl App {
             volume,
             cache_root: disk.root,
             cache_size,
-            write_log: if w.fast_writes { write_log_size(cache_size) } else { 0 },
+            write_log: if w.fast_writes { w.log.bytes(cache_size) } else { 0 },
             mount_at: w.mount_at.trim().to_string(),
             label: w.label.trim().to_string(),
             at_startup: w.at_startup,
@@ -1707,11 +1718,11 @@ fn default_cache_gib(d: &LocalDisk, whole: Option<u64>) -> u64 {
 /// The cache that holds all of a volume of `size` bytes, in GiB: room for
 /// all of it, the two maps of that room (a 8192nd each, see
 /// nasdisk_engine::format; counted twice to be safe), a few MiB of headers,
-/// and the write log that fast writes give a cache of that size.
-fn whole_volume_cache_gib(size: u64, fast: bool) -> u64 {
+/// and the write log `log_for` gives a cache of a size (in bytes).
+fn whole_volume_cache_gib(size: u64, log_for: impl Fn(u64) -> u64) -> u64 {
     let mut gib = 0;
     loop {
-        let log = if fast { write_log_size(gib * GIB) } else { 0 };
+        let log = log_for(gib * GIB);
         let need = (size + size / 2048 + log + (4 << 20)).div_ceil(GIB);
         if need <= gib {
             return gib;
@@ -1736,15 +1747,72 @@ pub fn write_log_size(cache: u64) -> u64 {
     (cache / 16 / GIB).clamp(1, 64) * GIB
 }
 
-/// The write log a new cache of `cache` gets: none for the safest writes;
-/// for fast writes the one it has (`now`, 0 for none), unless that would
-/// take more than an eighth of the new cache.
-pub fn new_write_log(fast: bool, now: u64, cache: u64) -> u64 {
-    match fast {
-        false => 0,
-        true if now > 0 && now <= cache / 8 => now,
-        true => write_log_size(cache),
+/// The smallest write log nasdisk setup takes.
+const MIN_LOG: u64 = 64 << 20;
+
+/// The biggest write log a cache of `cache` bytes takes: half of it, in
+/// whole MiB (as nasdisk setup checks).
+fn max_log(cache: u64) -> u64 {
+    (cache / 2) >> 20 << 20
+}
+
+/// The write log's size in a cache's settings, for fast writes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LogSize {
+    /// The suggested size: a sixteenth of the cache, 1 to 64 GiB.
+    Suggested,
+    /// The drive's write log as it is (bytes; 0 for none), kept while it
+    /// takes at most an eighth of the cache, else the suggested size.
+    Current(u64),
+    /// A size chosen with the slider, in bytes.
+    Chosen(u64),
+}
+
+impl LogSize {
+    /// The write log a cache of `cache` bytes gets.
+    pub fn bytes(self, cache: u64) -> u64 {
+        match self {
+            LogSize::Current(now) if now > 0 && now <= cache / 8 => now,
+            LogSize::Suggested | LogSize::Current(_) => write_log_size(cache),
+            LogSize::Chosen(b) => b.clamp(MIN_LOG, max_log(cache).max(MIN_LOG)),
+        }
     }
+}
+
+/// The write log's slider, under Fast: whole GiB, from 1 GiB to half of the
+/// cache, with what it leaves for cached reads.
+fn write_log_control(ui: &mut Ui, theme: Theme, enabled: bool, cache: u64, log: &mut LogSize) {
+    let now = log.bytes(cache);
+    let suggested = write_log_size(cache);
+    let max = (max_log(cache) / GIB).max(1);
+    ui.indent("write-log", |ui| {
+        ui.horizontal(|ui| {
+            let label = ui.label("Write log");
+            let mut gib = ((now + GIB / 2) / GIB).clamp(1, max);
+            let slider = Slider::new(&mut gib, 1..=max).suffix(" GiB").logarithmic(true);
+            let r = ui.add_enabled(enabled, slider).labelled_by(label.id).on_hover_text(
+                "Writes wait here until the NAS has them. Once it is full, writes go at the NAS's speed.",
+            );
+            if r.changed() {
+                *log = LogSize::Chosen(gib * GIB);
+            }
+            if now != suggested {
+                let text = format!("Use {} (suggested)", view::size(suggested));
+                if ui.add_enabled(enabled, Button::new(text)).clicked() {
+                    *log = LogSize::Suggested;
+                }
+            }
+        });
+        let now = log.bytes(cache);
+        ui.label(
+            RichText::new(format!(
+                "{} for writes waiting for the NAS, {} for cached reads.",
+                view::size(now),
+                view::size(cache.saturating_sub(now))
+            ))
+            .color(theme::weak(theme)),
+        );
+    });
 }
 
 /// A drive's cache as it is.
@@ -2095,16 +2163,36 @@ mod tests {
         let c = LocalDisk { free_bytes: 633 * GIB, kind: "ssd".into(), ..LocalDisk::default() };
         // A third of the free space, where the volume is bigger.
         assert_eq!(default_cache_gib(&c, None), 211);
-        assert_eq!(default_cache_gib(&c, Some(whole_volume_cache_gib(8 << 40, true))), 211);
+        let fast = |cache| write_log_size(cache);
+        assert_eq!(default_cache_gib(&c, Some(whole_volume_cache_gib(8 << 40, fast))), 211);
         // 16 GiB: room for it and a 1 GiB write log for fast writes.
-        assert_eq!(whole_volume_cache_gib(16 * GIB, true), 18);
+        assert_eq!(whole_volume_cache_gib(16 * GIB, fast), 18);
         // 47 GiB: a 50 GiB cache gets a 3 GiB write log, so 51.
-        assert_eq!(whole_volume_cache_gib(47 * GIB, true), 51);
-        assert_eq!(whole_volume_cache_gib(16 * GIB, false), 17);
+        assert_eq!(whole_volume_cache_gib(47 * GIB, fast), 51);
+        assert_eq!(whole_volume_cache_gib(16 * GIB, |_| 0), 17);
+        // A write log of 8 GiB chosen: 16 + 8, and a GiB for the maps.
+        assert_eq!(whole_volume_cache_gib(16 * GIB, |cache| LogSize::Chosen(8 * GIB).bytes(cache)), 25);
         assert_eq!(default_cache_gib(&c, Some(18)), 18);
         // Never under the smallest cache the steps offer.
-        assert_eq!(default_cache_gib(&c, Some(whole_volume_cache_gib(GIB, true))), MIN_CACHE_GIB);
+        assert_eq!(default_cache_gib(&c, Some(whole_volume_cache_gib(GIB, fast))), MIN_CACHE_GIB);
         // 8 TiB: its maps take 4 GiB.
-        assert_eq!(whole_volume_cache_gib(8 << 40, false), 8192 + 4 + 1);
+        assert_eq!(whole_volume_cache_gib(8 << 40, |_| 0), 8192 + 4 + 1);
+    }
+
+    #[test]
+    fn the_write_log_size() {
+        // Suggested: a sixteenth of the cache, 1 to 64 GiB.
+        assert_eq!(LogSize::Suggested.bytes(8 * GIB), GIB);
+        assert_eq!(LogSize::Suggested.bytes(512 * GIB), 32 * GIB);
+        assert_eq!(LogSize::Suggested.bytes(4096 * GIB), 64 * GIB);
+        // The drive's own, while it takes at most an eighth of the cache.
+        assert_eq!(LogSize::Current(8 * GIB).bytes(200 * GIB), 8 * GIB);
+        assert_eq!(LogSize::Current(8 * GIB).bytes(32 * GIB), 2 * GIB);
+        assert_eq!(LogSize::Current(0).bytes(200 * GIB), 12 * GIB);
+        // Chosen: at most half of the cache, at least 64 MiB.
+        assert_eq!(LogSize::Chosen(100 * GIB).bytes(1024 * GIB), 100 * GIB);
+        assert_eq!(LogSize::Chosen(100 * GIB).bytes(150 * GIB), 75 * GIB);
+        assert_eq!(LogSize::Chosen(1).bytes(150 * GIB), MIN_LOG);
+        assert_eq!(max_log(GIB + 3), 512 << 20);
     }
 }
