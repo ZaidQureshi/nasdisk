@@ -1,8 +1,9 @@
 //! The drive as Windows sees it (Windows only): logging the initiator in to
-//! our own target and keeping its disk online, logging it out politely
-//! (refused, with the program named, while something holds the drive), and
-//! at shutdown flushing and dismounting its volumes before logging out.
-//! Also the NAS login the service makes when Windows has none.
+//! our own target, with as many connections as `iscsi_connections` asks
+//! for, and keeping its disk online, logging it out politely (refused,
+//! with the program named, while something holds the drive), and at
+//! shutdown flushing and dismounting its volumes before logging out. Also
+//! the NAS login the service makes when Windows has none.
 
 use crate::config::{read_chap_secret, Config, NasLogin};
 use crate::serve::Cx;
@@ -23,7 +24,19 @@ pub(crate) struct Drive {
     next_try: Option<Instant>,
     last_error: String,
     disk_warned: bool,
+    /// Connections the session should have (`iscsi_connections`).
+    connections: u32,
+    /// Connections it had at the last check.
+    have: u32,
+    /// When to check the connections next.
+    next_check: Option<Instant>,
+    /// The last failure to add a connection, logged once.
+    add_error: String,
 }
+
+/// How often the connections of a session of several are counted, and the
+/// missing ones added.
+const CONNECTION_CHECK: Duration = Duration::from_secs(10);
 
 impl Drive {
     pub(crate) fn new(cfg: &Config) -> Result<Drive, String> {
@@ -42,13 +55,21 @@ impl Drive {
             next_try: None,
             last_error: String::new(),
             disk_warned: false,
+            connections: cfg.iscsi_connections,
+            have: 0,
+            next_check: None,
+            add_error: String::new(),
         })
     }
 
     pub(crate) fn describe(&self) -> String {
+        let conns = match self.connections {
+            1 => String::new(),
+            n => format!(" ({} of {n} connections)", self.have),
+        };
         match (self.session, self.disk) {
-            (Some(_), Some(d)) => format!("logged in, disk {d}"),
-            (Some(_), None) => "logged in, waiting for its disk".into(),
+            (Some(_), Some(d)) => format!("logged in{conns}, disk {d}"),
+            (Some(_), None) => format!("logged in{conns}, waiting for its disk"),
             (None, _) if !self.last_error.is_empty() => format!("not logged in ({})", self.last_error),
             (None, _) => "not logged in".into(),
         }
@@ -109,10 +130,62 @@ impl Drive {
         self.next_try = None;
         self.last_error.clear();
         self.disk_warned = false;
+        self.have = 0;
+        self.next_check = None;
     }
 
-    /// Retries a failed login; finds the drive's disk and makes sure it is
-    /// online and writable.
+    /// With `iscsi_connections` above 1, adds the session's missing
+    /// connections: after the login, and whenever a check finds fewer (the
+    /// initiator makes only the first when it logs in again after the
+    /// session was lost, as when the service restarts).
+    fn keep_connections(&mut self) {
+        let Some(id) = self.session else { return };
+        if self.connections <= 1 || self.next_check.is_some_and(|t| Instant::now() < t) {
+            return;
+        }
+        self.next_check = Some(Instant::now() + CONNECTION_CHECK);
+        let have = match win::iscsi_sessions() {
+            Ok(v) => match v.into_iter().find(|s| s.id == id) {
+                Some(s) => s.connections,
+                None => return,
+            },
+            Err(e) => {
+                warn!("cannot list the initiator's sessions: {e}");
+                return;
+            }
+        };
+        self.have = have;
+        // None while the initiator reconnects: it makes the first again.
+        if have == 0 || have >= self.connections {
+            return;
+        }
+        let chap = self.chap.as_ref().map(|(u, s)| (u.as_str(), s.as_slice()));
+        let mut added = 0;
+        for _ in have..self.connections {
+            match win::add_connection(&id, &self.address, self.port, chap) {
+                Ok(()) => added += 1,
+                Err(e) => {
+                    let e = e.to_string();
+                    if e != self.add_error {
+                        warn!(
+                            "cannot add a connection to the drive's session (trying again every {} s): {e}",
+                            CONNECTION_CHECK.as_secs()
+                        );
+                    }
+                    self.add_error = e;
+                    break;
+                }
+            }
+        }
+        if added > 0 {
+            self.have += added;
+            self.add_error.clear();
+            info!("added {added} connection(s) to the drive's session: {} of {}", self.have, self.connections);
+        }
+    }
+
+    /// Retries a failed login; keeps the session's connections; finds the
+    /// drive's disk and makes sure it is online and writable.
     pub(crate) fn tick(&mut self, cx: &Cx) {
         if self.session.is_none() {
             if self.next_try.is_some_and(|t| Instant::now() >= t) {
@@ -120,6 +193,7 @@ impl Drive {
             }
             return;
         }
+        self.keep_connections();
         if self.disk.is_some() {
             return;
         }

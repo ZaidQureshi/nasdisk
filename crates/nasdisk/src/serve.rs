@@ -412,6 +412,7 @@ impl Served {
                 tc.send_buffer = cfg.tcp_send_buffer;
                 tc.coalesce = (cfg.tcp_coalesce_us > 0).then(|| Duration::from_micros(cfg.tcp_coalesce_us.into()));
                 tc.send_chunk = cfg.tcp_send_chunk;
+                tc.prefs.max_connections = cfg.iscsi_connections;
                 let target = Target::new(tc, Arc::new(EngineDevice(engine.clone())));
                 let listener = bind(cfg.listen)?;
                 info!(

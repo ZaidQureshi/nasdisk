@@ -3,11 +3,11 @@
 //!
 //! nasdisk listens on 127.0.0.1 so that the Windows inbox iSCSI initiator can
 //! mount a disk whose blocks come from user mode, with no third-party kernel
-//! driver. The target supports what that initiator and Linux use: one
-//! connection per session, ErrorRecoveryLevel 0, no digests, immediate and
-//! unsolicited data, and the SCSI commands in [`scsi`]. With
-//! [`params::Prefs::max_connections`] above 1, initiators may add
-//! connections to a session, as an experiment (see [`Joinable`]).
+//! driver. The target supports what that initiator and Linux use:
+//! ErrorRecoveryLevel 0, no digests, immediate and unsolicited data, and the
+//! SCSI commands in [`scsi`]. Sessions have one connection unless
+//! [`params::Prefs::max_connections`] allows more (several connections per
+//! session, MC/S: see the `session` module).
 
 pub mod logging;
 
@@ -22,6 +22,7 @@ pub mod peer;
 pub mod random;
 pub mod scsi;
 mod sendq;
+mod session;
 pub mod text;
 pub mod wire;
 
@@ -158,24 +159,9 @@ pub struct Target {
     next_conn: AtomicU64,
     /// Each open connection's TCP statistics at the last report.
     tcp_last: Mutex<HashMap<u64, wire::TcpInfo>>,
-    /// Normal sessions that more connections may join, by TSIH.
-    pub(crate) sessions: Mutex<HashMap<u16, Joinable>>,
-}
-
-/// A normal session that negotiated MaxConnections above 1, while its
-/// leading connection is open. A connection that joins it serves the same
-/// disk with the session's parameters, but keeps its own command window and
-/// StatSN, so commands, their data and their status stay on the connection
-/// that carried them. Task management sees only that connection's tasks.
-/// Good enough to see how an initiator spreads its commands; not the full
-/// multiple-connection session of RFC 7143.
-#[derive(Clone, Debug)]
-pub(crate) struct Joinable {
-    pub initiator: String,
-    pub isid: [u8; 6],
-    pub params: params::Params,
-    /// Connections in the session now, the leading one included.
-    pub connections: u32,
+    /// Sessions that may have several connections, by TSIH, while they have
+    /// any.
+    pub(crate) sessions: Mutex<HashMap<u16, Arc<session::Session>>>,
 }
 
 impl Target {
@@ -250,16 +236,13 @@ impl Target {
         self.conns.lock().unwrap_or_else(|e| e.into_inner()).len()
     }
 
-    /// Ends a connection's part in a session that several connections may
-    /// share: the leading connection closes the session to new ones; an
-    /// added connection frees its place.
-    pub(crate) fn leave_session(&self, tsih: u16, leading: bool) {
-        let mut sessions = self.sessions.lock().unwrap_or_else(|e| e.into_inner());
-        if leading {
-            sessions.remove(&tsih);
-        } else if let Some(s) = sessions.get_mut(&tsih) {
-            s.connections = s.connections.saturating_sub(1);
-        }
+    /// For each session that may have several connections, its TSIH and
+    /// how many connections it has.
+    pub fn session_connections(&self) -> Vec<(u16, usize)> {
+        let sessions = self.sessions.lock().unwrap_or_else(|e| e.into_inner());
+        let mut out: Vec<(u16, usize)> = sessions.values().map(|s| (s.tsih, s.connections())).collect();
+        out.sort_unstable();
+        out
     }
 
     /// A new nonzero target session identifying handle.

@@ -529,6 +529,46 @@ impl Initiator {
         r.bhs[2]
     }
 
+    /// Sends a logout request (immediate) with `reason` for connection
+    /// `cid`; returns the logout response's code.
+    fn logout(&mut self, reason: u8, cid: u16) -> u8 {
+        let itt = self.itt();
+        let mut b = [0u8; 48];
+        b[0] = 0x40 | 0x06;
+        b[1] = 0x80 | reason;
+        put32(&mut b, 16, itt);
+        b[20..22].copy_from_slice(&cid.to_be_bytes());
+        put32(&mut b, 24, self.cmd_sn);
+        put32(&mut b, 28, self.exp_stat_sn);
+        self.send(&b, &[]);
+        let r = self.recv().unwrap();
+        assert_eq!(r.opcode(), 0x26, "logout response");
+        assert_eq!(r.itt(), itt);
+        r.bhs[2]
+    }
+
+    /// Waits for the target to close the connection, failing on any PDU.
+    fn assert_closed(&mut self) {
+        match self.recv() {
+            Err(e) => assert!(
+                matches!(
+                    e.kind(),
+                    io::ErrorKind::UnexpectedEof | io::ErrorKind::ConnectionReset | io::ErrorKind::ConnectionAborted
+                ),
+                "expected the target to close the connection: {e:?}"
+            ),
+            Ok(p) => panic!("expected the target to close the connection, got opcode {:#04x}", p.opcode()),
+        }
+    }
+
+    /// Asserts that nothing arrives for a while.
+    fn assert_quiet(&mut self) {
+        self.s.set_read_timeout(Some(Duration::from_millis(300))).unwrap();
+        let e = self.recv().err().expect("nothing should arrive");
+        assert!(matches!(e.kind(), io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut), "{:?}", e);
+        self.s.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+    }
+
     /// ABORT TASK for `rtt`, sent as an immediate request.
     fn abort_task(&mut self, rtt: u32, ref_cmd_sn: u32) -> u8 {
         let itt = self.send_tmf(1, rtt, ref_cmd_sn);
@@ -599,6 +639,27 @@ fn tsih_of(r: &Pdu) -> u16 {
     u16::from_be_bytes([r.bhs[14], r.bhs[15]])
 }
 
+/// A session of `n` connections (CIDs 0, 1, ...) on a target that allows
+/// `max` per session. The added connections number their tasks apart from
+/// the first one's; the caller keeps their CmdSNs in step.
+fn mcs_session(addr: SocketAddr, n: usize, keys: &[(&str, &str)]) -> (u16, Vec<Initiator>) {
+    let mut first_keys = vec![("MaxConnections", "8")];
+    first_keys.extend_from_slice(keys);
+    let (first, r, _) = Initiator::login_conn(addr, &first_keys, 0, 0, 7);
+    assert_eq!(r.bhs[36], 0, "the session's login (detail {})", r.bhs[37]);
+    let tsih = tsih_of(&r);
+    let mut conns = vec![first];
+    for cid in 1..n {
+        let cmd_sn = conns[0].cmd_sn;
+        let (mut c, r, _) = Initiator::login_conn(addr, keys, tsih, cid as u16, cmd_sn);
+        assert_eq!((r.bhs[36], r.bhs[37]), (0, 0), "connection {cid}'s login");
+        assert_eq!(tsih_of(&r), tsih);
+        c.next_itt = 1000 * cid as u32;
+        conns.push(c);
+    }
+    (tsih, conns)
+}
+
 #[test]
 fn added_connections_join_the_session_up_to_max_connections() {
     let addr = start_target_with(|cfg| cfg.prefs.max_connections = 2);
@@ -617,6 +678,8 @@ fn added_connections_join_the_session_up_to_max_connections() {
     assert_eq!((r.bhs[36], r.bhs[37]), (0, 0), "the added connection's login");
     assert_eq!(r.bhs[1] & 0x83, 0x83);
     assert_eq!(tsih_of(&r), tsih);
+    assert_eq!(r.u32_at(28), first.cmd_sn, "the session's ExpCmdSN");
+    second.next_itt = 1000;
     assert_eq!(second.read10(8, 4), data);
     first.cmd_sn = second.cmd_sn;
     assert_eq!(first.read10(8, 4), data);
@@ -625,19 +688,249 @@ fn added_connections_join_the_session_up_to_max_connections() {
     let (_, r, _) = Initiator::login_conn(addr, &[], tsih, 2, first.cmd_sn);
     assert_eq!((r.bhs[36], r.bhs[37]), (2, 6), "too many connections");
 
-    // A closed connection frees its place.
-    drop(second);
+    // A connection that logs out frees its place; the session goes on.
+    second.cmd_sn = first.cmd_sn;
+    assert_eq!(second.logout(1, 1), 0);
+    second.assert_closed();
     let deadline = Instant::now() + Duration::from_secs(5);
-    loop {
-        let (_, r, _) = Initiator::login_conn(addr, &[], tsih, 3, first.cmd_sn);
+    let mut third = loop {
+        let (c, r, _) = Initiator::login_conn(addr, &[], tsih, 3, first.cmd_sn);
         if r.bhs[36] == 0 {
-            break;
+            break c;
+        }
+        assert_eq!((r.bhs[36], r.bhs[37]), (2, 6));
+        assert!(Instant::now() < deadline, "the logged out connection still counts");
+        std::thread::sleep(Duration::from_millis(20));
+    };
+    third.next_itt = 2000;
+    assert_eq!(third.test_unit_ready(), 0);
+    first.cmd_sn = third.cmd_sn;
+    assert_eq!(first.test_unit_ready(), 0);
+}
+
+#[test]
+fn commands_on_several_connections_share_one_command_window() {
+    let addr = start_target_with(|cfg| cfg.prefs.max_connections = 2);
+    let (_, mut c) = mcs_session(addr, 2, &[]);
+    let n = c[0].cmd_sn;
+    let tur = [0x00, 0, 0, 0, 0, 0];
+    let itt = c[0].command(&tur, 0x80, 0, &[]);
+    let r = c[0].recv().unwrap();
+    assert_eq!((r.itt(), r.u32_at(28)), (itt, n + 1), "ExpCmdSN");
+    // CmdSN n + 2 overtakes n + 1, which is still on its way on the other
+    // connection: ExpCmdSN waits for it.
+    c[1].cmd_sn = n + 2;
+    let itt = c[1].command(&tur, 0x80, 0, &[]);
+    let r = c[1].recv().unwrap();
+    assert_eq!((r.itt(), r.bhs[3], r.u32_at(28)), (itt, 0, n + 1));
+    c[0].cmd_sn = n + 1;
+    let itt = c[0].command(&tur, 0x80, 0, &[]);
+    let r = c[0].recv().unwrap();
+    assert_eq!((r.itt(), r.u32_at(28)), (itt, n + 3), "past the gap and the command that filled it");
+    // A CmdSN the session has seen, on either connection, is a duplicate.
+    for conn in c.iter_mut() {
+        conn.cmd_sn = n + 2;
+        conn.command(&tur, 0x80, 0, &[]);
+        conn.assert_quiet();
+    }
+    c[1].cmd_sn = n + 3;
+    assert_eq!(c[1].test_unit_ready(), 0);
+}
+
+#[test]
+fn task_management_reaches_the_other_connections() {
+    let disk = HeldDisk::new();
+    let addr = start_target_on_with(disk.clone(), |cfg| cfg.prefs.max_connections = 2);
+    let (_, mut c) = mcs_session(addr, 2, &[("InitialR2T", "Yes"), ("ImmediateData", "No")]);
+    let read_cdb = [0x28, 0, 0, 0, 0, 0, 0, 0, 8, 0];
+    let len = (8 * BS) as u32;
+
+    // LOGICAL UNIT RESET on one connection while a read of the other waits
+    // for the disk: answered once the read has ended, which gets no
+    // response.
+    disk.hold(true);
+    c[1].command(&read_cdb, 0x80 | 0x40, len, &[]);
+    disk.wait_held(1);
+    c[0].cmd_sn = c[1].cmd_sn;
+    let tmf = c[0].send_tmf(5, 0, 0);
+    assert_eq!(c[0].test_unit_ready(), 0, "the connection reads on meanwhile");
+    disk.hold(false);
+    assert_eq!(c[0].tmf_response(tmf), 0);
+    c[1].cmd_sn = c[0].cmd_sn;
+    assert_eq!(c[1].test_unit_ready(), 0, "no response for the aborted read");
+
+    // ABORT TASK for a write of the other connection that waits for its
+    // data: done at once; the data that comes later is dropped.
+    let write_sn = c[1].cmd_sn;
+    let write = c[1].command(&write10_cdb(30, 8), 0x80 | 0x20, len, &[]);
+    let r2t = c[1].recv().unwrap();
+    assert_eq!(r2t.opcode(), 0x31);
+    c[0].cmd_sn = c[1].cmd_sn;
+    assert_eq!(c[0].abort_task(write, write_sn), 0);
+    c[1].data_out(write, r2t.u32_at(20), 0, 0, &pattern(8 * BS, 1), true);
+    assert_eq!(c[1].test_unit_ready(), 0);
+    c[0].cmd_sn = c[1].cmd_sn;
+    assert_eq!(c[0].read10(30, 8), vec![0u8; 8 * BS], "nothing written");
+
+    // ABORT TASK for a command still on its way on the other connection:
+    // counted as received, and ignored when it comes.
+    let late_sn = c[0].cmd_sn;
+    c[0].cmd_sn = late_sn + 1;
+    assert_eq!(c[0].abort_task(4242, late_sn), 0);
+    c[1].cmd_sn = late_sn;
+    c[1].command(&write10_cdb(40, 8), 0x80 | 0x20, len, &[]);
+    assert_eq!(c[1].test_unit_ready(), 0, "the late write got no R2T and no response");
+    assert_eq!(c[1].read10(40, 8), vec![0u8; 8 * BS]);
+
+    // A command that finished does not exist any more.
+    let tur_sn = c[1].cmd_sn;
+    let tur = c[1].command(&[0x00, 0, 0, 0, 0, 0], 0x80, 0, &[]);
+    assert_eq!(c[1].response(tur).0, 0);
+    c[0].cmd_sn = c[1].cmd_sn;
+    assert_eq!(c[0].abort_task(tur, tur_sn), 1);
+}
+
+#[test]
+fn a_reset_waits_for_the_commands_sent_before_it_and_aborts_them() {
+    let addr = start_target_with(|cfg| cfg.prefs.max_connections = 2);
+    let (_, mut c) = mcs_session(addr, 2, &[("InitialR2T", "No"), ("ImmediateData", "Yes")]);
+    // CmdSN n goes out on connection 1 before the reset on connection 0,
+    // but arrives after it.
+    let n = c[0].cmd_sn;
+    c[0].cmd_sn = n + 1;
+    let tmf = c[0].send_tmf(5, 0, 0);
+    // A command sent after the reset is not affected.
+    assert_eq!(c[0].test_unit_ready(), 0);
+    c[0].assert_quiet();
+    let data = pattern(8 * BS, 4);
+    c[1].cmd_sn = n;
+    c[1].command(&write10_cdb(50, 8), 0x80 | 0x20, data.len() as u32, &data);
+    assert_eq!(c[0].tmf_response(tmf), 0, "answered once command n has arrived");
+    c[1].cmd_sn = n + 2;
+    assert_eq!(c[1].test_unit_ready(), 0, "no response for the aborted write");
+    assert_eq!(c[1].read10(50, 8), vec![0u8; 8 * BS], "nothing written");
+}
+
+#[test]
+fn target_cold_reset_ends_the_session() {
+    let addr = start_target_with(|cfg| cfg.prefs.max_connections = 2);
+    let (tsih, mut c) = mcs_session(addr, 2, &[]);
+    // Answered without waiting for command n, sent before it on the other
+    // connection but not arrived: the session ends, so it never will.
+    let n = c[0].cmd_sn;
+    c[0].cmd_sn = n + 1;
+    let tmf = c[0].send_tmf(7, 0, 0);
+    assert_eq!(c[0].tmf_response(tmf), 0);
+    c[0].assert_closed();
+    c[1].assert_closed();
+    let (_, r, _) = Initiator::login_conn(addr, &[], tsih, 1, c[0].cmd_sn);
+    assert_eq!((r.bhs[36], r.bhs[37]), (2, 0x0a));
+}
+
+#[test]
+fn logout_closes_the_named_connection_or_the_whole_session() {
+    let addr = start_target_with(|cfg| cfg.prefs.max_connections = 3);
+    let (tsih, mut c) = mcs_session(addr, 3, &[]);
+    // Connection 1 logged out from connection 0, which stays.
+    assert_eq!(c[0].logout(1, 1), 0);
+    c[1].assert_closed();
+    assert_eq!(c[0].logout(1, 9), 1, "CID not found");
+    assert_eq!(c[0].test_unit_ready(), 0);
+    c[2].cmd_sn = c[0].cmd_sn;
+    assert_eq!(c[2].test_unit_ready(), 0);
+    // Closing the session closes every connection.
+    c[0].cmd_sn = c[2].cmd_sn;
+    assert_eq!(c[0].logout(0, 0), 0);
+    c[0].assert_closed();
+    c[2].assert_closed();
+    let (_, r, _) = Initiator::login_conn(addr, &[], tsih, 1, c[0].cmd_sn);
+    assert_eq!((r.bhs[36], r.bhs[37]), (2, 0x0a), "the session is gone");
+}
+
+#[test]
+fn a_connection_that_fails_ends_its_session() {
+    let disk = HeldDisk::new();
+    let addr = start_target_on_with(disk.clone(), |cfg| cfg.prefs.max_connections = 2);
+    let (tsih, mut c) = mcs_session(addr, 2, &[]);
+    // The dropped connection had a read waiting for the disk.
+    disk.hold(true);
+    c[1].command(&[0x28, 0, 0, 0, 0, 0, 0, 0, 8, 0], 0x80 | 0x40, (8 * BS) as u32, &[]);
+    disk.wait_held(1);
+    let cmd_sn = c[1].cmd_sn;
+    drop(c.pop());
+    c[0].assert_closed();
+    let (_, r, _) = Initiator::login_conn(addr, &[], tsih, 1, cmd_sn);
+    assert_eq!((r.bhs[36], r.bhs[37]), (2, 0x0a), "the session has ended");
+    // A new session waits a little for the old one's read before it starts.
+    let t0 = Instant::now();
+    let release = {
+        let disk = disk.clone();
+        std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(300));
+            disk.hold(false);
+        })
+    };
+    let mut fresh = Initiator::login(addr, &[]);
+    assert!(t0.elapsed() >= Duration::from_millis(250), "the new session did not wait: {:?}", t0.elapsed());
+    release.join().unwrap();
+    assert_eq!(fresh.test_unit_ready(), 0);
+}
+
+#[test]
+fn a_connection_cut_inside_a_request_ends_its_session() {
+    let addr = start_target_with(|cfg| cfg.prefs.max_connections = 2);
+    let (_, mut c) = mcs_session(addr, 2, &[]);
+    // Half a header, then the end: a request was lost with it.
+    c[1].s.write_all(&[0x01; 20]).unwrap();
+    drop(c.pop());
+    c[0].assert_closed();
+}
+
+#[test]
+fn an_idle_connection_that_closes_leaves_the_session_going() {
+    let addr = start_target_with(|cfg| cfg.prefs.max_connections = 2);
+    let (tsih, mut c) = mcs_session(addr, 2, &[]);
+    assert_eq!(c[1].test_unit_ready(), 0);
+    c[0].cmd_sn = c[1].cmd_sn;
+    drop(c.pop());
+    // Its place frees up, and the session goes on.
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let mut again = loop {
+        let (a, r, _) = Initiator::login_conn(addr, &[], tsih, 1, c[0].cmd_sn);
+        if r.bhs[36] == 0 {
+            break a;
         }
         assert_eq!((r.bhs[36], r.bhs[37]), (2, 6));
         assert!(Instant::now() < deadline, "the closed connection still counts");
         std::thread::sleep(Duration::from_millis(20));
-    }
-    assert_eq!(first.test_unit_ready(), 0);
+    };
+    again.next_itt = 3000;
+    assert_eq!(again.test_unit_ready(), 0);
+    c[0].cmd_sn = again.cmd_sn;
+    assert_eq!(c[0].test_unit_ready(), 0);
+}
+
+#[test]
+fn a_new_login_with_the_same_isid_replaces_the_session() {
+    let addr = start_target_with(|cfg| cfg.prefs.max_connections = 2);
+    let (_, mut c) = mcs_session(addr, 2, &[]);
+    let mut fresh = Initiator::login(addr, &[]);
+    c[0].assert_closed();
+    c[1].assert_closed();
+    assert_eq!(fresh.test_unit_ready(), 0);
+}
+
+#[test]
+fn a_connection_logging_in_again_with_its_cid_replaces_the_old_one() {
+    let addr = start_target_with(|cfg| cfg.prefs.max_connections = 2);
+    let (tsih, mut c) = mcs_session(addr, 2, &[]);
+    let (mut again, r, _) = Initiator::login_conn(addr, &[], tsih, 1, c[0].cmd_sn);
+    assert_eq!((r.bhs[36], r.bhs[37]), (0, 0));
+    c[1].assert_closed();
+    again.next_itt = 3000;
+    assert_eq!(again.test_unit_ready(), 0);
+    c[0].cmd_sn = again.cmd_sn;
+    assert_eq!(c[0].test_unit_ready(), 0, "the session goes on");
 }
 
 #[test]

@@ -13,9 +13,8 @@ pub struct Prefs {
     /// Largest data segment this target accepts (declared to the initiator).
     pub max_recv_data_segment_length: u32,
     /// The most connections a session may have (MaxConnections). Above 1,
-    /// an initiator may add connections to a session: each one serves the
-    /// session's disk with the session's parameters (an experiment: the
-    /// connections do not share a command window).
+    /// an initiator may add connections to a session, which share its
+    /// command window (several connections per session, MC/S).
     pub max_connections: u32,
 }
 

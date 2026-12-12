@@ -129,8 +129,10 @@ Windows, auto elsewhere; auto lets the system size it, or 64K to 64M),
 tcp_coalesce_us (100 on Windows, 0 elsewhere; up to 10000: wait that
 many microseconds for the responses of the commands running and send
 them together, as Windows' initiator stalls when responses arrive
-microseconds apart) and tcp_send_chunk (256K; 4K to 64M: the most one
-send call carries, in whole PDUs).
+microseconds apart), tcp_send_chunk (256K; 4K to 64M: the most one
+send call carries, in whole PDUs) and iscsi_connections (1; up to 8:
+connections per session, which the target allows and the Windows
+service opens for the drive).
 
 serve options:
   --login               Log the initiator in to the disk once it is
@@ -196,8 +198,7 @@ ram-target options (the connection uses serve's tcp_ defaults):
                         this often (Windows; default 0, never)
   --max-connections N   Connections a session may have, 1 to 16 (default 1).
                         Above 1, an initiator may add connections to a
-                        session; each serves the disk with the session's
-                        settings but its own command window (an experiment)
+                        session (MC/S), as with serve's iscsi_connections
   --chap-user NAME      With --chap-secret-file: logins need CHAP (by
                         default they need no authentication)
   --chap-secret-file F  The CHAP secret, as chap-create writes it

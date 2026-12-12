@@ -181,6 +181,24 @@ pub fn read_bhs<R: Read>(r: &mut R) -> io::Result<Bhs> {
     Ok(b)
 }
 
+/// Reads the next header, or returns `None` if the stream ended cleanly
+/// before it. A stream that ends inside the header is an error
+/// ([`io::ErrorKind::UnexpectedEof`]).
+pub fn next_bhs<R: Read>(r: &mut R) -> io::Result<Option<Bhs>> {
+    let mut b = Bhs::default();
+    let mut got = 0;
+    while got < b.0.len() {
+        match r.read(&mut b.0[got..]) {
+            Ok(0) if got == 0 => return Ok(None),
+            Ok(0) => return Err(io::Error::new(io::ErrorKind::UnexpectedEof, "stream ended inside a header")),
+            Ok(n) => got += n,
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(Some(b))
+}
+
 /// Reads and discards `len` bytes.
 pub fn skip<R: Read>(r: &mut R, mut len: usize) -> io::Result<()> {
     let mut tmp = [0u8; 4096];
@@ -299,6 +317,16 @@ mod tests {
         assert_eq!(decode_lun(0x0001_0000_0000_0000), Some(1));
         assert_eq!(decode_lun(0x4001_0000_0000_0000), Some(1));
         assert_eq!(decode_lun(0x0000_0000_0000_0001), None);
+    }
+
+    #[test]
+    fn next_bhs_tells_a_clean_end_from_a_cut_header() {
+        let mut empty = std::io::Cursor::new(Vec::new());
+        assert!(next_bhs(&mut empty).unwrap().is_none());
+        let mut cut = std::io::Cursor::new(vec![0u8; 20]);
+        assert_eq!(next_bhs(&mut cut).unwrap_err().kind(), std::io::ErrorKind::UnexpectedEof);
+        let mut whole = std::io::Cursor::new(Bhs::new(op::NOP_IN).0.to_vec());
+        assert_eq!(next_bhs(&mut whole).unwrap().unwrap().opcode(), op::NOP_IN);
     }
 
     #[test]

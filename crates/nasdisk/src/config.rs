@@ -150,6 +150,10 @@ pub struct Config {
     /// the time when a send carried megabytes, which made 1 MiB reads 3
     /// times slower.
     pub tcp_send_chunk: usize,
+    /// Connections per iSCSI session (MC/S): how many the target allows,
+    /// and on Windows how many the service opens for the drive. 1, the
+    /// default, keeps the one connection Windows makes.
+    pub iscsi_connections: u32,
 }
 
 fn yes_no(key: &str, v: &str) -> Result<bool, String> {
@@ -205,6 +209,7 @@ impl Config {
         let mut tcp_send_buffer = cfg!(windows).then_some(DEFAULT_SEND_BUFFER);
         let mut tcp_coalesce_us = if cfg!(windows) { DEFAULT_COALESCE_US } else { 0 };
         let mut tcp_send_chunk = 256usize << 10;
+        let mut iscsi_connections = 1u32;
 
         for (n, raw) in text.lines().enumerate() {
             let line = raw.split('#').next().unwrap_or("").trim();
@@ -321,6 +326,12 @@ impl Config {
                         Some(b as usize)
                     }
                 }
+                "iscsi_connections" => {
+                    iscsi_connections = number(k, v).map_err(at)?;
+                    if !(1..=8).contains(&iscsi_connections) {
+                        return Err(at("iscsi_connections must be 1 to 8".into()));
+                    }
+                }
                 _ => return Err(at(format!("unknown setting {k:?}"))),
             }
         }
@@ -402,6 +413,7 @@ impl Config {
             tcp_send_buffer,
             tcp_coalesce_us,
             tcp_send_chunk,
+            iscsi_connections,
         })
     }
 }
@@ -545,6 +557,11 @@ mod tests {
         assert!(parse(&format!("{base}tcp_send_buffer = 0")).unwrap_err().contains("64K"));
         assert!(parse(&format!("{base}tcp_send_buffer = 1G")).is_err());
         assert!(parse(&format!("{base}tcp_coalesce_us = 10001")).unwrap_err().contains("10000"));
+        assert_eq!(c.iscsi_connections, 1);
+        assert_eq!(parse(&format!("{base}iscsi_connections = 4")).unwrap().iscsi_connections, 4);
+        for bad in ["0", "9", "two"] {
+            assert!(parse(&format!("{base}iscsi_connections = {bad}")).is_err(), "{bad}");
+        }
         // The switches of the speed tests that did not help are gone.
         assert!(parse(&format!("{base}tcp_quick_ack = yes")).is_err());
         assert!(parse(&format!("{base}priority = high")).is_err());
