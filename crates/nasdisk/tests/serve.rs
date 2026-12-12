@@ -750,6 +750,9 @@ fn serve_logs_in_to_the_nas_itself() {
     nasdisk_ok(&["chap-create", "-c", c]);
     nasdisk_ok(&["cache-create", "-c", c]);
     nasdisk_ok(&["image-format", "-c", c, "--yes-destroy-data", "--label", "e2e"]);
+    // bench-nas reads the volume the way serve reaches it.
+    let bench = nasdisk_ok(&["bench-nas", "-c", c, "--seconds", "1", "--threads", "2", "--block", "64K"]);
+    assert!(bench.contains("2 streams of sequential 64.0 KiB reads") && bench.contains(" MiB/s, "), "{bench}");
     let secret = fs::read_to_string(env_dir.join("chap.txt")).unwrap().trim().as_bytes().to_vec();
     let login = || Initiator::login(addr, IQN, "nasdisk", &secret).expect("login failed");
     let start = |n: usize| Server::start(&conf, &env_dir.join(format!("serve-{n}.log")));

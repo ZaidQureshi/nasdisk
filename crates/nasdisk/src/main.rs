@@ -70,6 +70,8 @@ Commands:
                  it writes)
   bench-read     Time random reads from a file the way serve reads its
                  cache file (only reads)
+  bench-nas      Time sequential reads straight from the NAS volume, as
+                 serve reaches it (only reads; not while serve runs)
   read-tree      Time reading every file under a folder with several
                  threads, as a game loads its files (only reads)
 
@@ -180,6 +182,12 @@ bench-read FILE options:
   --aligned             Read into 4 KiB-aligned buffers (by default the
                         buffers are unaligned and copied, as in serve)
 
+bench-nas options:
+  --threads N           Sequential streams at once (default 4)
+  --block SIZE          Read size (default 1M)
+  --span SIZE           Read within the first SIZE of the disk (default all)
+  --seconds N           How long to read (default 10)
+
 read-tree FOLDER... options:
   --threads N           Files read at once (default 8)
   --block SIZE          Read size (default 1M)
@@ -229,6 +237,7 @@ fn main() -> ExitCode {
         Some("ram-target" | "spike-target") => ram_target(&args[1..]),
         Some("probe-flush") => probe::probe_flush(&args[1..]),
         Some("bench-read") => bench::bench_read(&args[1..]),
+        Some("bench-nas") => bench::bench_nas(&args[1..]),
         Some("read-tree") => readtree::read_tree(&args[1..]),
         Some("-V") | Some("--version") => {
             println!("nasdisk {}", env!("CARGO_PKG_VERSION"));
