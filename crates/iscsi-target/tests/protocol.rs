@@ -146,11 +146,127 @@ impl BlockDevice for HeldDisk {
     }
 }
 
-fn start_target_on(dev: Arc<dyn BlockDevice>) -> SocketAddr {
+/// A disk whose reads each wait until their first block is let go, so that
+/// a test can finish them in any order.
+struct GateDisk {
+    mem: MemDisk,
+    open: Mutex<std::collections::HashSet<u64>>,
+    opened: Condvar,
+    waiting: AtomicUsize,
+}
+
+impl GateDisk {
+    fn new() -> Arc<GateDisk> {
+        Arc::new(GateDisk {
+            mem: MemDisk(Mutex::new(vec![0; 1 << 20])),
+            open: Mutex::new(Default::default()),
+            opened: Condvar::new(),
+            waiting: AtomicUsize::new(0),
+        })
+    }
+
+    /// Lets the reads that start at `lba` finish.
+    fn open(&self, lba: u64) {
+        self.open.lock().unwrap().insert(lba);
+        self.opened.notify_all();
+    }
+
+    /// Waits until `n` reads wait.
+    fn wait_waiting(&self, n: usize) {
+        HeldDisk::wait_for(&self.waiting, n, "the reads never reached the disk");
+    }
+}
+
+impl BlockDevice for GateDisk {
+    fn block_size(&self) -> u32 {
+        self.mem.block_size()
+    }
+    fn num_blocks(&self) -> u64 {
+        self.mem.num_blocks()
+    }
+    fn read(&self, lba: u64, buf: &mut [u8]) -> io::Result<()> {
+        let mut open = self.open.lock().unwrap();
+        self.waiting.fetch_add(1, Ordering::SeqCst);
+        while !open.contains(&lba) {
+            open = self.opened.wait(open).unwrap();
+        }
+        self.waiting.fetch_sub(1, Ordering::SeqCst);
+        drop(open);
+        self.mem.read(lba, buf)
+    }
+    fn write(&self, lba: u64, buf: &[u8], fua: bool) -> io::Result<()> {
+        self.mem.write(lba, buf, fua)
+    }
+    fn flush(&self) -> io::Result<()> {
+        Ok(())
+    }
+    fn unmap(&self, lba: u64, blocks: u64) -> io::Result<()> {
+        self.mem.unmap(lba, blocks)
+    }
+}
+
+/// A target on `dev` with 8 workers and `setup`'s changes; returns it
+/// with a logged-in initiator.
+fn gated_target(dev: Arc<GateDisk>, setup: impl FnOnce(&mut TargetConfig)) -> (Arc<Target>, Initiator) {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let addr = listener.local_addr().unwrap();
     let mut cfg = TargetConfig::new(IQN, "TESTSERIAL0001");
     cfg.workers = 8;
+    setup(&mut cfg);
+    let target = Target::new(cfg, dev);
+    let served = target.clone();
+    std::thread::spawn(move || iscsi_target::serve(listener, served));
+    let ini = Initiator::login(addr, &[]);
+    // A missing response fails the test instead of hanging it.
+    ini.s.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+    (target, ini)
+}
+
+/// Sends a READ(10) of one block at `lba`; returns its ITT.
+fn send_read1(ini: &mut Initiator, lba: u32) -> u32 {
+    let mut cdb = [0u8; 10];
+    cdb[0] = 0x28;
+    cdb[2..6].copy_from_slice(&lba.to_be_bytes());
+    cdb[8] = 1;
+    ini.command(&cdb, 0x80 | 0x40, BS as u32, &[])
+}
+
+/// Receives `n` PDUs; returns their (opcode, ITT).
+fn recv_n(ini: &mut Initiator, n: usize) -> Vec<(u8, u32)> {
+    (0..n)
+        .map(|_| {
+            let p = ini.recv().unwrap();
+            (p.opcode(), p.itt())
+        })
+        .collect()
+}
+
+/// Polls the target's wire statistics since `before` until `done` holds.
+fn wire_since(
+    target: &Target,
+    before: &iscsi_target::wire::WireStats,
+    done: impl Fn(&iscsi_target::wire::WireStats) -> bool,
+) -> iscsi_target::wire::WireStats {
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        let d = target.wire_stats().since(before);
+        if done(&d) || Instant::now() > deadline {
+            return d;
+        }
+        std::thread::sleep(Duration::from_millis(1));
+    }
+}
+
+fn start_target_on(dev: Arc<dyn BlockDevice>) -> SocketAddr {
+    start_target_on_with(dev, |_| {})
+}
+
+fn start_target_on_with(dev: Arc<dyn BlockDevice>, setup: impl FnOnce(&mut TargetConfig)) -> SocketAddr {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let mut cfg = TargetConfig::new(IQN, "TESTSERIAL0001");
+    cfg.workers = 8;
+    setup(&mut cfg);
     let target = Target::new(cfg, dev);
     std::thread::spawn(move || iscsi_target::serve(listener, target));
     addr
@@ -284,7 +400,9 @@ impl Initiator {
             ("ErrorRecoveryLevel", "0"),
             ("MaxRecvDataSegmentLength", "65536"),
         ];
-        for (k, v) in base.iter().chain(keys.iter()) {
+        // A key in `keys` replaces the same key in `base`.
+        let base = base.iter().filter(|(k, _)| !keys.iter().any(|(o, _)| o == k));
+        for (k, v) in base.chain(keys.iter()) {
             text.extend_from_slice(format!("{}={}\0", k, v).as_bytes());
         }
         let mut b = [0u8; 48];
@@ -320,10 +438,13 @@ impl Initiator {
         self.s.read_exact(&mut data)?;
         data.truncate(n);
         let p = Pdu { bhs, data };
-        // Track StatSN from PDUs that carry status.
+        // Track StatSN from PDUs that carry status. A target's ping (a
+        // NOP-In with the reserved ITT) carries the next StatSN without
+        // using it up.
         let has_status = match p.opcode() {
             0x25 => p.bhs[1] & 0x01 != 0,
             0x31 => false,
+            0x20 => p.itt() != 0xffff_ffff,
             _ => true,
         };
         if has_status {
@@ -454,6 +575,71 @@ fn write_with_immediate_data_then_read_back() {
         assert_eq!(ini.response(itt).0, 0);
         assert_eq!(ini.read10(10, 8), data);
     }
+}
+
+#[test]
+fn large_reads_in_flight_together_arrive_whole_in_data_in_pdus() {
+    // Reads this large go out from the buffers the disk filled (no copy);
+    // the PDUs must still follow the initiator's limits and sequence rules,
+    // also when each send call may carry only one PDU.
+    for chunk in [None, Some(10_000)] {
+        large_reads_arrive_whole(chunk);
+    }
+}
+
+fn large_reads_arrive_whole(chunk: Option<usize>) {
+    const MRDSL: usize = 8192;
+    const BURST: usize = 32768;
+    // 256 KiB per read.
+    const BLOCKS: usize = 512;
+    // No repeats: every piece of the disk differs from every other.
+    let disk: Vec<u8> = (0..8u64 << 20).map(|i| (i.wrapping_mul(0x9e37_79b9_7f4a_7c15) >> 56) as u8).collect();
+    let addr = start_target_on_with(Arc::new(MemDisk(Mutex::new(disk.clone()))), |c| {
+        if let Some(n) = chunk {
+            c.send_chunk = n;
+        }
+    });
+    let mut ini = Initiator::login(
+        addr,
+        &[("MaxRecvDataSegmentLength", &MRDSL.to_string()), ("MaxBurstLength", &BURST.to_string())],
+    );
+    let lbas = [0u32, 4096, 1000, 77];
+    let mut reads = HashMap::new(); // ITT -> (LBA, data, next DataSN, next offset)
+    for &lba in &lbas {
+        let mut cdb = [0u8; 10];
+        cdb[0] = 0x28;
+        cdb[2..6].copy_from_slice(&lba.to_be_bytes());
+        cdb[7..9].copy_from_slice(&(BLOCKS as u16).to_be_bytes());
+        let itt = ini.command(&cdb, 0x80 | 0x40, (BLOCKS * BS) as u32, &[]);
+        reads.insert(itt, (lba, vec![0u8; BLOCKS * BS], 0u32, 0usize));
+    }
+    let mut done = 0;
+    while done < lbas.len() {
+        let p = ini.recv().unwrap();
+        assert_eq!(p.opcode(), 0x25, "Data-In");
+        let (_, data, next_sn, next_off) = reads.get_mut(&p.itt()).expect("a read in flight");
+        assert_eq!(p.u32_at(36), *next_sn, "DataSN");
+        assert_eq!(p.u32_at(40) as usize, *next_off, "buffer offset");
+        let (off, len) = (*next_off, p.data.len());
+        assert!(len > 0 && len <= MRDSL, "segment of {len} bytes");
+        data[off..off + len].copy_from_slice(&p.data);
+        *next_sn += 1;
+        *next_off += len;
+        let last = *next_off == BLOCKS * BS;
+        let end_of_burst = last || *next_off % BURST == 0;
+        assert_eq!(p.bhs[1] & 0x80 != 0, end_of_burst, "F bit at {}", *next_off);
+        assert_eq!(p.bhs[1] & 0x01 != 0, last, "status only in the last PDU");
+        if last {
+            assert_eq!(p.bhs[3], 0, "read status");
+            done += 1;
+        }
+    }
+    for (lba, data, _, _) in reads.values() {
+        let at = *lba as usize * BS;
+        assert!(data[..] == disk[at..at + BLOCKS * BS], "read at LBA {lba}");
+    }
+    // The connection still works: a small read (copied) after them.
+    assert_eq!(ini.read10(3, 1), disk[3 * BS..4 * BS]);
 }
 
 #[test]
@@ -609,6 +795,106 @@ fn reads_do_not_wait_behind_writes_that_wait_for_the_disk() {
     for i in 0..12u32 {
         assert_eq!(ini.read10(i * 8, 8), data);
     }
+}
+
+#[test]
+fn wire_stats_time_each_command_and_the_pauses_between_them() {
+    for workers in [0usize, 8] {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let mut cfg = TargetConfig::new(IQN, "TESTSERIAL0001");
+        cfg.workers = workers;
+        let target = Target::new(cfg, Arc::new(MemDisk(Mutex::new(vec![0; 8 << 20]))));
+        let served = target.clone();
+        std::thread::spawn(move || iscsi_target::serve(listener, served));
+        let mut ini = Initiator::login(addr, &[]);
+        let before = target.wire_stats();
+        for i in 0..5u32 {
+            assert_eq!(ini.read10(i * 8, 8), vec![0u8; 8 * BS]);
+        }
+        // A pause with nothing outstanding is counted when the next
+        // command arrives, and not as part of that command.
+        std::thread::sleep(Duration::from_millis(100));
+        assert_eq!(ini.test_unit_ready(), 0);
+        // The writer records a response's times just after sending it, so
+        // the last ones can land a moment after the initiator has it.
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let d = loop {
+            let d = target.wire_stats().since(&before);
+            let done = [d.turnaround.count(), d.writer_wait.count(), d.send.count()].iter().all(|&n| n >= 6);
+            if done || Instant::now() > deadline {
+                break d;
+            }
+            std::thread::sleep(Duration::from_millis(1));
+        };
+        assert_eq!(d.scsi_pdus, 6, "workers {workers}");
+        assert_eq!(d.turnaround.count(), 6, "every response is timed once");
+        assert_eq!(d.writer_wait.count(), 6);
+        assert_eq!(d.send.count(), 6, "one send batch per response when commands wait for each other");
+        assert!(d.socket_reads >= 1 && d.socket_reads <= 6 * 2, "{} socket reads", d.socket_reads);
+        assert!(d.idle.count() <= 5, "at most one pause before each later command");
+        assert!(d.idle.at_least_us(65_536) >= 1, "the 100 ms pause: {}", d.idle.describe());
+        assert_eq!(
+            d.turnaround.at_least_us(65_536),
+            0,
+            "the pause is not in the TUR's time: {}",
+            d.turnaround.describe()
+        );
+        assert!(d.describe().starts_with("6 commands in "), "{}", d.describe());
+    }
+}
+
+/// With coalesce, the responses of commands running together go out with
+/// one send call, even when they finish at different times; a command
+/// running alone is not held.
+#[test]
+fn coalesce_sends_the_responses_of_running_commands_together() {
+    let disk = GateDisk::new();
+    let (target, mut ini) = gated_target(disk.clone(), |c| c.coalesce = Some(Duration::from_millis(500)));
+    let before = target.wire_stats();
+    let itts: Vec<u32> = (0..4).map(|i| send_read1(&mut ini, i)).collect();
+    disk.wait_waiting(4);
+    for lba in 0..4 {
+        disk.open(lba);
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let mut got = recv_n(&mut ini, 4);
+    got.sort();
+    assert_eq!(got, itts.iter().map(|&i| (0x25, i)).collect::<Vec<_>>());
+    let d = wire_since(&target, &before, |d| d.turnaround.count() >= 4);
+    assert_eq!((d.turnaround.count(), d.send.count()), (4, 1), "one send for the four: {}", d.describe());
+    // Alone: answered at once, not after the 500 ms.
+    disk.open(100);
+    let t = Instant::now();
+    let itt = send_read1(&mut ini, 100);
+    assert_eq!(recv_n(&mut ini, 1), vec![(0x25, itt)]);
+    assert!(t.elapsed() < Duration::from_millis(250), "{:?}", t.elapsed());
+}
+
+/// With coalesce, a batch that holds a large read goes at once instead of
+/// waiting for a small read that is still running.
+#[test]
+fn coalesce_does_not_hold_back_a_large_read() {
+    let disk = GateDisk::new();
+    let (_target, mut ini) = gated_target(disk.clone(), |c| c.coalesce = Some(Duration::from_millis(500)));
+    let small = send_read1(&mut ini, 7);
+    disk.wait_waiting(1);
+    disk.open(0);
+    let t = Instant::now();
+    let mut cdb = [0u8; 10];
+    cdb[0] = 0x28;
+    cdb[7..9].copy_from_slice(&512u16.to_be_bytes()); // 256 KiB at LBA 0
+    let big = ini.command(&cdb, 0x80 | 0x40, 512 * BS as u32, &[]);
+    loop {
+        let p = ini.recv().unwrap();
+        assert_eq!((p.opcode(), p.itt()), (0x25, big));
+        if p.bhs[1] & 0x01 != 0 {
+            break;
+        }
+    }
+    assert!(t.elapsed() < Duration::from_millis(250), "the large read waited {:?}", t.elapsed());
+    disk.open(7);
+    assert_eq!(recv_n(&mut ini, 1), vec![(0x25, small)]);
 }
 
 #[test]

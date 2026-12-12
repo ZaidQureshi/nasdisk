@@ -7,15 +7,18 @@
 use crate::params::{self, Params};
 use crate::pdu::{self, op, reject, Bhs, RESERVED_TAG};
 use crate::scsi::{status, Outcome, Sense};
+use crate::sendq::{self, SendQueue};
 use crate::text;
+use crate::wire;
 use crate::{debug, info, trace, warn, Target};
+use aligned_buf::{AlignedBuf, BufPool};
 use std::collections::HashMap;
-use std::io::{self, BufWriter, Read, Write};
+use std::io::{self, Read, Write};
 use std::net::{Shutdown, SocketAddr, TcpStream};
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::sync::atomic::{AtomicU32, Ordering};
-use std::sync::mpsc::{self, Receiver, Sender};
-use std::sync::{Arc, Mutex};
+use std::sync::mpsc::{self, Receiver, Sender, TryRecvError};
+use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
 /// Login PDUs may carry at most 8192 bytes (RFC 7143, 6.1); allow more.
@@ -37,42 +40,6 @@ pub struct LoginResult {
     /// CmdSN of the first command in the full feature phase.
     pub cmd_sn: u32,
     pub tsih: u16,
-}
-
-/// A small pool of data buffers, so large transfers don't hit the allocator.
-pub struct BufPool {
-    bufs: Mutex<Vec<Vec<u8>>>,
-    max_buffers: usize,
-    max_capacity: usize,
-}
-
-impl BufPool {
-    pub fn new(max_buffers: usize, max_capacity: usize) -> Self {
-        BufPool { bufs: Mutex::new(Vec::new()), max_buffers, max_capacity }
-    }
-
-    /// An empty buffer with at least `cap` bytes of capacity.
-    pub fn get(&self, cap: usize) -> Vec<u8> {
-        let mut g = self.bufs.lock().unwrap();
-        if let Some(i) = g.iter().position(|b| b.capacity() >= cap) {
-            let mut b = g.swap_remove(i);
-            b.clear();
-            return b;
-        }
-        drop(g);
-        Vec::with_capacity(cap)
-    }
-
-    pub fn put(&self, mut b: Vec<u8>) {
-        if b.capacity() == 0 || b.capacity() > self.max_capacity {
-            return;
-        }
-        b.clear();
-        let mut g = self.bufs.lock().unwrap();
-        if g.len() < self.max_buffers {
-            g.push(b);
-        }
-    }
 }
 
 /// Command sequence numbers, shared by reader and writer.
@@ -171,12 +138,13 @@ enum Out {
         lun: u64,
         status: u8,
         sense: Option<Sense>,
-        data: Vec<u8>,
+        data: AlignedBuf,
         is_read: bool,
         edtl: u32,
         /// Residual flags (0x02 underflow, 0x04 overflow) and count for
         /// commands without Data-In.
         residual: (u8, u32),
+        times: Times,
     },
     R2t {
         itt: u32,
@@ -213,12 +181,80 @@ enum Out {
     },
 }
 
+/// When a command was ready to run (it had arrived with all of its data),
+/// and when its response was queued for the writer.
+#[derive(Clone, Copy, Debug)]
+struct Times {
+    ready: Instant,
+    queued: Instant,
+}
+
+/// What a connection is working on, to time the pauses between commands.
+#[derive(Default)]
+struct Flow {
+    /// Commands ready to run or running whose response has not been sent.
+    busy: u32,
+    /// When `busy` last dropped to zero; taken when the pause is counted.
+    idle_since: Option<Instant>,
+}
+
+impl Flow {
+    /// `n` responses were sent, or dropped, at `now`.
+    fn done(&mut self, n: u32, now: Instant) {
+        self.busy = self.busy.saturating_sub(n);
+        if self.busy == 0 {
+            self.idle_since = Some(now);
+        }
+    }
+}
+
+/// With `coalesce`, a batch holding this many bytes goes without waiting
+/// for more responses: sending it keeps the connection busy for a while.
+const COALESCE_MAX_BYTES: usize = 256 * 1024;
+
+fn lock(flow: &Mutex<Flow>) -> MutexGuard<'_, Flow> {
+    flow.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// The connection's socket as the reader sees it: counts the read calls.
+struct Counted {
+    inner: TcpStream,
+    target: Arc<Target>,
+}
+
+impl Read for Counted {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        self.target.counters.wire.socket_reads.fetch_add(1, Ordering::Relaxed);
+        self.inner.read(buf)
+    }
+}
+
+/// Applies the send buffer size to a new connection.
+fn tcp_options(stream: &TcpStream, target: &Target, peer: SocketAddr) {
+    let c = &target.config;
+    if let Some(n) = c.send_buffer {
+        if let Err(e) = wire::set_send_buffer(stream, n) {
+            warn!("{}: cannot set the send buffer to {} bytes: {}", peer, n, e);
+        }
+    }
+    let buffer = match wire::send_buffer(stream) {
+        Ok(n) => format!("{} bytes", n),
+        Err(e) => format!("unknown ({})", e),
+    };
+    if c.send_buffer.is_some() {
+        info!("{}: TCP send buffer {}", peer, buffer);
+    } else {
+        debug!("{}: TCP send buffer {}", peer, buffer);
+    }
+}
+
 /// Serves one TCP connection until logout or disconnect.
 pub fn run(stream: TcpStream, target: Arc<Target>) -> io::Result<()> {
     stream.set_nodelay(true)?;
     let local = stream.local_addr()?;
     let peer = stream.peer_addr()?;
-    let mut rd = pdu::PduReader::new(stream.try_clone()?, 256 * 1024);
+    tcp_options(&stream, &target, peer);
+    let mut rd = pdu::PduReader::new(Counted { inner: stream.try_clone()?, target: target.clone() }, 256 * 1024);
     let mut wr = stream.try_clone()?;
 
     let login = match login(&mut rd, &mut wr, &target)? {
@@ -248,14 +284,17 @@ pub fn run(stream: TcpStream, target: Arc<Target>) -> io::Result<()> {
         running: AtomicU32::new(0),
     });
     let pool = Arc::new(BufPool::new(64, 32 * 1024 * 1024));
+    let flow = Arc::new(Mutex::new(Flow::default()));
     let (tx, rx) = mpsc::channel::<Out>();
     let writer = Writer {
-        w: BufWriter::with_capacity(256 * 1024, stream.try_clone()?),
+        w: SendQueue::new(stream.try_clone()?, target.config.send_chunk),
         stat_sn: login.stat_sn,
         seq: seq.clone(),
         mrdsl: login.params.initiator_mrdsl as usize,
         max_burst: login.params.max_burst_length as usize,
         pool: pool.clone(),
+        target: target.clone(),
+        flow: flow.clone(),
     };
     let wh = std::thread::Builder::new().name("iscsi-writer".into()).spawn(move || writer.run(rx))?;
 
@@ -271,6 +310,8 @@ pub fn run(stream: TcpStream, target: Arc<Target>) -> io::Result<()> {
         next_ttt: 1,
         local,
         text_accum: Vec::new(),
+        arrived: Instant::now(),
+        flow,
     };
     let res = ffp.run(&mut rd);
     if let Err(e) = &res {
@@ -611,7 +652,7 @@ struct Pending {
     lun: u64,
     cdb: [u8; 16],
     edtl: usize,
-    buf: Vec<u8>,
+    buf: AlignedBuf,
     received: usize,
     /// True while unsolicited Data-Out may still arrive. R2Ts start only
     /// after the unsolicited sequence has ended.
@@ -642,6 +683,9 @@ struct Ffp {
     next_ttt: u32,
     local: SocketAddr,
     text_accum: Vec<u8>,
+    /// When the PDU being handled arrived (its header was read).
+    arrived: Instant,
+    flow: Arc<Mutex<Flow>>,
 }
 
 fn nanos(d: Duration) -> u64 {
@@ -660,6 +704,7 @@ impl Ffp {
                 Err(e) if e.kind() == io::ErrorKind::UnexpectedEof => return Ok(()),
                 Err(e) => return Err(e),
             };
+            self.arrived = Instant::now();
             pdu::skip(rd, bhs.ahs_len())?;
             let dlen = bhs.data_len();
             if dlen > self.params.target_mrdsl as usize {
@@ -667,7 +712,10 @@ impl Ffp {
             }
             trace!("rx {:?}", bhs);
             match bhs.opcode() {
-                op::SCSI_CMD => self.scsi_cmd(&bhs, rd)?,
+                op::SCSI_CMD => {
+                    self.note_command();
+                    self.scsi_cmd(&bhs, rd)?
+                }
                 op::DATA_OUT => self.data_out(&bhs, rd)?,
                 op::NOP_OUT => self.nop_out(&bhs, rd)?,
                 op::TEXT_REQ => self.text_req(&bhs, rd)?,
@@ -694,6 +742,19 @@ impl Ffp {
         // The writer only goes away after an I/O error; the reader will see
         // the same error on its next read.
         let _ = self.tx.send(out);
+    }
+
+    /// A SCSI command arrived. If the connection had nothing to work on,
+    /// counts the pause since its last response went out.
+    fn note_command(&self) {
+        let w = &self.target.counters.wire;
+        w.scsi_pdus.fetch_add(1, Ordering::Relaxed);
+        let mut f = lock(&self.flow);
+        if f.busy == 0 {
+            if let Some(since) = f.idle_since.take() {
+                w.idle.record(self.arrived.saturating_duration_since(since));
+            }
+        }
     }
 
     fn reject(&self, reason: u8, bhs: &Bhs) {
@@ -755,14 +816,14 @@ impl Ffp {
 
         if is_read && is_write {
             pdu::skip_data(rd, imm)?;
-            self.complete(itt, lun, &cdb, Vec::new(), false, 0, Some(Sense::INVALID_FIELD_IN_CDB));
+            self.complete(itt, lun, &cdb, AlignedBuf::new(), false, 0, Some(Sense::INVALID_FIELD_IN_CDB));
             return Ok(());
         }
         if !is_write {
             if imm > 0 {
                 pdu::skip_data(rd, imm)?;
             }
-            self.complete(itt, lun, &cdb, Vec::new(), is_read, edtl as u32, None);
+            self.complete(itt, lun, &cdb, AlignedBuf::new(), is_read, edtl as u32, None);
             return Ok(());
         }
         if imm > edtl {
@@ -781,8 +842,8 @@ impl Ffp {
             pdu::skip_data(rd, imm)?;
             return Err(protocol_error(format!("ITT {:#x} is already in use", itt)));
         }
-        let mut buf = self.pool.get(edtl);
-        buf.resize(edtl, 0);
+        // Not zeroed: the task runs only once Data-Out has filled all of it.
+        let mut buf = self.pool.take(edtl);
         pdu::read_data(rd, &mut buf[..imm])?;
         // Unsolicited Data-Out may follow unless the F bit says otherwise, or
         // InitialR2T forbids it, or the immediate data already used up the
@@ -922,7 +983,7 @@ impl Ffp {
         if let Some(sense) = p.failed {
             if !p.unsol_open && p.r2ts.is_empty() {
                 self.pool.put(p.buf);
-                self.complete(itt, p.lun, &p.cdb, Vec::new(), false, p.edtl as u32, Some(sense));
+                self.complete(itt, p.lun, &p.cdb, AlignedBuf::new(), false, p.edtl as u32, Some(sense));
             } else {
                 self.pending.insert(itt, p);
             }
@@ -948,13 +1009,17 @@ impl Ffp {
         itt: u32,
         lun: u64,
         cdb: &[u8; 16],
-        dout: Vec<u8>,
+        dout: AlignedBuf,
         is_read: bool,
         edtl: u32,
         fail: Option<Sense>,
     ) {
+        // Every call ends in one SCSI response, sent by the writer or
+        // dropped for an aborted task; both take the command off `busy`.
+        lock(&self.flow).busy += 1;
+        let ready = self.arrived;
         if fail.is_some() || !runs_on_pool(cdb[0]) || self.target.workers.is_none() {
-            let out = execute(&self.target, &self.pool, itt, lun, cdb, &dout, is_read, edtl, fail);
+            let out = execute(&self.target, &self.pool, itt, lun, cdb, &dout, is_read, edtl, fail, ready);
             self.pool.put(dout);
             self.send(out);
             return;
@@ -963,26 +1028,29 @@ impl Ffp {
         self.seq.running.fetch_add(1, Ordering::AcqRel);
         let (target, pool, running, seq, tx, cdb) =
             (self.target.clone(), self.pool.clone(), self.running.clone(), self.seq.clone(), self.tx.clone(), *cdb);
+        let flow = self.flow.clone();
         let reads = reads_medium(cdb[0]);
         let workers = if reads { &self.target.readers } else { &self.target.workers };
         let workers = workers.as_ref().expect("checked above");
         let handed = Instant::now();
         workers.spawn(move || {
             let started = Instant::now();
-            let out =
-                catch_unwind(AssertUnwindSafe(|| execute(&target, &pool, itt, lun, &cdb, &dout, is_read, edtl, None)))
-                    .unwrap_or_else(|_| {
-                        crate::error!("command {:02x?} panicked", &cdb[..10]);
-                        scsi_out(
-                            itt,
-                            lun,
-                            Outcome::check(Sense::INTERNAL_TARGET_FAILURE),
-                            Vec::new(),
-                            is_read,
-                            edtl,
-                            (0, 0),
-                        )
-                    });
+            let out = catch_unwind(AssertUnwindSafe(|| {
+                execute(&target, &pool, itt, lun, &cdb, &dout, is_read, edtl, None, ready)
+            }))
+            .unwrap_or_else(|_| {
+                crate::error!("command {:02x?} panicked", &cdb[..10]);
+                scsi_out(
+                    itt,
+                    lun,
+                    Outcome::check(Sense::INTERNAL_TARGET_FAILURE),
+                    AlignedBuf::new(),
+                    is_read,
+                    edtl,
+                    (0, 0),
+                    ready,
+                )
+            });
             pool.put(dout);
             let c = &target.counters;
             let queued = nanos(started - handed);
@@ -1005,6 +1073,7 @@ impl Ffp {
                 if let Out::Scsi { data, .. } = out {
                     pool.put(data);
                 }
+                lock(&flow).done(1, Instant::now());
             } else {
                 let _ = tx.send(out);
             }
@@ -1019,7 +1088,8 @@ impl Ffp {
         pdu::read_data(rd, &mut data)?;
         let itt = bhs.itt();
         if itt == RESERVED_TAG {
-            return Ok(()); // answer to a NOP-In, or a ping that wants no reply
+            // The answer to a NOP-In, or a ping that wants no reply.
+            return Ok(());
         }
         if !self.accept_cmd_sn(bhs) {
             return Ok(());
@@ -1190,9 +1260,10 @@ fn execute(
     is_read: bool,
     edtl: u32,
     fail: Option<Sense>,
+    ready: Instant,
 ) -> Out {
     let lu = &target.lun;
-    let mut din = if is_read { pool.get(edtl as usize) } else { Vec::new() };
+    let mut din = if is_read { pool.take(edtl as usize) } else { AlignedBuf::new() };
     let outcome = match fail {
         Some(s) => Outcome::check(s),
         None => lu.execute(pdu::decode_lun(lun), cdb, dout, &mut din),
@@ -1212,21 +1283,34 @@ fn execute(
             }
         }
     }
-    scsi_out(itt, lun, outcome, din, is_read, edtl, residual)
+    scsi_out(itt, lun, outcome, din, is_read, edtl, residual, ready)
 }
 
-fn scsi_out(itt: u32, lun: u64, outcome: Outcome, data: Vec<u8>, is_read: bool, edtl: u32, residual: (u8, u32)) -> Out {
-    Out::Scsi { itt, lun, status: outcome.status, sense: outcome.sense, data, is_read, edtl, residual }
+#[allow(clippy::too_many_arguments)]
+fn scsi_out(
+    itt: u32,
+    lun: u64,
+    outcome: Outcome,
+    data: AlignedBuf,
+    is_read: bool,
+    edtl: u32,
+    residual: (u8, u32),
+    ready: Instant,
+) -> Out {
+    let times = Times { ready, queued: Instant::now() };
+    Out::Scsi { itt, lun, status: outcome.status, sense: outcome.sense, data, is_read, edtl, residual, times }
 }
 
 /// Full feature phase, writing side.
 struct Writer {
-    w: BufWriter<TcpStream>,
+    w: SendQueue<TcpStream>,
     stat_sn: u32,
     seq: Arc<Seq>,
     mrdsl: usize,
     max_burst: usize,
     pool: Arc<BufPool>,
+    target: Arc<Target>,
+    flow: Arc<Mutex<Flow>>,
 }
 
 impl Writer {
@@ -1239,21 +1323,77 @@ impl Writer {
     }
 
     fn pump(&mut self, rx: &Receiver<Out>) -> io::Result<()> {
+        // When each SCSI response of the batch being sent was ready to run.
+        let mut ready: Vec<Instant> = Vec::new();
         while let Ok(msg) = rx.recv() {
-            let mut close = self.send(msg)?;
-            while !close {
-                match rx.try_recv() {
-                    Ok(m) => close = self.send(m)?,
-                    Err(_) => break,
-                }
+            let start = Instant::now();
+            let mut close = self.take(msg, &mut ready)?;
+            if !close {
+                close = self.gather(rx, &mut ready, start)?;
             }
-            self.w.flush()?;
+            let pool = &self.pool;
+            self.w.send(|b| pool.put(b))?;
+            let now = Instant::now();
+            let wire = &self.target.counters.wire;
+            wire.send.record(now - start);
+            if !ready.is_empty() {
+                let n = ready.len() as u32;
+                for r in ready.drain(..) {
+                    wire.turnaround.record(now.saturating_duration_since(r));
+                }
+                lock(&self.flow).done(n, now);
+            }
             if close {
                 let _ = self.w.get_ref().shutdown(Shutdown::Write);
                 return Ok(());
             }
         }
         Ok(())
+    }
+
+    /// Adds to the batch being sent the messages that are ready. With
+    /// `coalesce`, also waits for the responses of the commands still
+    /// running, up to that long, spinning: the wait is microseconds,
+    /// shorter than the system's timers. Returns true when the connection
+    /// should close.
+    fn gather(&mut self, rx: &Receiver<Out>, ready: &mut Vec<Instant>, start: Instant) -> io::Result<bool> {
+        let wait_for = match self.target.config.coalesce {
+            Some(c) => {
+                let busy = lock(&self.flow).busy as usize;
+                (busy > ready.len()).then_some((start + c, busy))
+            }
+            None => None,
+        };
+        loop {
+            match rx.try_recv() {
+                Ok(m) => {
+                    if self.take(m, ready)? {
+                        return Ok(true);
+                    }
+                    continue;
+                }
+                Err(TryRecvError::Disconnected) => return Ok(false),
+                Err(TryRecvError::Empty) => {}
+            }
+            let Some((until, n)) = wait_for else {
+                return Ok(false);
+            };
+            if ready.len() >= n || Instant::now() >= until || self.w.len() >= COALESCE_MAX_BYTES {
+                return Ok(false);
+            }
+            std::hint::spin_loop();
+        }
+    }
+
+    /// Takes a message from the reader or a worker into the batch, timing
+    /// how long a SCSI response waited for the writer. Returns true when
+    /// the connection should close.
+    fn take(&mut self, msg: Out, ready: &mut Vec<Instant>) -> io::Result<bool> {
+        if let Out::Scsi { times, .. } = &msg {
+            self.target.counters.wire.writer_wait.record(times.queued.elapsed());
+            ready.push(times.ready);
+        }
+        self.send(msg)
     }
 
     fn next_stat_sn(&mut self) -> u32 {
@@ -1276,7 +1416,7 @@ impl Writer {
     /// Sends one message. Returns true when the connection should close.
     fn send(&mut self, msg: Out) -> io::Result<bool> {
         match msg {
-            Out::Scsi { itt, lun, status, sense, data, is_read, edtl, residual } => {
+            Out::Scsi { itt, lun, status, sense, data, is_read, edtl, residual, times: _ } => {
                 self.scsi(itt, lun, status, sense, data, is_read, edtl, residual)?;
             }
             Out::R2t { itt, lun, ttt, r2tsn, offset, len } => {
@@ -1286,7 +1426,7 @@ impl Writer {
                 h.set_u32(36, r2tsn);
                 h.set_u32(40, offset);
                 h.set_u32(44, len);
-                pdu::write_pdu(&mut self.w, &h, &[])?;
+                self.w.pdu(&h, &[]);
             }
             Out::NopIn { itt, lun, data } => {
                 let mut h = self.header(op::NOP_IN, 0x80, itt, true);
@@ -1294,31 +1434,31 @@ impl Writer {
                 h.set_u32(20, RESERVED_TAG);
                 let n = data.len().min(self.mrdsl);
                 h.set_data_len(n);
-                pdu::write_pdu(&mut self.w, &h, &data[..n])?;
+                self.w.pdu(&h, &data[..n]);
             }
             Out::Tmf { itt, response, close } => {
                 let mut h = self.header(op::TMF_RSP, 0x80, itt, true);
                 h.set_u8(2, response);
-                pdu::write_pdu(&mut self.w, &h, &[])?;
+                self.w.pdu(&h, &[]);
                 return Ok(close);
             }
             Out::Text { itt, ttt, fin, data } => {
                 let mut h = self.header(op::TEXT_RSP, if fin { 0x80 } else { 0 }, itt, true);
                 h.set_u32(20, ttt);
                 h.set_data_len(data.len());
-                pdu::write_pdu(&mut self.w, &h, &data)?;
+                self.w.pdu(&h, &data);
             }
             Out::Logout { itt, response } => {
                 let mut h = self.header(op::LOGOUT_RSP, 0x80, itt, true);
                 h.set_u8(2, response);
-                pdu::write_pdu(&mut self.w, &h, &[])?;
+                self.w.pdu(&h, &[]);
                 return Ok(true);
             }
             Out::Reject { reason, header } => {
                 let mut h = self.header(op::REJECT, 0x80, RESERVED_TAG, true);
                 h.set_u8(2, reason);
                 h.set_data_len(header.len());
-                pdu::write_pdu(&mut self.w, &h, &header)?;
+                self.w.pdu(&h, &header);
             }
         }
         Ok(false)
@@ -1331,7 +1471,7 @@ impl Writer {
         lun: u64,
         status: u8,
         sense: Option<Sense>,
-        data: Vec<u8>,
+        data: AlignedBuf,
         is_read: bool,
         edtl: u32,
         residual: (u8, u32),
@@ -1362,7 +1502,11 @@ impl Writer {
         }
 
         if status == status::GOOD && send_len > 0 {
-            // Data-In PDUs; the last one carries the status.
+            // Data-In PDUs; the last one carries the status. A large read
+            // goes out from its own buffer, which the queue keeps until it
+            // has been sent; a small one is copied.
+            let (mut copy, kept) =
+                if send_len >= sendq::DIRECT_MIN { (None, Some(self.w.keep(data))) } else { (Some(data), None) };
             let mut offset = 0usize;
             let mut data_sn = 0u32;
             let mut burst_left = self.max_burst;
@@ -1390,7 +1534,11 @@ impl Writer {
                 h.set_u32(36, data_sn);
                 h.set_u32(40, offset as u32);
                 h.set_data_len(chunk);
-                pdu::write_pdu(&mut self.w, &h, &data[offset..offset + chunk])?;
+                match (&copy, kept) {
+                    (Some(data), _) => self.w.pdu(&h, &data[offset..offset + chunk]),
+                    (None, Some(k)) => self.w.pdu_kept(&h, k, offset, offset + chunk),
+                    (None, None) => unreachable!("the data is copied or kept"),
+                }
                 data_sn += 1;
                 offset += chunk;
                 burst_left -= chunk;
@@ -1398,7 +1546,9 @@ impl Writer {
                     burst_left = self.max_burst;
                 }
             }
-            self.pool.put(data);
+            if let Some(data) = copy.take() {
+                self.pool.put(data);
+            }
             return Ok(());
         }
         self.pool.put(data);
@@ -1414,7 +1564,8 @@ impl Writer {
             body.extend_from_slice(&sb);
         }
         h.set_data_len(body.len());
-        pdu::write_pdu(&mut self.w, &h, &body)
+        self.w.pdu(&h, &body);
+        Ok(())
     }
 }
 
