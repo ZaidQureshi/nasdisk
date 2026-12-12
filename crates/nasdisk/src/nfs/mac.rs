@@ -15,12 +15,14 @@
 //! whatever holds it. An eject in Finder ends serve: the drive is gone, as
 //! after a stop.
 
-use super::parse::{apfs_containers_on, busy_reason, disk_id, disk_of_image, on_disks};
+use super::iokit;
+use super::parse::{busy_reason, disk_id, disk_of_image};
 use super::plist;
 use super::server::{Identity, Server, EXPORT, FILE_NAME};
 use crate::config::Config;
 use iscsi_target::{debug, info, warn, TargetStats};
 use nasdisk_engine::Engine;
+use std::collections::HashMap;
 use std::ffi::{c_char, c_int, c_void, CString};
 use std::fs;
 use std::io::{self, Read};
@@ -73,9 +75,6 @@ struct Watch {
     stop: AtomicBool,
     /// The disk and where its volumes are mounted, for the status file.
     describe: Mutex<String>,
-    /// The disks that make up the drive: the image's, and the APFS
-    /// containers whose stores are on it.
-    disks: Mutex<Vec<String>>,
     /// Why the disk is gone, once it is (ejected without serve).
     gone: Mutex<Option<String>>,
 }
@@ -189,7 +188,6 @@ impl Nfs {
             disk: disk.clone(),
             stop: AtomicBool::new(false),
             describe: Mutex::new(disk.clone()),
-            disks: Mutex::new(vec![disk_id(&disk).to_string()]),
             gone: Mutex::new(None),
         });
         watch.refresh();
@@ -329,8 +327,7 @@ impl Nfs {
     }
 
     fn mounted_volumes(&self) -> Vec<String> {
-        let disks = lock(&self.watch.disks).clone();
-        mounts().into_iter().filter(|m| on_disks(&m.from, &disks)).map(|m| m.on).collect()
+        volumes_on(&self.disk, &mounts(), &mut HashMap::new())
     }
 
     /// Unmounts the NFS export (forcing it with `force` when it is busy).
@@ -385,7 +382,8 @@ fn log_counts(s: &Server) {
 
 impl Watch {
     fn run(&self) {
-        let mut seen = disk_mounts(&mounts());
+        let mut seen = Vec::new();
+        let mut known = HashMap::new();
         while !self.stop.load(Relaxed) {
             thread::sleep(WATCH_INTERVAL);
             if self.stop.load(Relaxed) {
@@ -399,44 +397,54 @@ impl Watch {
                 *lock(&self.describe) = format!("{} ejected", self.disk);
                 continue;
             }
-            // The disks behind the drive change only as disks come and go,
-            // which the mounts show: diskutil runs only then.
+            // Disk names are used again once their disk is gone, which the
+            // mounts show: the registry's answers hold until they change.
             let all = mounts();
             let now = disk_mounts(&all);
             if now != seen {
-                self.find_disks();
+                known.clear();
                 seen = now;
             }
-            self.describe_mounts(&all);
+            self.describe_mounts(&all, &mut known);
         }
     }
 
-    /// Looks up the disks that make up the drive and where they are mounted.
+    /// Looks up where the drive's volumes are mounted.
     fn refresh(&self) {
-        self.find_disks();
-        self.describe_mounts(&mounts());
+        self.describe_mounts(&mounts(), &mut HashMap::new());
     }
 
-    fn find_disks(&self) {
-        let me = disk_id(&self.disk).to_string();
-        let mut disks = vec![me.clone()];
-        if let Ok(out) = run("/usr/sbin/diskutil", &["apfs", "list", "-plist"], COMMAND_WAIT) {
-            if let Some(v) = plist::parse(&out.text) {
-                disks.extend(apfs_containers_on(&v, &me));
-            }
-        }
-        *lock(&self.disks) = disks;
-    }
-
-    fn describe_mounts(&self, all: &[Mount]) {
-        let disks = lock(&self.disks).clone();
-        let mounted: Vec<&str> = all.iter().filter(|m| on_disks(&m.from, &disks)).map(|m| m.on.as_str()).collect();
+    fn describe_mounts(&self, all: &[Mount], known: &mut HashMap<String, bool>) {
+        let mounted = volumes_on(&self.disk, all, known);
         *lock(&self.describe) = if mounted.is_empty() {
             format!("{} (not mounted)", self.disk)
         } else {
             format!("{} mounted at {}", self.disk, mounted.join(", "))
         };
     }
+}
+
+/// Where the volumes on `disk` (/dev/diskN) are mounted: its own slices and
+/// the volumes of APFS containers on it, as the I/O Registry links them.
+/// `known` keeps the registry's answers; a disk not in the registry (yet)
+/// is asked about again next time.
+fn volumes_on(disk: &str, all: &[Mount], known: &mut HashMap<String, bool>) -> Vec<String> {
+    let whole = disk_id(disk);
+    let mut out = Vec::new();
+    for m in all {
+        let Some(bsd) = m.from.strip_prefix("/dev/") else { continue };
+        let on = match known.get(bsd) {
+            Some(&on) => on,
+            None => match iokit::on_disk(bsd, whole) {
+                Some(on) => *known.entry(bsd.to_string()).or_insert(on),
+                None => false,
+            },
+        };
+        if on {
+            out.push(m.on.clone());
+        }
+    }
+    out
 }
 
 /// The disks mounted anywhere: when they change, disks came or went.

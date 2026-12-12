@@ -7,6 +7,8 @@
 //! built and tested everywhere; the mount and the disk image are macOS's.
 
 #[cfg(target_os = "macos")]
+mod iokit;
+#[cfg(target_os = "macos")]
 mod mac;
 mod parse;
 pub(crate) mod plist;
