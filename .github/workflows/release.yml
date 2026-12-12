@@ -1,6 +1,7 @@
-# Builds nasdisk.exe, signs it with Azure Artifact Signing and puts it in a
-# DRAFT GitHub release for a pushed tag vX.Y.Z. A maintainer reviews the
-# draft and publishes it. Setup: docs/releasing.md.
+# Builds nasdisk.exe, signs it with Azure Artifact Signing, builds the Linux
+# programs (x86_64, arm64), and puts them all in a DRAFT GitHub release for
+# a pushed tag vX.Y.Z. A maintainer reviews the draft and publishes it.
+# Setup: docs/releasing.md.
 name: Release
 
 on:
@@ -98,12 +99,6 @@ jobs:
           Copy-Item target\release\nasdisk.exe dist\nasdisk.exe
           Copy-Item target\release\nasdisk.pdb "dist\nasdisk-$env:GITHUB_REF_NAME.pdb"
           Remove-Item -Recurse "dist\$name"
-          Push-Location dist
-          Get-ChildItem -File | Sort-Object Name | ForEach-Object {
-            "{0}  {1}" -f (Get-FileHash $_.Name -Algorithm SHA256).Hash.ToLower(), $_.Name
-          } | Set-Content -Encoding ascii SHA256SUMS.txt
-          Get-Content SHA256SUMS.txt
-          Pop-Location
 
       - name: Attest build provenance
         uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4
@@ -114,20 +109,97 @@ jobs:
 
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
-          name: dist
+          name: dist-windows-x64
+          path: dist/
+          if-no-files-found: error
+
+  linux:
+    name: build (linux-${{ matrix.arch }})
+    strategy:
+      matrix:
+        include:
+          - runner: ubuntu-24.04
+            arch: x86_64
+          - runner: ubuntu-24.04-arm
+            arch: arm64
+    runs-on: ${{ matrix.runner }}
+    # Built against an older glibc, so that the program runs on Ubuntu
+    # 22.04, Debian 12, RHEL 9 and anything newer. (A static musl build was
+    # 20 to 40% slower: its allocator maps and unmaps every large buffer.)
+    container: ubuntu:22.04
+    permissions:
+      contents: read
+      id-token: write      # build provenance
+      attestations: write
+    steps:
+      - name: Build tools
+        run: |
+          apt-get update -qq
+          DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends \
+            ca-certificates curl gcc libc6-dev binutils > /dev/null
+
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+
+      - name: Check the tag matches the version
+        run: |
+          version=$(sed -n 's/^version = "\(.*\)"$/\1/p' Cargo.toml | head -n 1)
+          if [ "v$version" != "$GITHUB_REF_NAME" ]; then
+            echo "Tag $GITHUB_REF_NAME does not match Cargo.toml version $version"
+            exit 1
+          fi
+
+      - name: Rust toolchain
+        run: |
+          curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain stable
+          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+
+      - name: Test
+        run: cargo test --release --locked
+
+      - name: Build
+        run: cargo build --release --locked -p nasdisk
+
+      - name: Check the glibc it needs
+        run: scripts/check-glibc.sh target/release/nasdisk 2.34
+
+      - name: Package
+        run: |
+          name="nasdisk-$GITHUB_REF_NAME-linux-${{ matrix.arch }}"
+          mkdir -p "dist/$name"
+          cp target/release/nasdisk README.md LICENSE-MIT LICENSE-APACHE CHANGELOG.md "dist/$name/"
+          cp docs/linux.md "dist/$name/INSTALL.md"
+          tar -C dist -czf "dist/$name.tar.gz" "$name"
+          rm -r "dist/$name"
+
+      - name: Attest build provenance
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4
+        with:
+          subject-path: dist/*.tar.gz
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: dist-linux-${{ matrix.arch }}
           path: dist/
           if-no-files-found: error
 
   draft-release:
-    needs: build
+    needs: [build, linux]
     runs-on: ubuntu-latest
     permissions:
       contents: write
     steps:
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
         with:
-          name: dist
+          pattern: dist-*
+          merge-multiple: true
           path: dist
+      - name: Checksums
+        run: |
+          cd dist
+          sha256sum -- * | sort -k 2 > SHA256SUMS.txt
+          cat SHA256SUMS.txt
       - name: Create a draft release
         env:
           GH_TOKEN: ${{ github.token }}
@@ -138,4 +210,4 @@ jobs:
             --draft \
             --verify-tag \
             --title "nasdisk $TAG" \
-            --notes "Signed Windows x64 build of nasdisk $TAG. See CHANGELOG.md for what changed and INSTALL.md (in the zip) to set it up. Check the download with SHA256SUMS.txt, or with: gh attestation verify nasdisk.exe --repo $GITHUB_REPOSITORY"
+            --notes "nasdisk $TAG: a signed Windows x64 build, and Linux builds for x86_64 and arm64 (experimental; they need glibc 2.34 or newer). See CHANGELOG.md for what changed and INSTALL.md (in each archive) to set it up. Check a download with SHA256SUMS.txt, or with: gh attestation verify FILE --repo $GITHUB_REPOSITORY"

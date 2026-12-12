@@ -32,3 +32,35 @@ jobs:
         run: cargo build --release --locked
       - name: Test
         run: cargo test --release --locked
+
+  # The Linux programs as release.yml builds them: on Ubuntu 22.04, so that
+  # they run on systems with glibc 2.34 or newer.
+  linux-release-build:
+    name: Linux release build (${{ matrix.arch }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: ubuntu-24.04
+            arch: x86_64
+          - runner: ubuntu-24.04-arm
+            arch: arm64
+    runs-on: ${{ matrix.runner }}
+    container: ubuntu:22.04
+    steps:
+      - name: Build tools
+        run: |
+          apt-get update -qq
+          DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends \
+            ca-certificates curl gcc libc6-dev binutils > /dev/null
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - name: Rust toolchain
+        run: |
+          curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain stable
+          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+      - name: Build
+        run: cargo build --release --locked -p nasdisk
+      - name: Check the glibc it needs
+        run: scripts/check-glibc.sh target/release/nasdisk 2.34
