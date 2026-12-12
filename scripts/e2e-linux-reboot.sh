@@ -37,7 +37,8 @@
 #   during    every copy finished before the restart verifies
 #   fsck      the file system is clean
 #   detach    nasdisk detach writes everything back to the NAS; uninstall
-#             removes everything
+#             and the script remove everything, the nbd module too if it
+#             was not loaded before prepare
 #
 # Sizes (environment): DATA_MIB (512) of test data in BIG_MIB (16) files
 # plus SMALL_FILES (300) small ones; CACHE_SIZE (4G), LOG_SIZE (1G).
@@ -157,8 +158,13 @@ remove_all() {
     fi
     systemctl reset-failed "$UNIT" "$MOUNT_UNIT" 2> /dev/null
   fi
-  rm -rf "$STATE" "$OUT/src" /usr/local/bin/nasdisk "$CONF" "$SECRET"
+  rm -rf "$STATE" "$OUT/src" /usr/local/bin/nasdisk "/etc/nasdisk/$NAME".* "$SECRET"
   rmdir "$MNT" /etc/nasdisk 2> /dev/null
+  # The nbd module, if the service loaded it (at install, or at boot) and
+  # no device is attached.
+  if [ "$(get nbd_before)" = not-loaded ] && [ -d /sys/module/nbd ] && ! compgen -G "/sys/block/nbd*/pid" > /dev/null; then
+    rmmod nbd 2> /dev/null && log "unloaded the nbd module"
+  fi
   find /var/lib/apport/coredump /var/lib/systemd/coredump /var/crash -maxdepth 1 -type f -name '*nasdisk*' \
     -newer "$OUT/state" -print -delete 2> /dev/null | sed 's/^/removed core dump /' >> "$LOG"
   log "removed the service, its units and files, the cache and the test data"
@@ -189,6 +195,7 @@ prepare() {
     echo "bin=$BIN"
     echo "boot_id=$(cat /proc/sys/kernel/random/boot_id)"
     echo "hold=$HOLD"
+    echo "nbd_before=$([ -d /sys/module/nbd ] && echo loaded || echo not-loaded)"
   } > "$OUT/state"
   {
     echo "# nasdisk restart test on $(uname -m), kernel $(uname -r), $(systemctl --version | head -1)"
@@ -340,7 +347,7 @@ check_after() {
     result INFO "shutdown unmount" "systemd unmounted $MNT before the service stopped"
   else
     result INFO "shutdown unmount" "systemd could not unmount $MNT, which was in use:" \
-      "$(grep -iE 'target is busy|Failed unmounting' "$OUT/shutdown-journal.txt" | head -n 1 | cut -d' ' -f4- | head -c 160)"
+      "$(grep -iE 'target is busy|Failed unmounting' "$OUT/shutdown-journal.txt" | head -n 1 | cut -d' ' -f6- | head -c 160)"
   fi
   if [ -n "$t_reboot" ] && [ -n "$t_end" ]; then
     result INFO "shutdown time" "the old boot's journal ends $(secs "$t_reboot" "$t_end") s after the restart began;" \
@@ -396,6 +403,17 @@ check_after() {
   fi
   journalctl -b -u "$UNIT" -u "$MOUNT_UNIT" -o short-precise --no-pager > "$OUT/boot-journal.txt" 2>&1
   remove_all
+  local left=
+  for i in /usr/local/bin/nasdisk "/etc/systemd/system/$UNIT" "/etc/systemd/system/$MOUNT_UNIT" "$SECRET" \
+    "/etc/systemd/system/$DEV_UNIT.d" "/etc/udev/rules.d/61-nasdisk-$NAME.rules" "$STATE" "$MNT" /etc/nasdisk/"$NAME".*; do
+    [ -e "$i" ] && left="$left $i"
+  done
+  if [ "$(get nbd_before)" = not-loaded ] && [ -d /sys/module/nbd ]; then left="$left (the nbd module)"; fi
+  if [ -z "$left" ]; then
+    result PASS "nothing left" "the service, units, rule, program, configuration, cache and mount point are gone"
+  else
+    result FAIL "nothing left" "still there:$left"
+  fi
   finish check
   [ "$FAILED" = 0 ]
 }
