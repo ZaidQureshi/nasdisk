@@ -59,7 +59,25 @@ mibps() { awk -v m="$1" -v a="$2" -v b="$3" 'BEGIN { printf "%.0f MiB/s", m / (b
 result() { # result PASS|FAIL step detail
   echo "| $2 | $1 | $3 |" >> "$SUMMARY"
   log "$1: $2: $3"
-  if [ "$1" = PASS ]; then PASSED=$((PASSED + 1)); else FAILED=$((FAILED + 1)); fi
+  if [ "$1" = PASS ]; then PASSED=$((PASSED + 1)); else
+    FAILED=$((FAILED + 1))
+    [ "$SERVES" -gt 0 ] && grep -vE 'INFO  last [0-9]+ s:' "$OUT/serve-$SERVES.log" | tail -n 15 | tee -a "$LOG"
+  fi
+}
+# wait_job PID SECONDS: the job's exit status, or 124 once SECONDS passed
+# (the job is killed then).
+wait_job() {
+  local left=$(($2 * 10))
+  while kill -0 "$1" 2> /dev/null; do
+    if [ "$left" -le 0 ]; then
+      kill -9 $(pgrep -P "$1") "$1" 2> /dev/null
+      wait "$1" 2> /dev/null
+      return 124
+    fi
+    sleep 0.1
+    left=$((left - 1))
+  done
+  wait "$1"
 }
 check() { # check step detail command...
   local step=$1 detail=$2
@@ -126,10 +144,10 @@ make_data() {
 }
 
 verify() { # verify DIR: every file of the manifest, read back
-  (cd "$1" && sha256sum --quiet -c "$OUT/manifest.txt")
+  (cd "$1" && timeout -k 5 600 sha256sum --quiet -c "$OUT/manifest.txt")
 }
 
-drop_caches() { sync; echo 3 > /proc/sys/vm/drop_caches; }
+drop_caches() { timeout -k 5 300 sync; echo 3 > /proc/sys/vm/drop_caches; }
 
 io_errors_since() { # I/O errors and file system complaints since mark $1
   dmesg | tail -n +"$(($1 + 1))" | grep -iE "(I/O error|EXT4-fs (error|warning)|Buffer I/O)" || true
@@ -137,7 +155,7 @@ io_errors_since() { # I/O errors and file system complaints since mark $1
 dmesg_mark() { dmesg | wc -l; }
 
 cleanup() {
-  mountpoint -q "$MNT" && umount "$MNT"
+  mountpoint -q "$MNT" && timeout -k 5 150 umount "$MNT"
   if [ -n "$SERVE_PID" ] && kill -0 "$SERVE_PID" 2> /dev/null; then
     "$BIN" stop -c "$CONF" >> "$LOG" 2>&1 || kill -9 "$SERVE_PID"
   fi
@@ -183,8 +201,8 @@ if ! serve_start; then
   exit 1
 fi
 result PASS attach "serving as $DEV"
-check mkfs "ext4 on $DEV" mkfs.ext4 -q -F "$DEV"
-check mount "mounted" mount "$DEV" "$MNT"
+check mkfs "ext4 on $DEV" timeout -k 5 300 mkfs.ext4 -q -F "$DEV"
+check mount "mounted" timeout -k 5 60 mount "$DEV" "$MNT"
 "$BIN" status -c "$CONF" >> "$LOG" 2>&1
 
 # A: kill serve during a copy.
@@ -201,7 +219,7 @@ if serve_start && serve_log | grep -q "took back $DEV"; then
 else
   result FAIL "A re-attach" "serve $SERVES did not take back the device"
 fi
-if wait "$CP"; then
+if wait_job "$CP" 600; then
   result PASS "A copy" "finished in $(secs "$t0" "$(now)") s despite the kill"
 else
   result FAIL "A copy" "cp or sync failed: $(tail -n 3 "$OUT/copy-a.log" | tr '\n' ' ')"
@@ -222,7 +240,8 @@ else
 fi
 
 # C: stop and warm start.
-umount "$MNT"
+timeout -k 5 300 umount "$MNT"
+udevadm settle 2> /dev/null
 if out=$("$BIN" stop -c "$CONF" 2>&1) && wait_gone "$SERVE_PID" 30; then
   result PASS "C stop" "$out"
 else
@@ -238,7 +257,7 @@ warm=$(serve_log | grep -o "warm start: [0-9]* cached lines" | head -1)
 if [ -n "$warm" ]; then result PASS "C warm start" "$warm"; else
   result FAIL "C warm start" "$(serve_log | grep -E 'cold start|warm start' | head -1)"
 fi
-mount "$DEV" "$MNT"
+timeout -k 5 60 mount "$DEV" "$MNT"
 drop_caches
 t0=$(now)
 check "C verify" "every file reads back intact" verify "$MNT/a"
@@ -255,7 +274,7 @@ log "NAS paused for $PAUSE_SECS s"
 sleep "$PAUSE_SECS"
 kill -CONT "$NAS_PID"
 log "NAS resumed"
-if wait "$CP"; then
+if wait_job "$CP" 600; then
   result PASS "F copy" "finished in $(secs "$t0" "$(now)") s with the NAS away for $PAUSE_SECS s"
 else
   result FAIL "F copy" "cp or sync failed: $(tail -n 3 "$OUT/copy-b.log" | tr '\n' ' ')"
@@ -269,14 +288,15 @@ serve_log | grep -E "NAS|logged in" | tail -n 8 >> "$LOG"
 
 # H: write speed into the write log, for the record.
 t0=$(now)
-dd if=/dev/zero of="$MNT/big" bs=4M count=64 oflag=direct status=none && sync -f "$MNT/big"
+timeout -k 5 600 dd if=/dev/zero of="$MNT/big" bs=4M count=64 oflag=direct status=none && timeout -k 5 300 sync -f "$MNT/big"
 write_speed=$(mibps 256 "$t0" "$(now)")
 rm -f "$MNT/big"
 
 # D: detach, empty the cache, cold start.
-umount "$MNT"
+timeout -k 5 300 umount "$MNT"
+udevadm settle 2> /dev/null
 t0=$(now)
-if out=$("$BIN" detach -c "$CONF" 2>&1) && echo "$out" | grep -q "^Detached" && wait_gone "$SERVE_PID" 30; then
+if out=$(timeout -k 5 900 "$BIN" detach -c "$CONF" 2>&1) && echo "$out" | grep -q "^Detached" && wait_gone "$SERVE_PID" 30; then
   result PASS "D detach" "everything written back in $(secs "$t0" "$(now)") s"
 else
   result FAIL "D detach" "$(echo "$out" | tail -n 2 | tr '\n' ' ')"
@@ -286,18 +306,19 @@ serve_start
 if serve_log | grep -q "cold start"; then result PASS "D cold start" "$(serve_log | grep -o 'cold start.*' | head -1)"; else
   result FAIL "D cold start" "not a cold start"
 fi
-check "D fsck" "ext4 is clean" fsck.ext4 -fn "$DEV"
-mount "$DEV" "$MNT"
+check "D fsck" "ext4 is clean" timeout -k 5 600 fsck.ext4 -fn "$DEV"
+timeout -k 5 60 mount "$DEV" "$MNT"
 drop_caches
 t0=$(now)
-check "D verify cold" "every file reads back intact from the NAS" sh -c "cd '$MNT/a' && sha256sum --quiet -c '$OUT/manifest.txt' && cd '$MNT/b' && sha256sum --quiet -c '$OUT/manifest.txt'"
+check "D verify cold" "every file reads back intact from the NAS" sh -c "verify() { cd \"\$1\" && timeout -k 5 600 sha256sum --quiet -c '$OUT/manifest.txt'; }; verify '$MNT/a' && verify '$MNT/b'"
 cold_read=$(mibps $((DATA_MIB * 2)) "$t0" "$(now)")
 drop_caches
 t0=$(now)
-check "D verify warm" "and again from the SSD cache" sh -c "cd '$MNT/a' && sha256sum --quiet -c '$OUT/manifest.txt' && cd '$MNT/b' && sha256sum --quiet -c '$OUT/manifest.txt'"
+check "D verify warm" "and again from the SSD cache" sh -c "verify() { cd \"\$1\" && timeout -k 5 600 sha256sum --quiet -c '$OUT/manifest.txt'; }; verify '$MNT/a' && verify '$MNT/b'"
 warm_read2=$(mibps $((DATA_MIB * 2)) "$t0" "$(now)")
 result PASS "H speeds" "reads through sha256sum: cold $cold_read, warm $warm_read2 (and $warm_read after a restart); direct writes $write_speed"
-umount "$MNT"
+timeout -k 5 300 umount "$MNT"
+udevadm settle 2> /dev/null
 if out=$("$BIN" stop -c "$CONF" 2>&1) && wait_gone "$SERVE_PID" 30; then
   result PASS "end" "stopped: $out"
 else

@@ -45,6 +45,9 @@ const LOGICAL_BLOCK: u64 = 512;
 /// How long a stop waits for requests in flight before it is refused.
 const DRAIN_WAIT: Duration = Duration::from_secs(10);
 
+/// How long a stop waits for an open of the device to go away.
+const IN_USE_WAIT: Duration = Duration::from_secs(3);
+
 /// The served disk as /dev/nbdN.
 pub(crate) struct Nbd {
     index: u32,
@@ -231,8 +234,14 @@ impl Nbd {
             return Ok(());
         }
         let dev = self.device();
-        if let Some(why) = self.in_use() {
-            return Err(why);
+        // udev and blkid open a device for a moment after every change: an
+        // open that does not last is no reason to refuse. A mount is.
+        let t = Instant::now();
+        while let Some(why) = self.in_use() {
+            if t.elapsed() >= IN_USE_WAIT || !mount_points(self.index).is_empty() {
+                return Err(why);
+            }
+            std::thread::sleep(Duration::from_millis(100));
         }
         // Claim the device while detaching it, so that nothing mounts it
         // between the check and the detach.

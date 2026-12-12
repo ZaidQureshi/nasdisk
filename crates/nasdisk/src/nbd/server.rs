@@ -46,7 +46,8 @@ const EINVAL: u32 = 22;
 /// The largest piece of a request handed to the engine at once.
 const MAX_ENGINE_IO: usize = 8 << 20;
 
-/// The largest request taken; the kernel sends at most 32 MiB.
+/// The largest read or write taken; the kernel sends at most 32 MiB. A trim
+/// can be up to 4 GiB: it carries no data.
 const MAX_REQUEST: u32 = 64 << 20;
 
 /// Write data the reader may hold before it waits for the workers.
@@ -337,8 +338,8 @@ fn receive(sh: &Shared, sock: UnixStream) {
         if cmd == CMD_DISC {
             break "the kernel disconnected the device".to_string();
         }
-        if len > MAX_REQUEST {
-            break format!("a request of {len} bytes");
+        if len > MAX_REQUEST && (cmd == CMD_READ || cmd == CMD_WRITE) {
+            break format!("a {} of {len} bytes", name(cmd));
         }
         let mut req = Request { cmd, flags, cookie, from, len, data: None, received: Instant::now() };
         if cmd == CMD_WRITE {
@@ -492,6 +493,10 @@ mod tests {
         assert_eq!(k.reply(0).1, 0);
         k.send(CMD_READ, 0, 5, 1 << 20, &[], 4096);
         assert!(k.reply(4096).2.iter().all(|&b| b == 0));
+        // A trim of the whole disk, as mkfs sends: far larger than any read
+        // or write.
+        k.send(CMD_TRIM, 0, 40, 0, &[], SIZE as u32);
+        assert_eq!(k.reply(0).1, 0);
         // Past the end, and an unknown command: errors, and the connection
         // goes on.
         k.send(CMD_READ, 0, 6, _e.virtual_size(), &[], 4096);
@@ -500,7 +505,7 @@ mod tests {
         assert_eq!(k.reply(0).1, EINVAL);
         k.send(CMD_READ, 0, 8, 0, &[], 512);
         assert_eq!(k.reply(512).1, 0);
-        assert_eq!(s.stats().commands, 8);
+        assert_eq!(s.stats().commands, 9);
         assert_eq!(s.errors_and_holds().0, 2);
         // DISC ends the connection.
         k.send(CMD_DISC, 0, 9, 0, &[], 0);
@@ -538,6 +543,11 @@ mod tests {
             seen += 1;
         }
         assert_eq!(seen, 64);
+        // A worker counts its request done just after the reply went out.
+        let t = Instant::now();
+        while s.in_flight() != (0, 0) && t.elapsed() < Duration::from_secs(5) {
+            thread::sleep(Duration::from_millis(1));
+        }
         assert_eq!(s.in_flight(), (0, 0));
         s.stop("test over");
     }
