@@ -1,9 +1,10 @@
 <#
 .SYNOPSIS
     Measures a nasdisk drive's cached reads under each of several sets of
-    settings (tcp_send_buffer, tcp_coalesce_us, tcp_send_chunk, workers):
-    a test build of nasdisk serves the drive with one set at a time while
-    DiskSpd reads a file on the drive that the cache holds.
+    settings (tcp_send_buffer, tcp_coalesce_us, tcp_send_chunk, workers,
+    iscsi_connections): a test build of nasdisk serves the drive with one
+    set at a time while DiskSpd reads a file on the drive that the cache
+    holds.
 
 .DESCRIPTION
     Must run elevated. Written for Windows PowerShell 5.1. The drive is only
@@ -23,7 +24,9 @@
        service install copies it to Program Files and starts the service.
     3. For each variant: sets its switches, with stats_interval =
        -StatsInterval, in <Name>.conf, restarts the service, and runs the
-       DiskSpd tests on -TestFile. Records each test's totals and latency
+       DiskSpd tests on -TestFile, once the drive's session has the
+       connections the variant asks for (iscsi_connections; the service
+       adds them after the start). Records each test's totals and latency
        percentiles, the Windows timer resolution while it ran, the
        system's TCP retransmissions, and the service's log lines, which
        say where the loopback connection's time went.
@@ -117,6 +120,8 @@ $AllVariants = [ordered]@{
     chunk64k         = [ordered]@{ tcp_send_chunk = '64K' }
     chunk1m          = [ordered]@{ tcp_send_chunk = '1M' }
     chunk16m         = [ordered]@{ tcp_send_chunk = '16M' }
+    conn2            = [ordered]@{ iscsi_connections = '2' }
+    conn4            = [ordered]@{ iscsi_connections = '4' }
 }
 # The tests each variant runs: reads only.
 $Tests = @(
@@ -304,6 +309,41 @@ function Start-Drive([string]$From) {
         Start-Sleep -Milliseconds 250
     }
     Write-Log ('The drive is back {0:N1} s after the start' -f ((Get-Date) - $t).TotalSeconds)
+}
+
+# The name of the drive's target, from <Name>.conf.
+function Get-DriveIqn {
+    $iqn = Get-ConfValue $script:OrigConf 'iqn'
+    if ($iqn) { return $iqn }
+    $n = Get-ConfValue $script:OrigConf 'name'
+    if (-not $n) { $n = 'nasdisk' }
+    return "iqn.2026-12.local.nasdisk:$($n.ToLower())"
+}
+
+# How many connections the drive's session has now (0 without one).
+function Get-DriveConnections {
+    $iqn = Get-DriveIqn
+    $s = @(Get-IscsiSession -ErrorAction SilentlyContinue | Where-Object { $_.TargetNodeAddress -eq $iqn -and $_.IsConnected })
+    if ($s.Count -eq 0) { return 0 }
+    if ($s[0].PSObject.Properties['NumberOfConnections']) { return [int]$s[0].NumberOfConnections }
+    return @($s[0] | Get-IscsiConnection -ErrorAction SilentlyContinue).Count
+}
+
+# Waits until the drive's session has the connections $Variant asks for
+# (iscsi_connections, else the saved configuration's; the service adds
+# them within seconds of the start), and notes how many it has.
+function Wait-Connections([string]$Variant) {
+    $want = $AllVariants[$Variant]['iscsi_connections']
+    if (-not $want) { $want = Get-ConfValue $script:OrigConf 'iscsi_connections' }
+    $want = if ($want) { [int]$want } else { 1 }
+    $t = Get-Date
+    while (($n = Get-DriveConnections) -lt $want) {
+        if (((Get-Date) - $t).TotalSeconds -gt 60) {
+            throw "The drive's session has $n connection(s), not $want, a minute after the start"
+        }
+        Start-Sleep -Milliseconds 500
+    }
+    Add-Note ('  the drive''s session has {0} connection(s), {1:N1} s after the drive came back' -f $n, ((Get-Date) - $t).TotalSeconds)
 }
 
 # Writes the configuration with a variant's switches: the original, less
@@ -538,9 +578,10 @@ function Invoke-Round([string]$Label, [string]$Variant, [string]$From) {
     Write-VariantConf $Variant
     $offset = Get-LogLength
     Start-Drive $From
+    Wait-Connections $Variant
     # What the service said about the switches.
     foreach ($l in ((Read-LogSince $offset) -split "`r?`n")) {
-        if ($l -match 'TCP send buffer|cannot|WARN|ERROR') {
+        if ($l -match 'TCP send buffer|connection\(s\)|cannot|WARN|ERROR') {
             Add-Note "  service: $(($l -replace '^\S+ \S+\s+', '').Trim())"
         }
     }

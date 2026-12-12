@@ -128,6 +128,23 @@ an order that keeps the NAS copy consistent at every moment. With
 caches reads, so losing the SSD can never lose data. See
 [write-back.md](write-back.md).
 
+**Several connections (`iscsi_connections`).** By default Windows reaches
+the drive over one loopback connection. With `iscsi_connections = 2` (up
+to 8) the service adds connections to the drive's session (iSCSI MC/S),
+and Windows spreads the reads over them. On a Windows 11 test PC, with
+every read from the SSD (DiskSpd, one thread; averages of 3 rounds):
+
+| | 1 connection | 2 | 4 |
+|---|---|---|---|
+| 4 KiB random, 4 in flight | 25,000 reads/s | 26,000 | 32,900 |
+| 4 KiB random, 32 in flight | 79,200 reads/s | 57,000 | 49,100 |
+| 1 MiB sequential, 8 in flight | 4,430 MiB/s | 2,940 | 3,390 |
+
+With 32 small reads in flight, some reads also stalled for 10 to 12 ms.
+So leave it at 1 unless your own measurements say otherwise. The
+variants `conn2` and `conn4` of `scripts/speed-variants.ps1` measure
+them against your installed build.
+
 ## 5. Prepare the volume and the cache
 
 ```

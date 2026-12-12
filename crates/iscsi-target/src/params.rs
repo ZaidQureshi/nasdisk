@@ -12,6 +12,10 @@ pub struct Prefs {
     pub default_time2retain: u32,
     /// Largest data segment this target accepts (declared to the initiator).
     pub max_recv_data_segment_length: u32,
+    /// The most connections a session may have (MaxConnections). Above 1,
+    /// an initiator may add connections to a session, which share its
+    /// command window (several connections per session, MC/S).
+    pub max_connections: u32,
 }
 
 impl Default for Prefs {
@@ -25,6 +29,7 @@ impl Default for Prefs {
             default_time2wait: 2,
             default_time2retain: 0,
             max_recv_data_segment_length: 256 * 1024,
+            max_connections: 1,
         }
     }
 }
@@ -113,9 +118,9 @@ pub fn negotiate(p: &mut Params, prefs: &Prefs, key: &str, val: &str) -> Option<
             }
         }
         "MaxConnections" => match num(1, 65535) {
-            Some(_) => {
-                p.max_connections = 1;
-                "1".into()
+            Some(n) => {
+                p.max_connections = (n as u32).min(prefs.max_connections.max(1));
+                p.max_connections.to_string()
             }
             None => "Reject".into(),
         },
@@ -242,6 +247,19 @@ mod tests {
         assert_eq!(p.initiator_mrdsl, 262_144);
         assert_eq!(p.default_time2retain, 0);
         assert!(!p.initial_r2t);
+    }
+
+    #[test]
+    fn max_connections_is_the_smaller_of_the_two() {
+        let mut prefs = Prefs::default();
+        let mut p = Params::rfc_defaults(8192);
+        assert_eq!(negotiate(&mut p, &prefs, "MaxConnections", "4").unwrap(), "1");
+        assert_eq!(p.max_connections, 1);
+        prefs.max_connections = 4;
+        assert_eq!(negotiate(&mut p, &prefs, "MaxConnections", "8").unwrap(), "4");
+        assert_eq!(negotiate(&mut p, &prefs, "MaxConnections", "2").unwrap(), "2");
+        assert_eq!(p.max_connections, 2);
+        assert_eq!(negotiate(&mut p, &prefs, "MaxConnections", "0").unwrap(), "Reject");
     }
 
     #[test]

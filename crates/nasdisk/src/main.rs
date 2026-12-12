@@ -129,8 +129,10 @@ Windows, auto elsewhere; auto lets the system size it, or 64K to 64M),
 tcp_coalesce_us (100 on Windows, 0 elsewhere; up to 10000: wait that
 many microseconds for the responses of the commands running and send
 them together, as Windows' initiator stalls when responses arrive
-microseconds apart) and tcp_send_chunk (256K; 4K to 64M: the most one
-send call carries, in whole PDUs).
+microseconds apart), tcp_send_chunk (256K; 4K to 64M: the most one
+send call carries, in whole PDUs) and iscsi_connections (1; up to 8:
+connections per session, which the target allows and the Windows
+service opens for the drive).
 
 serve options:
   --login               Log the initiator in to the disk once it is
@@ -177,7 +179,7 @@ image-format options:
 image-format and image-info also take --any-bus, which allows a disk that
 is not an iSCSI disk.
 
-ram-target options:
+ram-target options (the connection uses serve's tcp_ defaults):
   --listen ADDR         Address to listen on (default 127.0.0.1:3260)
   --size SIZE           RAM disk size, e.g. 8G (default 8G; memory is used
                         only as blocks are written)
@@ -192,6 +194,11 @@ ram-target options:
   --prefault            Allocate all RAM disk memory at start (for benchmarks)
   --block-size N        Logical block size, 512 or 4096 (default 512)
   --serial TEXT         The disk's serial number (default NASDISKRAM0001)
+  --stats SECONDS       Log what the TCP stack reports about each connection
+                        this often (Windows; default 0, never)
+  --max-connections N   Connections a session may have, 1 to 16 (default 1).
+                        Above 1, an initiator may add connections to a
+                        session (MC/S), as with serve's iscsi_connections
   --chap-user NAME      With --chap-secret-file: logins need CHAP (by
                         default they need no authentication)
   --chap-secret-file F  The CHAP secret, as chap-create writes it
@@ -335,6 +342,7 @@ fn ram_target(args: &[String]) -> Result<(), String> {
     let mut serial = "NASDISKRAM0001".to_string();
     let mut chap_user = None;
     let mut chap_secret_file = None;
+    let mut stats: u64 = 0;
 
     let mut it = args.iter();
     while let Some(a) = it.next() {
@@ -365,6 +373,16 @@ fn ram_target(args: &[String]) -> Result<(), String> {
                 }
             }
             "--serial" => serial = value(&mut it, a)?.to_string(),
+            "--stats" => {
+                stats = value(&mut it, a)?.parse().map_err(|_| "--stats needs a number of seconds".to_string())?;
+            }
+            "--max-connections" => {
+                prefs.max_connections =
+                    value(&mut it, a)?.parse().map_err(|_| "--max-connections needs a number".to_string())?;
+                if !(1..=16).contains(&prefs.max_connections) {
+                    return Err("--max-connections must be between 1 and 16".into());
+                }
+            }
             "--chap-user" => chap_user = Some(value(&mut it, a)?.to_string()),
             "--chap-secret-file" => chap_secret_file = Some(value(&mut it, a)?.to_string()),
             "-v" | "--verbose" => level = (level + 1).min(logging::TRACE),
@@ -400,6 +418,11 @@ fn ram_target(args: &[String]) -> Result<(), String> {
     cfg.prefs = prefs;
     cfg.cmd_window = window;
     cfg.workers = workers;
+    // The loopback settings the service uses on Windows.
+    if cfg!(windows) {
+        cfg.send_buffer = Some(config::DEFAULT_SEND_BUFFER);
+        cfg.coalesce = Some(std::time::Duration::from_micros(config::DEFAULT_COALESCE_US.into()));
+    }
     let target = Target::new(cfg, dev);
 
     let listener = TcpListener::bind(&listen).map_err(|e| format!("cannot listen on {listen}: {e}"))?;
@@ -413,6 +436,15 @@ fn ram_target(args: &[String]) -> Result<(), String> {
         listen,
         if target.config.chap.is_some() { " with CHAP" } else { "" }
     );
+    if stats > 0 {
+        let t = target.clone();
+        std::thread::spawn(move || loop {
+            std::thread::sleep(std::time::Duration::from_secs(stats));
+            for line in t.tcp_report() {
+                info!("connection {}", line);
+            }
+        });
+    }
     iscsi_target::serve(listener, target).map_err(|e| e.to_string())
 }
 

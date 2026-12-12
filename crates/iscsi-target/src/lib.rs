@@ -3,9 +3,11 @@
 //!
 //! nasdisk listens on 127.0.0.1 so that the Windows inbox iSCSI initiator can
 //! mount a disk whose blocks come from user mode, with no third-party kernel
-//! driver. The target supports what that initiator and Linux use: one
-//! connection per session, ErrorRecoveryLevel 0, no digests, immediate and
-//! unsolicited data, and the SCSI commands in [`scsi`].
+//! driver. The target supports what that initiator and Linux use:
+//! ErrorRecoveryLevel 0, no digests, immediate and unsolicited data, and the
+//! SCSI commands in [`scsi`]. Sessions have one connection unless
+//! [`params::Prefs::max_connections`] allows more (several connections per
+//! session, MC/S: see the `session` module).
 
 pub mod logging;
 
@@ -20,6 +22,7 @@ pub mod peer;
 pub mod random;
 pub mod scsi;
 mod sendq;
+mod session;
 pub mod text;
 pub mod wire;
 
@@ -156,6 +159,9 @@ pub struct Target {
     next_conn: AtomicU64,
     /// Each open connection's TCP statistics at the last report.
     tcp_last: Mutex<HashMap<u64, wire::TcpInfo>>,
+    /// Sessions that may have several connections, by TSIH, while they have
+    /// any.
+    pub(crate) sessions: Mutex<HashMap<u16, Arc<session::Session>>>,
 }
 
 impl Target {
@@ -178,6 +184,7 @@ impl Target {
             conns: Mutex::new(HashMap::new()),
             next_conn: AtomicU64::new(1),
             tcp_last: Mutex::new(HashMap::new()),
+            sessions: Mutex::new(HashMap::new()),
         })
     }
 
@@ -216,7 +223,8 @@ impl Target {
         let mut out = Vec::new();
         for (id, s) in conns.iter() {
             if let Ok(info) = wire::tcp_info(s) {
-                out.push(info.describe(last.get(id)));
+                let peer = s.peer_addr().map(|a| a.to_string()).unwrap_or_default();
+                out.push(format!("{} {}", peer, info.describe(last.get(id))));
                 last.insert(*id, info);
             }
         }
@@ -226,6 +234,15 @@ impl Target {
     /// Connections whose threads are still running.
     pub fn connections(&self) -> usize {
         self.conns.lock().unwrap_or_else(|e| e.into_inner()).len()
+    }
+
+    /// For each session that may have several connections, its TSIH and
+    /// how many connections it has.
+    pub fn session_connections(&self) -> Vec<(u16, usize)> {
+        let sessions = self.sessions.lock().unwrap_or_else(|e| e.into_inner());
+        let mut out: Vec<(u16, usize)> = sessions.values().map(|s| (s.tsih, s.connections())).collect();
+        out.sort_unstable();
+        out
     }
 
     /// A new nonzero target session identifying handle.

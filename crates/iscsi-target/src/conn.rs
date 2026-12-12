@@ -2,12 +2,14 @@
 //!
 //! The reading thread parses PDUs, collects Data-Out, executes SCSI commands
 //! and hands everything it wants to send to a writer thread. Only the writer
-//! assigns StatSN, so status numbers always go out in order.
+//! assigns StatSN, so status numbers always go out in order. A connection
+//! may share its session with others (see the `session` module).
 
 use crate::params::{self, Params};
 use crate::pdu::{self, op, reject, Bhs, RESERVED_TAG};
 use crate::scsi::{status, Outcome, Sense};
 use crate::sendq::{self, SendQueue};
+use crate::session::{Fence, Membership, Running, Seq, Session, Sn};
 use crate::text;
 use crate::wire;
 use crate::{debug, info, trace, warn, Target};
@@ -16,7 +18,7 @@ use std::collections::HashMap;
 use std::io::{self, Read, Write};
 use std::net::{Shutdown, SocketAddr, TcpStream};
 use std::panic::{catch_unwind, AssertUnwindSafe};
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender, TryRecvError};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
@@ -30,6 +32,12 @@ pub enum SessionType {
     Discovery,
 }
 
+/// How long a connection of a session of several connections waits, after
+/// it has closed, for its commands still running before it leaves the
+/// session. Until it leaves, a new session for the same initiator waits
+/// for it (see `Target::reinstate`).
+const DRAIN_WAIT: Duration = Duration::from_secs(60);
+
 /// Outcome of a successful login.
 pub struct LoginResult {
     pub session_type: SessionType,
@@ -40,93 +48,24 @@ pub struct LoginResult {
     /// CmdSN of the first command in the full feature phase.
     pub cmd_sn: u32,
     pub tsih: u16,
+    /// The connection's CID.
+    pub cid: u16,
+    /// Whether this connection was added to a session another connection
+    /// started.
+    pub joined: bool,
+    /// The connection's place in a session that may have several
+    /// connections.
+    pub(crate) member: Option<Membership>,
 }
 
-/// Command sequence numbers, shared by reader and writer.
-struct Seq {
-    exp_cmd_sn: AtomicU32,
-    window: u32,
-    /// Commands handed to the worker pool and not finished yet. They use up
-    /// the command window, which keeps the work queued per session bounded.
-    running: AtomicU32,
-}
-
-impl Seq {
-    fn exp(&self) -> u32 {
-        self.exp_cmd_sn.load(Ordering::Acquire)
-    }
-
-    /// MaxCmdSN to advertise. ExpCmdSN - 1 closes the window. Initiators
-    /// ignore a MaxCmdSN lower than one they have seen, so a smaller value
-    /// only stops the window from growing.
-    fn max(&self) -> u32 {
-        let free = self.window.saturating_sub(self.running.load(Ordering::Acquire));
-        self.exp().wrapping_add(free).wrapping_sub(1)
-    }
-}
-
-/// Commands running on the worker pool, and task management responses
-/// that wait for some of them to finish.
-#[derive(Default)]
-struct Running {
-    tasks: Mutex<Tasks>,
-}
-
-#[derive(Default)]
-struct Tasks {
-    /// Commands on the pool by ITT. The flag is set when a task management
-    /// function aborts the command: its response is then dropped.
-    running: HashMap<u32, bool>,
-    /// Task management responses that go out once the commands they
-    /// aborted have finished.
-    deferred: Vec<Deferred>,
-}
-
-/// A task management response waiting for aborted commands.
-struct Deferred {
-    itt: u32,
-    response: u8,
-    close: bool,
-    /// The aborted commands still running.
-    left: Vec<u32>,
-}
-
-impl Tasks {
-    /// Marks the running commands among `itts` aborted. If any of them is
-    /// still running, the response `tmf` is kept until they have all
-    /// finished and true is returned; the connection reads on meanwhile.
-    fn abort(&mut self, itts: impl IntoIterator<Item = u32>, tmf: (u32, u8, bool)) -> bool {
-        let mut left = Vec::new();
-        for itt in itts {
-            if let Some(aborted) = self.running.get_mut(&itt) {
-                *aborted = true;
-                left.push(itt);
-            }
-        }
-        if left.is_empty() {
-            return false;
-        }
-        let (itt, response, close) = tmf;
-        self.deferred.push(Deferred { itt, response, close, left });
-        true
-    }
-
-    /// Forgets a finished command; returns whether it was aborted, and the
-    /// task management responses that were waiting only for it.
-    fn finished(&mut self, itt: u32) -> (bool, Vec<Out>) {
-        let aborted = self.running.remove(&itt).unwrap_or(false);
-        let mut ready = Vec::new();
-        if aborted {
-            self.deferred.retain_mut(|d| {
-                d.left.retain(|&i| i != itt);
-                if d.left.is_empty() {
-                    ready.push(Out::Tmf { itt: d.itt, response: d.response, close: d.close });
-                }
-                !d.left.is_empty()
-            });
-        }
-        (aborted, ready)
-    }
+/// This connection's place in a session of several connections.
+struct Mcs {
+    session: Arc<Session>,
+    /// The connection's id among the session's connections.
+    id: u64,
+    cid: u16,
+    /// Set once the connection is logged out (see `Membership`).
+    logged_out: Arc<AtomicBool>,
 }
 
 /// Something for the writer to send.
@@ -171,9 +110,11 @@ enum Out {
         fin: bool,
         data: Vec<u8>,
     },
+    /// A logout response; `close` ends the connection after it.
     Logout {
         itt: u32,
         response: u8,
+        close: bool,
     },
     Reject {
         reason: u8,
@@ -257,32 +198,53 @@ pub fn run(stream: TcpStream, target: Arc<Target>) -> io::Result<()> {
     let mut rd = pdu::PduReader::new(Counted { inner: stream.try_clone()?, target: target.clone() }, 256 * 1024);
     let mut wr = stream.try_clone()?;
 
-    let login = match login(&mut rd, &mut wr, &target)? {
+    let mut login = match login(&mut rd, &mut wr, &target)? {
         Some(l) => l,
         None => {
             let _ = stream.shutdown(Shutdown::Both);
             return Ok(());
         }
     };
-    info!(
-        "{}: {:?} session from {} (TSIH {}), burst {}/{}, data segments {}/{}, InitialR2T {}, ImmediateData {}",
-        peer,
-        login.session_type,
-        login.initiator,
-        login.tsih,
-        login.params.first_burst_length,
-        login.params.max_burst_length,
-        login.params.target_mrdsl,
-        login.params.initiator_mrdsl,
-        login.params.initial_r2t,
-        login.params.immediate_data,
-    );
-
-    let seq = Arc::new(Seq {
-        exp_cmd_sn: AtomicU32::new(login.cmd_sn),
-        window: target.config.cmd_window,
-        running: AtomicU32::new(0),
-    });
+    if login.joined {
+        info!(
+            "{}: connection {} joins session TSIH {} of {}, data segments {}/{}",
+            peer, login.cid, login.tsih, login.initiator, login.params.target_mrdsl, login.params.initiator_mrdsl,
+        );
+    } else {
+        info!(
+            "{}: {:?} session from {} (TSIH {}), burst {}/{}, data segments {}/{}, InitialR2T {}, ImmediateData {}",
+            peer,
+            login.session_type,
+            login.initiator,
+            login.tsih,
+            login.params.first_burst_length,
+            login.params.max_burst_length,
+            login.params.target_mrdsl,
+            login.params.initiator_mrdsl,
+            login.params.initial_r2t,
+            login.params.immediate_data,
+        );
+    }
+    // In a session of several connections, the connection's place in it;
+    // dropped last, once its commands have finished.
+    let member = login.member.take();
+    let running = Arc::new(Running::default());
+    let (seq, mcs) = match &member {
+        None => (Arc::new(Seq::new(login.cmd_sn, target.config.cmd_window, false)), None),
+        Some(m) => {
+            if !login.joined {
+                info!("{}: session TSIH {} may have {} connections", peer, login.tsih, login.params.max_connections);
+            }
+            if !m.attach(stream.try_clone()?, running.clone()) {
+                info!("{}: session TSIH {} ended during the login", peer, login.tsih);
+                let _ = stream.shutdown(Shutdown::Both);
+                return Ok(());
+            }
+            let mcs =
+                Mcs { session: m.session().clone(), id: m.id(), cid: login.cid, logged_out: m.logged_out().clone() };
+            (m.session().seq.clone(), Some(mcs))
+        }
+    };
     let pool = Arc::new(BufPool::new(64, 32 * 1024 * 1024));
     let flow = Arc::new(Mutex::new(Flow::default()));
     let (tx, rx) = mpsc::channel::<Out>();
@@ -300,7 +262,7 @@ pub fn run(stream: TcpStream, target: Arc<Target>) -> io::Result<()> {
 
     let mut ffp = Ffp {
         target: target.clone(),
-        running: Arc::new(Running::default()),
+        running: running.clone(),
         params: login.params,
         session_type: login.session_type,
         seq,
@@ -311,12 +273,29 @@ pub fn run(stream: TcpStream, target: Arc<Target>) -> io::Result<()> {
         local,
         text_accum: Vec::new(),
         arrived: Instant::now(),
-        flow,
+        flow: flow.clone(),
+        mcs,
     };
     let res = ffp.run(&mut rd);
     if let Err(e) = &res {
         debug!("{}: reader stopped: {}", peer, e);
         let _ = stream.shutdown(Shutdown::Both);
+    }
+    // In a session of several connections: whether this one closed between
+    // requests, with no write waiting for data and no command running. Its
+    // last responses may still be on their way out, which is checked once
+    // the writer has finished.
+    let quiet = member.is_some() && res.is_ok() && {
+        ffp.drop_doomed();
+        ffp.pending.is_empty() && running.lock().running.is_empty()
+    };
+    if let (Some(m), false) = (&member, quiet) {
+        // ErrorRecoveryLevel 0: a connection that fails, or ends without a
+        // logout while it has tasks, takes its session, and the session's
+        // other connections, with it; the initiator then logs in again
+        // rather than wait for tasks, or commands, the connection took with
+        // it.
+        m.end_unless_logged_out();
     }
     drop(ffp); // closes the channel, so the writer finishes and exits
     match wh.join() {
@@ -326,6 +305,24 @@ pub fn run(stream: TcpStream, target: Arc<Target>) -> io::Result<()> {
     }
     let _ = stream.shutdown(Shutdown::Both);
     info!("{}: connection closed", peer);
+    if let Some(m) = member {
+        if quiet {
+            if lock(&flow).busy == 0 {
+                // Every response went out: nothing is lost with the
+                // connection, and the session goes on without it.
+                m.logged_out().store(true, Ordering::Release);
+            } else {
+                m.end_unless_logged_out();
+            }
+        }
+        // The session stays open until the commands still running have
+        // finished, so that none of them changes the disk after a new
+        // session for the same initiator has started.
+        if !running.wait_finished(DRAIN_WAIT) {
+            warn!("{}: commands still running after {} s; leaving the session anyway", peer, DRAIN_WAIT.as_secs());
+        }
+        drop(m);
+    }
     if login.session_type == SessionType::Normal {
         info!("{}: commands since the target started: {}", peer, target.lun.stats.summary());
     }
@@ -336,8 +333,8 @@ struct LoginResponse<'a> {
     req: &'a Bhs,
     flags: u8,
     stat_sn: u32,
-    cmd_sn: u32,
-    window: u32,
+    /// ExpCmdSN and MaxCmdSN.
+    cmd_sns: (u32, u32),
     tsih: u16,
     status_class: u8,
     status_detail: u8,
@@ -353,8 +350,8 @@ fn send_login_response<W: Write>(w: &mut W, r: LoginResponse<'_>, data: &[u8]) -
     h.set_u16(14, r.tsih);
     h.set_itt(r.req.itt());
     h.set_u32(24, r.stat_sn);
-    h.set_u32(28, r.cmd_sn);
-    h.set_u32(32, r.cmd_sn.wrapping_add(r.window.saturating_sub(1)));
+    h.set_u32(28, r.cmd_sns.0);
+    h.set_u32(32, r.cmd_sns.1);
     h.set_u8(36, r.status_class);
     h.set_u8(37, r.status_detail);
     pdu::write_pdu(w, &h, data)?;
@@ -374,9 +371,18 @@ enum Auth {
     Done,
 }
 
+/// ExpCmdSN and MaxCmdSN for a login response: the session's, for a
+/// connection being added to one; else from the login's CmdSN.
+fn login_cmd_sns(joining: Option<&Session>, cmd_sn: u32, window: u32) -> (u32, u32) {
+    match joining {
+        Some(s) => (s.seq.exp(), s.seq.max()),
+        None => (cmd_sn, cmd_sn.wrapping_add(window.saturating_sub(1))),
+    }
+}
+
 /// Runs the login phase. Returns `None` when the login was refused (the
 /// refusal has already been sent).
-pub fn login<R: Read, W: Write>(rd: &mut R, wr: &mut W, target: &Target) -> io::Result<Option<LoginResult>> {
+pub fn login<R: Read, W: Write>(rd: &mut R, wr: &mut W, target: &Arc<Target>) -> io::Result<Option<LoginResult>> {
     let prefs = &target.config.prefs;
     let window = target.config.cmd_window;
     let mut params = Params::rfc_defaults(prefs.max_recv_data_segment_length);
@@ -391,6 +397,10 @@ pub fn login<R: Read, W: Write>(rd: &mut R, wr: &mut W, target: &Target) -> io::
     let mut sent_alias = false;
     let mut text_accum: Vec<u8> = Vec::new();
     let mut auth = Auth::Pending;
+    let mut isid = [0u8; 6];
+    let mut cid: u16 = 0;
+    // The session a connection being added joins.
+    let mut joining: Option<Arc<Session>> = None;
 
     loop {
         let bhs = pdu::read_bhs(rd)?;
@@ -424,8 +434,28 @@ pub fn login<R: Read, W: Write>(rd: &mut R, wr: &mut W, target: &Target) -> io::
             if version_min > 0 {
                 fail!(0x02, 0x05); // unsupported version
             }
-            if bhs.u16_at(14) != 0 {
-                fail!(0x02, 0x0a); // session does not exist
+            isid.copy_from_slice(&bhs.0[8..14]);
+            cid = bhs.u16_at(20);
+            let tsih = bhs.u16_at(14);
+            if tsih != 0 {
+                // A connection being added to a session. Refusals: 0x06 too
+                // many connections, 0x0a session does not exist.
+                let found = target.session(tsih);
+                let verdict = match &found {
+                    None => Err((0x0a, "no such session open to more connections")),
+                    Some(s) => s.may_join(&isid, cid),
+                };
+                info!(
+                    "login adds connection {} to session TSIH {} (ISID {:02x?}): {}",
+                    cid,
+                    tsih,
+                    isid,
+                    verdict.map_or_else(|(_, why)| why, |()| "joining")
+                );
+                match verdict {
+                    Ok(()) => joining = found,
+                    Err((detail, _)) => fail!(0x02, detail),
+                }
             }
         }
 
@@ -438,9 +468,8 @@ pub fn login<R: Read, W: Write>(rd: &mut R, wr: &mut W, target: &Target) -> io::
                     req: &bhs,
                     flags: csg << 2,
                     stat_sn,
-                    cmd_sn,
-                    window,
-                    tsih: 0,
+                    cmd_sns: login_cmd_sns(joining.as_deref(), cmd_sn, window),
+                    tsih: joining.as_ref().map_or(0, |s| s.tsih),
                     status_class: 0,
                     status_detail: 0,
                 },
@@ -463,6 +492,9 @@ pub fn login<R: Read, W: Write>(rd: &mut R, wr: &mut W, target: &Target) -> io::
                 continue;
             }
             trace!("login key {}={}", k, v);
+            if k == "MaxConnections" && prefs.max_connections > 1 {
+                info!("login offers MaxConnections={} (this target allows {})", v, prefs.max_connections);
+            }
             match k.as_str() {
                 "InitiatorName" => initiator = Some(v),
                 "InitiatorAlias" => {}
@@ -488,6 +520,12 @@ pub fn login<R: Read, W: Write>(rd: &mut R, wr: &mut W, target: &Target) -> io::
             fail!(0x02, 0x07); // missing parameter
         }
         let stype = session_type.unwrap_or(SessionType::Normal);
+        if let Some(s) = &joining {
+            if first && (initiator.as_deref() != Some(s.initiator.as_str()) || stype != SessionType::Normal) {
+                info!("refusing the added connection: another initiator name or session type");
+                fail!(0x02, 0x0a); // session does not exist
+            }
+        }
 
         // Authentication (RFC 7143, 12.1.3). With CHAP configured, normal
         // sessions must pass it before leaving the security stage.
@@ -585,15 +623,51 @@ pub fn login<R: Read, W: Write>(rd: &mut R, wr: &mut W, target: &Target) -> io::
         } else {
             (csg << 2, false)
         };
-        let tsih = if done { target.alloc_tsih() } else { 0 };
+        let tsih = match &joining {
+            Some(s) => s.tsih,
+            None if done => target.alloc_tsih(),
+            None => 0,
+        };
+        // At the end of the login, before the last response (after which
+        // the initiator may add connections), a connection being added takes
+        // a place in its session, and a new normal session replaces an open
+        // one of the same initiator and ISID (session reinstatement), then
+        // opens itself to more connections if it may have them.
+        let mut member = None;
+        if done {
+            match &joining {
+                Some(s) => {
+                    match s.join(target, cid) {
+                        Ok(m) => member = Some(m),
+                        Err(detail) => fail!(0x02, detail),
+                    }
+                    // The session's values, with what this connection declared.
+                    let declared = params.initiator_mrdsl;
+                    params = s.params.clone();
+                    params.initiator_mrdsl = declared;
+                }
+                None => {
+                    params.finalize();
+                    if stype == SessionType::Normal {
+                        let name = initiator.clone().unwrap_or_default();
+                        target.reinstate(&name, &isid);
+                        if params.max_connections > 1 {
+                            let seq = Seq::new(cmd_sn, window, true);
+                            member = Some(target.open_session(tsih, name, isid, params.clone(), seq, cid));
+                        }
+                    }
+                }
+            }
+        }
+        // A failure here drops `member`, which takes the connection out of
+        // its session.
         send_login_response(
             wr,
             LoginResponse {
                 req: &bhs,
                 flags: resp_flags,
                 stat_sn,
-                cmd_sn,
-                window,
+                cmd_sns: login_cmd_sns(joining.as_deref(), cmd_sn, window),
                 tsih,
                 status_class: 0,
                 status_detail: 0,
@@ -604,7 +678,6 @@ pub fn login<R: Read, W: Write>(rd: &mut R, wr: &mut W, target: &Target) -> io::
         first = false;
 
         if done {
-            params.finalize();
             return Ok(Some(LoginResult {
                 session_type: stype,
                 params,
@@ -612,6 +685,9 @@ pub fn login<R: Read, W: Write>(rd: &mut R, wr: &mut W, target: &Target) -> io::
                 stat_sn,
                 cmd_sn,
                 tsih,
+                cid,
+                joined: joining.is_some(),
+                member,
             }));
         }
     }
@@ -629,7 +705,15 @@ fn refuse<W: Write>(
     warn!("login refused: status {:#04x}{:02x}", class, detail);
     send_login_response(
         wr,
-        LoginResponse { req, flags: 0, stat_sn, cmd_sn, window, tsih: 0, status_class: class, status_detail: detail },
+        LoginResponse {
+            req,
+            flags: 0,
+            stat_sn,
+            cmd_sns: login_cmd_sns(None, cmd_sn, window),
+            tsih: 0,
+            status_class: class,
+            status_detail: detail,
+        },
         &[],
     )?;
     Ok(None)
@@ -686,6 +770,8 @@ struct Ffp {
     /// When the PDU being handled arrived (its header was read).
     arrived: Instant,
     flow: Arc<Mutex<Flow>>,
+    /// Set in a session that may have several connections.
+    mcs: Option<Mcs>,
 }
 
 fn nanos(d: Duration) -> u64 {
@@ -699,12 +785,12 @@ fn protocol_error(msg: impl Into<String>) -> io::Error {
 impl Ffp {
     fn run<R: Read>(&mut self, rd: &mut R) -> io::Result<()> {
         loop {
-            let bhs = match pdu::read_bhs(rd) {
-                Ok(b) => b,
-                Err(e) if e.kind() == io::ErrorKind::UnexpectedEof => return Ok(()),
-                Err(e) => return Err(e),
-            };
+            // Ok only for a close between requests, where nothing is lost.
+            let Some(bhs) = pdu::next_bhs(rd)? else { return Ok(()) };
             self.arrived = Instant::now();
+            if self.running.doomed.load(Ordering::Acquire) {
+                self.drop_doomed();
+            }
             pdu::skip(rd, bhs.ahs_len())?;
             let dlen = bhs.data_len();
             if dlen > self.params.target_mrdsl as usize {
@@ -763,28 +849,48 @@ impl Ffp {
     }
 
     /// Checks the CmdSN of a request and advances ExpCmdSN for a
-    /// non-immediate one. Returns false when the request must be silently
-    /// ignored because its CmdSN lies outside [ExpCmdSN, MaxCmdSN]
-    /// (RFC 7143, 4.2.2.1). Immediate requests are always accepted.
-    fn accept_cmd_sn(&self, bhs: &Bhs) -> bool {
+    /// non-immediate one. The request must be silently ignored when its
+    /// CmdSN lies outside [ExpCmdSN, MaxCmdSN] (RFC 7143, 4.2.2.1) or, in a
+    /// session of several connections, has arrived already. Immediate
+    /// requests are always taken.
+    fn cmd_sn(&self, bhs: &Bhs) -> Sn {
         if bhs.is_immediate() {
-            return true;
+            return Sn::Take;
         }
         let cmd_sn = bhs.u32_at(24);
-        let exp = self.seq.exp();
-        let ahead = cmd_sn.wrapping_sub(exp);
-        if ahead >= self.seq.window {
-            // Below ExpCmdSN (a duplicate) or above MaxCmdSN.
-            debug!("ignoring {:?}: CmdSN {} outside window {}..+{}", bhs, cmd_sn, exp, self.seq.window);
-            return false;
+        let sn = self.seq.accept(cmd_sn);
+        if sn == Sn::Ignore {
+            debug!(
+                "ignoring {:?}: CmdSN {} outside window {}..+{} or received already",
+                bhs,
+                cmd_sn,
+                self.seq.exp(),
+                self.seq.window()
+            );
         }
-        if ahead != 0 {
-            // A gap cannot happen on a single connection unless the initiator
-            // skipped numbers; carry on rather than stall.
-            debug!("CmdSN {} while expecting {}", cmd_sn, exp);
+        sn
+    }
+
+    /// [`Ffp::cmd_sn`] for requests that are not tasks, which task
+    /// management does not abort.
+    fn accept_cmd_sn(&self, bhs: &Bhs) -> bool {
+        self.cmd_sn(bhs) != Sn::Ignore
+    }
+
+    /// Drops the writes waiting for Data-Out that task management on
+    /// another connection of the session aborted.
+    fn drop_doomed(&mut self) {
+        let doomed: Vec<u32> = {
+            let mut tasks = self.running.lock();
+            self.running.doomed.store(false, Ordering::Release);
+            tasks.doomed.drain().collect()
+        };
+        for itt in doomed {
+            if let Some(p) = self.pending.remove(&itt) {
+                debug!("dropping ITT {:#x}: aborted by task management on another connection", itt);
+                self.pool.put(p.buf);
+            }
         }
-        self.seq.exp_cmd_sn.store(cmd_sn.wrapping_add(1), Ordering::Release);
-        true
     }
 
     fn alloc_ttt(&mut self) -> u32 {
@@ -803,8 +909,13 @@ impl Ffp {
             self.reject(reject::PROTOCOL_ERROR, bhs);
             return Ok(());
         }
-        if !self.accept_cmd_sn(bhs) {
-            return pdu::skip_data(rd, imm);
+        match self.cmd_sn(bhs) {
+            Sn::Take => {}
+            Sn::Ignore => return pdu::skip_data(rd, imm),
+            Sn::Aborted => {
+                debug!("dropping ITT {:#x}: task management aborted it before it arrived", bhs.itt());
+                return pdu::skip_data(rd, imm);
+            }
         }
         let itt = bhs.itt();
         let lun = bhs.lun();
@@ -837,10 +948,14 @@ impl Ffp {
             self.reject(reject::PROTOCOL_ERROR, bhs);
             return Ok(());
         }
-        if self.pending.contains_key(&itt) || self.running.tasks.lock().unwrap().running.contains_key(&itt) {
+        if self.pending.contains_key(&itt) || self.running.lock().running.contains_key(&itt) {
             // ITTs must be unique among the tasks in flight.
             pdu::skip_data(rd, imm)?;
             return Err(protocol_error(format!("ITT {:#x} is already in use", itt)));
+        }
+        if self.mcs.is_some() {
+            // Task management on another connection looks for it here.
+            self.running.lock().waiting.insert(itt);
         }
         // Not zeroed: the task runs only once Data-Out has filled all of it.
         let mut buf = self.pool.take(edtl);
@@ -1014,17 +1129,33 @@ impl Ffp {
         edtl: u32,
         fail: Option<Sense>,
     ) {
-        // Every call ends in one SCSI response, sent by the writer or
-        // dropped for an aborted task; both take the command off `busy`.
+        let on_pool = fail.is_none() && runs_on_pool(cdb[0]) && self.target.workers.is_some();
+        if self.mcs.is_some() {
+            let mut tasks = self.running.lock();
+            tasks.waiting.remove(&itt);
+            if tasks.doomed.remove(&itt) {
+                // Aborted by another connection while it waited for its data.
+                drop(tasks);
+                debug!("dropping ITT {:#x}: aborted by task management on another connection", itt);
+                self.pool.put(dout);
+                return;
+            }
+            if on_pool {
+                tasks.running.insert(itt, false);
+            }
+        } else if on_pool {
+            self.running.lock().running.insert(itt, false);
+        }
+        // Every call from here ends in one SCSI response, sent by the writer
+        // or dropped for an aborted task; both take the command off `busy`.
         lock(&self.flow).busy += 1;
         let ready = self.arrived;
-        if fail.is_some() || !runs_on_pool(cdb[0]) || self.target.workers.is_none() {
+        if !on_pool {
             let out = execute(&self.target, &self.pool, itt, lun, cdb, &dout, is_read, edtl, fail, ready);
             self.pool.put(dout);
             self.send(out);
             return;
         }
-        self.running.tasks.lock().unwrap().running.insert(itt, false);
         self.seq.running.fetch_add(1, Ordering::AcqRel);
         let (target, pool, running, seq, tx, cdb) =
             (self.target.clone(), self.pool.clone(), self.running.clone(), self.seq.clone(), self.tx.clone(), *cdb);
@@ -1063,8 +1194,8 @@ impl Ffp {
             }
             // Forget the task before its response goes out, so the initiator
             // may reuse the ITT as soon as it sees the response.
-            let (aborted, ready) = {
-                let mut tasks = running.tasks.lock().unwrap();
+            let (aborted, fences) = {
+                let mut tasks = running.lock();
                 let r = tasks.finished(itt);
                 seq.running.fetch_sub(1, Ordering::AcqRel);
                 r
@@ -1077,8 +1208,9 @@ impl Ffp {
             } else {
                 let _ = tx.send(out);
             }
-            for tmf in ready {
-                let _ = tx.send(tmf);
+            // Task management responses that waited for this command last.
+            for fence in fences {
+                fence.release();
             }
         });
     }
@@ -1142,84 +1274,167 @@ impl Ffp {
         let function = bhs.flags() & 0x7f;
         let lun_ok = pdu::decode_lun(bhs.lun()) == Some(0);
         let itt = bhs.itt();
-        // A response that waits for aborted commands is sent by the worker
-        // that finishes the last of them.
-        let (response, close, deferred) = match function {
-            1 => match self.abort_task(bhs) {
-                Some(r) => (r, false, false),
-                None => (0, false, true),
-            },
+        // TARGET COLD RESET: like a warm reset, then the connection closes
+        // after the response (and, in a session of several connections, the
+        // session ends).
+        let close = function == 7;
+        // A response that waits for aborted commands goes out, on this
+        // connection, once the last of them has finished.
+        let tx = self.tx.clone();
+        let fence = Fence::new(move || {
+            let _ = tx.send(Out::Tmf { itt, response: 0, close });
+        });
+        let response = match function {
+            1 => self.abort_task(bhs, &fence),
             // ABORT TASK SET, CLEAR TASK SET, LOGICAL UNIT RESET.
-            2 | 4 | 5 if !lun_ok => (2, false, false),
-            2 | 4 | 5 | 6 => (0, false, self.abort_all(itt, false)),
-            // TARGET COLD RESET: like a warm reset, then the connection
-            // closes after the response.
-            7 => (0, true, self.abort_all(itt, true)),
-            8 => (4, false, false), // task reassignment needs ErrorRecoveryLevel 2
-            _ => (5, false, false), // CLEAR ACA (no ACA support) and anything unknown
+            2 | 4 | 5 if !lun_ok => Some(2),
+            2 | 4 | 5 | 6 | 7 => {
+                // A cold reset ends the session, so the commands still on
+                // their way would never come: it does not wait for them
+                // (which RFC 7143, 4.2.3.3, allows for target resets).
+                self.abort_all(bhs, &fence, function != 7);
+                (!fence.waits()).then_some(0)
+            }
+            8 => Some(4), // task reassignment needs ErrorRecoveryLevel 2
+            _ => Some(5), // CLEAR ACA (no ACA support) and anything unknown
         };
-        if deferred {
-            info!("task management function {}: response once the commands it aborted have finished", function);
-        } else {
-            info!("task management function {} -> response {}", function, response);
-            self.send(Out::Tmf { itt, response, close });
+        match response {
+            None => {
+                info!("task management function {}: response once the commands it aborted have finished", function);
+                fence.release();
+            }
+            Some(response) => {
+                info!("task management function {} -> response {}", function, response);
+                self.send(Out::Tmf { itt, response, close });
+            }
+        }
+        if let (true, Some(m)) = (close, &self.mcs) {
+            m.session.end(Some(m.id), "target cold reset");
         }
         Ok(())
     }
 
     /// ABORT TASK (RFC 7143, 11.5.1). Commands run to completion as they
     /// arrive, so only writes still waiting for Data-Out can be stopped; an
-    /// aborted task gets no SCSI Response. Returns the response, or `None`
-    /// if it waits for the task to finish.
-    fn abort_task(&mut self, bhs: &Bhs) -> Option<u8> {
+    /// aborted task gets no SCSI Response. In a session of several
+    /// connections the task may be on any of them. Returns the response,
+    /// or `None` if `fence` waits for the task to finish.
+    fn abort_task(&mut self, bhs: &Bhs, fence: &Arc<Fence>) -> Option<u8> {
         let rtt = bhs.u32_at(20);
         if let Some(p) = self.pending.remove(&rtt) {
+            self.running.lock().waiting.remove(&rtt);
             self.pool.put(p.buf);
             return Some(0);
         }
         // Running on the pool: it cannot be stopped, but its response can be
         // dropped. Answer once it has finished.
-        if self.running.tasks.lock().unwrap().abort([rtt], (bhs.itt(), 0, false)) {
+        if self.running.lock().abort([rtt], fence) {
             return None;
+        }
+        if let Some(m) = &self.mcs {
+            for other in m.session.others(m.id) {
+                let mut tasks = other.lock();
+                if tasks.abort([rtt], fence) {
+                    return None;
+                }
+                if tasks.waiting.remove(&rtt) {
+                    // Waiting for its data: its connection drops it.
+                    tasks.doomed.insert(rtt);
+                    other.doomed.store(true, Ordering::Release);
+                    return Some(0);
+                }
+            }
         }
         // No such task. If its CmdSN is in the window and below this
         // request's, the command never arrived: count it as received and
         // report success. Otherwise it already finished.
         let ref_cmd_sn = bhs.u32_at(32);
-        let exp = self.seq.exp();
-        let in_window = ref_cmd_sn.wrapping_sub(exp) < self.seq.window;
+        let in_window = self.seq.in_window(ref_cmd_sn);
         let before_us = (ref_cmd_sn.wrapping_sub(bhs.u32_at(24)) as i32) < 0;
-        if in_window && before_us {
-            if ref_cmd_sn == exp {
-                self.seq.exp_cmd_sn.store(exp.wrapping_add(1), Ordering::Release);
-            }
-            Some(0)
-        } else {
-            Some(1)
+        if !(in_window && before_us) {
+            return Some(1);
         }
+        if self.seq.gaps() {
+            // With several connections it may still be on its way on another
+            // one; counted as received, it is ignored when it comes.
+            self.seq.accept(ref_cmd_sn);
+            return Some(0);
+        }
+        if ref_cmd_sn == self.seq.exp() {
+            self.seq.accept(ref_cmd_sn);
+        }
+        Some(0)
     }
 
-    /// Aborts every task. Returns true if the response to the request
-    /// `itt` waits for commands still running.
-    fn abort_all(&mut self, itt: u32, close: bool) -> bool {
+    /// Aborts every task of the session: of this connection and, in a
+    /// session of several connections, of the others, along with (if
+    /// `missing`) the commands sent before this request that have not
+    /// arrived yet. `fence` waits for the commands still running, and for
+    /// those yet to arrive.
+    fn abort_all(&mut self, bhs: &Bhs, fence: &Arc<Fence>, missing: bool) {
         for (_, p) in self.pending.drain() {
             self.pool.put(p.buf);
         }
-        let mut tasks = self.running.tasks.lock().unwrap();
-        let running: Vec<u32> = tasks.running.keys().copied().collect();
-        tasks.abort(running, (itt, 0, close))
+        {
+            let mut tasks = self.running.lock();
+            tasks.waiting.clear();
+            tasks.doomed.clear();
+            let running: Vec<u32> = tasks.running.keys().copied().collect();
+            tasks.abort(running, fence);
+        }
+        if let Some(m) = &self.mcs {
+            for other in m.session.others(m.id) {
+                let mut tasks = other.lock();
+                if tasks.abort_all(fence) {
+                    other.doomed.store(true, Ordering::Release);
+                }
+            }
+            if missing {
+                self.seq.abort_below(bhs.u32_at(24), fence);
+            }
+        }
     }
 
-    /// Returns true when the logout was accepted and the connection closes.
+    /// Returns true when the logout was accepted and this connection
+    /// closes.
     fn logout<R: Read>(&mut self, bhs: &Bhs, rd: &mut R) -> io::Result<bool> {
         pdu::skip_data(rd, bhs.data_len())?;
         if !self.accept_cmd_sn(bhs) {
             return Ok(false);
         }
         let reason = bhs.flags() & 0x7f;
-        let response = if reason == 2 { 2 } else { 0 };
+        let itt = bhs.itt();
         debug!("logout, reason {}", reason);
-        self.send(Out::Logout { itt: bhs.itt(), response });
+        let Some(m) = &self.mcs else {
+            let response = if reason == 2 { 2 } else { 0 };
+            self.send(Out::Logout { itt, response, close: true });
+            return Ok(true);
+        };
+        let cid = bhs.u16_at(20);
+        let response = match reason {
+            // Close the session: this connection after the response, the
+            // others now.
+            0 => {
+                m.logged_out.store(true, Ordering::Release);
+                m.session.end(Some(m.id), "logout");
+                0
+            }
+            // Close this connection.
+            1 if cid == m.cid => {
+                m.logged_out.store(true, Ordering::Release);
+                0
+            }
+            // Close another connection; this one stays. 1: CID not found.
+            1 => {
+                let response = if m.session.close_connection(cid) { 0 } else { 1 };
+                self.send(Out::Logout { itt, response, close: false });
+                return Ok(false);
+            }
+            // Recovery needs ErrorRecoveryLevel 2; this connection closes,
+            // and with it the session.
+            _ => 2,
+        };
+        self.send(Out::Logout { itt, response, close: true });
         Ok(true)
     }
 }
@@ -1448,11 +1663,11 @@ impl Writer {
                 h.set_data_len(data.len());
                 self.w.pdu(&h, &data);
             }
-            Out::Logout { itt, response } => {
+            Out::Logout { itt, response, close } => {
                 let mut h = self.header(op::LOGOUT_RSP, 0x80, itt, true);
                 h.set_u8(2, response);
                 self.w.pdu(&h, &[]);
-                return Ok(true);
+                return Ok(close);
             }
             Out::Reject { reason, header } => {
                 let mut h = self.header(op::REJECT, 0x80, RESERVED_TAG, true);

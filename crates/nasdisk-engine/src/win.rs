@@ -222,6 +222,17 @@ extern "system" {
         session: *mut IscsiUniqueId,
         connection: *mut IscsiUniqueId,
     ) -> u32;
+    fn AddIScsiConnectionW(
+        session: *const IscsiUniqueId,
+        reserved: *const c_void,
+        initiator_port: u32,
+        portal: *const TargetPortal,
+        security_flags: u64,
+        login: *const LoginOptions,
+        key_size: u32,
+        key: *const u8,
+        connection: *mut IscsiUniqueId,
+    ) -> u32;
     fn LogoutIScsiTarget(session: *const IscsiUniqueId) -> u32;
     fn ReportIScsiPersistentLoginsW(count: *mut u32, logins: *mut c_void, buffer_size: *mut u32) -> u32;
 }
@@ -1197,11 +1208,9 @@ pub fn add_static_target(target: &str, address: &str, port: u16) -> io::Result<(
     }
 }
 
-/// Logs the initiator in to a target at one portal, not persistently,
-/// with one-way CHAP if given (our CHAP name, the target's secret).
-pub fn login_target(target: &str, address: &str, port: u16, chap: Option<(&str, &[u8])>) -> io::Result<SessionId> {
-    let portal = portal(address, port)?;
-    let name = wide(OsStr::new(target));
+/// Login options with one-way CHAP if given (our CHAP name, the target's
+/// secret), which must outlive their use.
+fn login_options(chap: Option<(&str, &[u8])>) -> LoginOptions {
     let mut opts = LoginOptions {
         version: 0,
         information_specified: 0,
@@ -1226,6 +1235,15 @@ pub fn login_target(target: &str, address: &str, port: u16, chap: Option<(&str, 
         opts.password_length = secret.len() as u32;
         opts.password = secret.as_ptr();
     }
+    opts
+}
+
+/// Logs the initiator in to a target at one portal, not persistently,
+/// with one-way CHAP if given (our CHAP name, the target's secret).
+pub fn login_target(target: &str, address: &str, port: u16, chap: Option<(&str, &[u8])>) -> io::Result<SessionId> {
+    let portal = portal(address, port)?;
+    let name = wide(OsStr::new(target));
+    let opts = login_options(chap);
     let mut session = IscsiUniqueId { adapter_unique: 0, adapter_specific: 0 };
     let mut connection = session;
     // SAFETY: every pointer is valid for the call; the CHAP name and
@@ -1250,6 +1268,24 @@ pub fn login_target(target: &str, address: &str, port: u16, chap: Option<(&str, 
     match r {
         0 => Ok(SessionId(session)),
         e => Err(iscsi_error("LoginIScsiTargetW", e)),
+    }
+}
+
+/// Adds a connection to a session, to the portal at `address` and
+/// `port`, with one-way CHAP if given (the target must allow several
+/// connections per session).
+pub fn add_connection(id: &SessionId, address: &str, port: u16, chap: Option<(&str, &[u8])>) -> io::Result<()> {
+    let portal = portal(address, port)?;
+    let opts = login_options(chap);
+    let mut connection = IscsiUniqueId { adapter_unique: 0, adapter_specific: 0 };
+    // SAFETY: every pointer is valid for the call; the CHAP name and
+    // secret outlive it.
+    let r = unsafe {
+        AddIScsiConnectionW(&id.0, null(), ISCSI_ANY_INITIATOR_PORT, &portal, 0, &opts, 0, null(), &mut connection)
+    };
+    match r {
+        0 => Ok(()),
+        e => Err(iscsi_error("AddIScsiConnectionW", e)),
     }
 }
 
