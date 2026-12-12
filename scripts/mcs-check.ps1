@@ -28,6 +28,13 @@
     3. Two sessions: target 2 on -Port + 1; one connection to each, the
        tests on both disks at once (as many reads in flight on each disk).
 
+    -FollowUp replaces steps 1 to 3: one session to target 1 that grows to
+    each connection count in -Steps (default 1, 2, 4) with
+    `iscsicli AddConnection`, and at each count, tests with one and with
+    four reading threads, 64 KiB reads and single reads. It shows whether
+    the slower small reads over several connections come from the thread
+    that issues them.
+
     The targets log each connection's TCP counters every 2 seconds, so
     their logs show how the initiator spread the reads over connections.
 
@@ -46,7 +53,9 @@ param(
     [ValidateRange(2, 16)][int]$MaxConnections = 4,
     [long]$SizeBytes = 2GB,
     [int]$Seconds = 10,
-    [int]$WarmupSeconds = 2
+    [int]$WarmupSeconds = 2,
+    [switch]$FollowUp,
+    [int[]]$Steps = @(1, 2, 4)
 )
 
 Set-StrictMode -Version Latest
@@ -57,6 +66,9 @@ if (-not $principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administra
     throw 'Run this script elevated (as administrator).'
 }
 if ($Port -le 3260 -or $Port -ge 65535) { throw '-Port must be above 3260 (3260 is the drive the computer uses)' }
+if ($FollowUp -and (@($Steps | Where-Object { $_ -lt 1 -or $_ -gt $MaxConnections }).Count -gt 0)) {
+    throw "-Steps must be connection counts from 1 to -MaxConnections ($MaxConnections)"
+}
 foreach ($f in @($Nasdisk, $DiskSpd)) {
     if (-not (Test-Path -LiteralPath $f)) { throw "Not found: $f" }
 }
@@ -81,6 +93,15 @@ $OneDiskTests = @(
     [pscustomobject]@{ Name = '1M sequential, 16 in flight'; Args = @('-b1M', '-s', '-o16', '-t1', '-w0') }
     [pscustomobject]@{ Name = '4K random, 32 in flight'; Args = @('-b4K', '-r', '-o32', '-t1', '-w0') }
     [pscustomobject]@{ Name = '4K random, 64 in flight'; Args = @('-b4K', '-r', '-o64', '-t1', '-w0') }
+)
+# -FollowUp: one and four reading threads (-t4 with -o8 keeps 32 in flight).
+$FollowUpTests = @(
+    [pscustomobject]@{ Name = '4K random, 1 in flight'; Args = @('-b4K', '-r', '-o1', '-t1', '-w0') }
+    [pscustomobject]@{ Name = '4K random, 32 in flight, 1 thread'; Args = @('-b4K', '-r', '-o32', '-t1', '-w0') }
+    [pscustomobject]@{ Name = '4K random, 32 in flight, 4 threads'; Args = @('-b4K', '-r', '-o8', '-t4', '-w0') }
+    [pscustomobject]@{ Name = '64K random, 32 in flight, 1 thread'; Args = @('-b64K', '-r', '-o32', '-t1', '-w0') }
+    [pscustomobject]@{ Name = '64K random, 32 in flight, 4 threads'; Args = @('-b64K', '-r', '-o8', '-t4', '-w0') }
+    [pscustomobject]@{ Name = '1M sequential, 16 in flight'; Args = @('-b1M', '-s', '-o16', '-t1', '-w0') }
 )
 $TwoDiskTests = @(
     [pscustomobject]@{ Name = '1M sequential, 8 in flight on each (16)'; Args = @('-b1M', '-s', '-o8', '-t1', '-w0') }
@@ -339,6 +360,8 @@ function Invoke-DiskSpd([string]$Config, $Test, [int[]]$Disks, [int]$Connections
     $text = [IO.File]::ReadAllText($out)
     $m = [regex]::Match($text, 'Total IO[\s\S]*?total:\s*([\d]+)\s*\|\s*([\d]+)\s*\|\s*([\d.]+)\s*\|\s*([\d.]+)\s*\|\s*([\d.]+)')
     $p99 = [regex]::Match($text, '(?m)^\s*99th \|[^\r\n]*\|\s*([\d.]+)\s*$')
+    # The "avg." row of DiskSpd's CPU table: all cores, kernel time included.
+    $cpu = [regex]::Match($text, 'avg\.\|\s*([\d.]+)%')
     if ($p.ExitCode -ne 0 -or -not $m.Success) { throw "DiskSpd failed (exit $($p.ExitCode)); see $out" }
     $row = [pscustomobject]@{
         Config      = $Config
@@ -348,10 +371,11 @@ function Invoke-DiskSpd([string]$Config, $Test, [int[]]$Disks, [int]$Connections
         IOPS        = [double]$m.Groups[4].Value
         AvgMs       = [double]$m.Groups[5].Value
         P99Ms       = if ($p99.Success) { [double]$p99.Groups[1].Value } else { $null }
+        'CPU%'      = if ($cpu.Success) { [double]$cpu.Groups[1].Value } else { $null }
     }
     $results.Add($row)
-    Write-Log ('{0}, {1}: {2} MiB/s, {3} IOPS, avg {4} ms, p99 {5} ms' -f $Config, $Test.Name, $row.'MiB/s', $row.IOPS,
-        $row.AvgMs, $row.P99Ms)
+    Write-Log ('{0}, {1}: {2} MiB/s, {3} IOPS, avg {4} ms, p99 {5} ms, CPU {6}%' -f $Config, $Test.Name, $row.'MiB/s',
+        $row.IOPS, $row.AvgMs, $row.P99Ms, $row.'CPU%')
 }
 
 function Invoke-Suite([string]$Config, $Tests, [int[]]$Disks, [int]$Connections) {
@@ -386,55 +410,75 @@ try {
     $t2 = $Targets[1]
     $run1 = Start-Target $t1 @('--max-connections', "$MaxConnections")
 
-    Invoke-Phase 'One connection (Windows defaults)' {
-        $s = Connect-Default $t1
-        $n = Get-ConnectionCount $s
-        Add-Note "Default login: session $($s.SessionIdentifier), $n connection(s)"
-        $d = Get-SessionDisk $s $t1
-        Invoke-Suite 'one connection' $OneDiskTests @($d.Number) $n
-    }
-
-    Invoke-Phase 'Added connections' {
-        $s = Get-OneSession $t1
-        $null = Invoke-Iscsicli 'SessionList' @('SessionList')
-        $null = Invoke-Iscsicli 'AddConnection to the default session' @('AddConnection', $s.SessionIdentifier, '*', '*',
-            $Portal, "$($t1.Port)", '*', '*', '*', '*', '*', '*', '*', '*', '*', '*', '*')
-        Start-Sleep -Seconds 2
-        $n = Get-ConnectionCount $s
-        Add-Note "Default session after AddConnection: $n connection(s)"
-        if ($n -lt 2) {
+    if ($FollowUp) {
+        Invoke-Phase "One session growing to $($Steps -join ', ') connections" {
+            $s = Connect-Default $t1
+            $d = Get-SessionDisk $s $t1
+            foreach ($want in $Steps) {
+                for ($n = (Get-ConnectionCount $s); $n -lt $want; $n++) {
+                    $null = Invoke-Iscsicli "AddConnection $($n + 1)" @('AddConnection', $s.SessionIdentifier, '*', '*',
+                        $Portal, "$($t1.Port)", '*', '*', '*', '*', '*', '*', '*', '*', '*', '*', '*')
+                    Start-Sleep -Seconds 2
+                    if ((Get-ConnectionCount $s) -le $n) { throw "Windows did not add connection $($n + 1)" }
+                }
+                $have = Get-ConnectionCount $s
+                Add-Note "Connections in the session: $have"
+                Invoke-Suite "$have connection(s)" $FollowUpTests @($d.Number) $have
+            }
+            $null = Invoke-Iscsicli 'SessionList' @('SessionList')
             Disconnect-My $t1
-            $s = Connect-WithMax $t1 $MaxConnections
-            Add-Note "Login asking for $MaxConnections connections: session $($s.SessionIdentifier), $(Get-ConnectionCount $s) connection(s)"
         }
-        for ($i = (Get-ConnectionCount $s); $i -lt $MaxConnections; $i++) {
-            $null = Invoke-Iscsicli "AddConnection $i" @('AddConnection', $s.SessionIdentifier, '*', '*',
+    } else {
+        Invoke-Phase 'One connection (Windows defaults)' {
+            $s = Connect-Default $t1
+            $n = Get-ConnectionCount $s
+            Add-Note "Default login: session $($s.SessionIdentifier), $n connection(s)"
+            $d = Get-SessionDisk $s $t1
+            Invoke-Suite 'one connection' $OneDiskTests @($d.Number) $n
+        }
+
+        Invoke-Phase 'Added connections' {
+            $s = Get-OneSession $t1
+            $null = Invoke-Iscsicli 'SessionList' @('SessionList')
+            $null = Invoke-Iscsicli 'AddConnection to the default session' @('AddConnection', $s.SessionIdentifier, '*', '*',
                 $Portal, "$($t1.Port)", '*', '*', '*', '*', '*', '*', '*', '*', '*', '*', '*')
             Start-Sleep -Seconds 2
-            if ((Get-ConnectionCount $s) -le $i) { break }
+            $n = Get-ConnectionCount $s
+            Add-Note "Default session after AddConnection: $n connection(s)"
+            if ($n -lt 2) {
+                Disconnect-My $t1
+                $s = Connect-WithMax $t1 $MaxConnections
+                Add-Note "Login asking for $MaxConnections connections: session $($s.SessionIdentifier), $(Get-ConnectionCount $s) connection(s)"
+            }
+            for ($i = (Get-ConnectionCount $s); $i -lt $MaxConnections; $i++) {
+                $null = Invoke-Iscsicli "AddConnection $i" @('AddConnection', $s.SessionIdentifier, '*', '*',
+                    $Portal, "$($t1.Port)", '*', '*', '*', '*', '*', '*', '*', '*', '*', '*', '*')
+                Start-Sleep -Seconds 2
+                if ((Get-ConnectionCount $s) -le $i) { break }
+            }
+            $null = Invoke-Iscsicli 'SessionList after adding' @('SessionList')
+            $n = Get-ConnectionCount $s
+            Add-Note "Connections in the session: $n"
+            if ($n -gt 1) {
+                $d = Get-SessionDisk $s $t1
+                Save-SessionStatistics 'before the tests'
+                Invoke-Suite "$n connections" $OneDiskTests @($d.Number) $n
+                Save-SessionStatistics 'after the tests'
+            } else {
+                Add-Note 'Windows did not add a connection; no tests with added connections'
+            }
+            Disconnect-My $t1
         }
-        $null = Invoke-Iscsicli 'SessionList after adding' @('SessionList')
-        $n = Get-ConnectionCount $s
-        Add-Note "Connections in the session: $n"
-        if ($n -gt 1) {
-            $d = Get-SessionDisk $s $t1
-            Save-SessionStatistics 'before the tests'
-            Invoke-Suite "$n connections" $OneDiskTests @($d.Number) $n
-            Save-SessionStatistics 'after the tests'
-        } else {
-            Add-Note 'Windows did not add a connection; no tests with added connections'
-        }
-        Disconnect-My $t1
-    }
 
-    Invoke-Phase 'Two sessions' {
-        $run2 = Start-Target $t2 @()
-        $s1 = Connect-Default $t1
-        $s2 = Connect-Default $t2
-        $d1 = Get-SessionDisk $s1 $t1
-        $d2 = Get-SessionDisk $s2 $t2
-        Add-Note ('Two sessions: {0} and {1} connection(s)' -f (Get-ConnectionCount $s1), (Get-ConnectionCount $s2))
-        Invoke-Suite 'two sessions' $TwoDiskTests @($d1.Number, $d2.Number) 2
+        Invoke-Phase 'Two sessions' {
+            $run2 = Start-Target $t2 @()
+            $s1 = Connect-Default $t1
+            $s2 = Connect-Default $t2
+            $d1 = Get-SessionDisk $s1 $t1
+            $d2 = Get-SessionDisk $s2 $t2
+            Add-Note ('Two sessions: {0} and {1} connection(s)' -f (Get-ConnectionCount $s1), (Get-ConnectionCount $s2))
+            Invoke-Suite 'two sessions' $TwoDiskTests @($d1.Number, $d2.Number) 2
+        }
     }
 } catch {
     $failures.Add("Run: $($_.Exception.Message)")
