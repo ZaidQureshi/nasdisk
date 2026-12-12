@@ -113,6 +113,51 @@ check() { # check step detail command...
 tmo() {
   perl -e 'alarm shift; exec @ARGV or die "cannot run $ARGV[0]: $!\n"' "$@"
 }
+# out_within SECONDS command...: the command's output, waiting at most
+# SECONDS. A command stuck in the kernel (in I/O to a drive whose server
+# is gone or stuck) ignores signals, so it is left behind, not waited for.
+out_within() {
+  local secs=$1 f n=0 p
+  shift
+  f=$(mktemp)
+  "$@" > "$f" 2>&1 &
+  p=$!
+  while kill -0 "$p" 2> /dev/null && [ $n -lt $((secs * 10)) ]; do
+    sleep 0.1
+    n=$((n + 1))
+  done
+  cat "$f"
+  if kill -0 "$p" 2> /dev/null; then
+    kill -9 "$p" 2> /dev/null
+    disown "$p" 2> /dev/null
+    echo "(still running after $secs s, left behind)"
+  else
+    wait "$p" 2> /dev/null
+  fi
+  rm -f "$f"
+}
+# stuck_threads PID: where the process's threads wait, from a 2-second
+# spindump: its main thread, and every thread that is in the kernel for
+# something other than the usual idle waits (locks, sleeps, events, and
+# waiting for a connection or a call).
+stuck_threads() {
+  local raw
+  raw=$(mktemp)
+  out_within 40 spindump "$1" 2 -o "$raw" > /dev/null
+  awk 'function flush() { if (blk != "" && keep) print blk; blk = "" }
+    function fname(s) { sub(/^ *\*?[0-9]+ +/, "", s); sub(/ .*/, "", s); return s }
+    /^Process: /{flush(); print; next}
+    /^  Binary Images:|^Kextstat:/{flush(); next}
+    /^  Thread 0x/{flush(); blk = $0; keep = ($0 ~ /Thread name "main"/); call = ""; next}
+    blk != "" {
+      blk = blk "\n" $0
+      # Kernel frames start with "*"; the frame above them is the call.
+      if ($0 !~ /^ *\*/) { f = fname($0); if (f != "") call = f; next }
+      if (call !~ /^(__psynch_[a-z_]+|__semwait_signal|semaphore_(timed)?wait_trap|kevent(_id|_qos)?|mach_msg(2|_overwrite)?_trap|__workq_kernreturn|__accept|__recvfrom|__recvmsg|__select|__sigsuspend|__sigwait|__ulock_wait2?)$/) keep = 1
+    }
+    END {flush()}' "$raw"
+  rm -f "$raw"
+}
 # wait_job PID SECONDS: the job's exit status, or 124 once SECONDS passed
 # (the job is killed then).
 wait_job() {
@@ -149,12 +194,16 @@ diagnose() {
     echo "== status"; "$BIN" status -c "$CONF" 2>&1
     echo "== processes"
     ps -axww -o pid,ppid,stat,etime,command | grep -E 'nasdisk|nfs|mount|disk|hdi|cp |shasum|sync|dd ' | grep -vE 'ps -axww|grep'
+    if [ -n "$SERVE_PID" ] && kill -0 "$SERVE_PID" 2> /dev/null; then
+      echo "== where serve $SERVE_PID waits in the kernel"
+      stuck_threads "$SERVE_PID"
+    fi
     echo "== mounts"; mount
     echo "== nfsstat -m"; nfsstat -m 2>&1
-    echo "== hdiutil info"; tmo 20 hdiutil info 2>&1
-    echo "== diskutil list"; tmo 20 diskutil list 2>&1 | head -n 80
+    echo "== hdiutil info"; out_within 20 hdiutil info
+    echo "== diskutil list"; out_within 20 diskutil list | head -n 80
     echo "== kernel log (5 min)"
-    tmo 60 log show --last 5m --style compact \
+    out_within 60 log show --last 5m --style compact \
       --predicate 'process != "log" AND (eventMessage CONTAINS[c] "nfs" OR sender CONTAINS[c] "diskimage" OR eventMessage CONTAINS[c] "I/O error")' 2>&1 | tail -n 80
   } > "$1" 2>&1
 }
@@ -189,7 +238,7 @@ wait_mounted() {
 }
 # Whether the export is still mounted, and the disk image still attached.
 export_mounted() { mount | grep -q " on $EXPORT_MNT ("; }
-image_attached() { tmo 30 hdiutil info 2> /dev/null | grep -q "$EXPORT_MNT/disk.img"; }
+image_attached() { out_within 30 hdiutil info | grep -q "$EXPORT_MNT/disk.img"; }
 
 # serve_start: starts serve and waits until it serves /dev/diskN (in DEV).
 serve_start() {
@@ -320,8 +369,8 @@ cleanup() {
   fi
   if image_attached || export_mounted; then
     log "removing what is left by force:$(leftovers)"
-    [ -n "$DEV" ] && tmo 30 hdiutil detach -force "$DEV" >> "$LOG" 2>&1
-    tmo 30 umount -f "$EXPORT_MNT" >> "$LOG" 2>&1
+    [ -n "$DEV" ] && out_within 30 hdiutil detach -force "$DEV" >> "$LOG"
+    out_within 30 umount -f "$EXPORT_MNT" >> "$LOG"
   fi
   [ -n "$NAS_PID" ] && kill -CONT "$NAS_PID" 2> /dev/null
   [ -n "$NAS_PID" ] && kill "$NAS_PID" 2> /dev/null
