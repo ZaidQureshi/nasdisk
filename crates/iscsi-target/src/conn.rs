@@ -12,12 +12,12 @@ use crate::text;
 use crate::wire;
 use crate::{debug, info, trace, warn, Target};
 use aligned_buf::{AlignedBuf, BufPool};
-use std::collections::{BTreeMap, HashMap};
+use std::collections::HashMap;
 use std::io::{self, Read, Write};
 use std::net::{Shutdown, SocketAddr, TcpStream};
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::sync::atomic::{AtomicU32, Ordering};
-use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender, TryRecvError};
+use std::sync::mpsc::{self, Receiver, Sender, TryRecvError};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
@@ -179,31 +179,14 @@ enum Out {
         reason: u8,
         header: [u8; pdu::BHS_LEN],
     },
-    /// The command with this order number gets no response (it was
-    /// aborted); with `in_order`, the responses after it may go.
-    Skip {
-        order: u64,
-    },
-}
-
-impl Out {
-    /// Gives a SCSI response its command's order number.
-    fn numbered(mut self, order: u64) -> Out {
-        if let Out::Scsi { times, .. } = &mut self {
-            times.order = order;
-        }
-        self
-    }
 }
 
 /// When a command was ready to run (it had arrived with all of its data),
-/// when its response was queued for the writer, and the command's number in
-/// the order the connection's commands were run (for `in_order`).
+/// and when its response was queued for the writer.
 #[derive(Clone, Copy, Debug)]
 struct Times {
     ready: Instant,
     queued: Instant,
-    order: u64,
 }
 
 /// What a connection is working on, to time the pauses between commands.
@@ -213,20 +196,6 @@ struct Flow {
     busy: u32,
     /// When `busy` last dropped to zero; taken when the pause is counted.
     idle_since: Option<Instant>,
-    /// Whether the current pause has had its ping (`TargetConfig::idle_ping`).
-    pinged: bool,
-    /// The last ping sent.
-    ping: Option<Ping>,
-}
-
-/// A ping (a NOP-In the initiator must answer) sent during a pause.
-#[derive(Clone, Copy, Debug)]
-struct Ping {
-    ttt: u32,
-    sent: Instant,
-    answered: bool,
-    /// Whether the pause's next command has arrived.
-    commanded: bool,
 }
 
 impl Flow {
@@ -235,23 +204,9 @@ impl Flow {
         self.busy = self.busy.saturating_sub(n);
         if self.busy == 0 {
             self.idle_since = Some(now);
-            self.pinged = false;
-        }
-    }
-
-    /// When the current pause's ping is due, if the connection is pausing
-    /// and has not had it yet.
-    fn ping_due(&self, after: Duration) -> Option<Instant> {
-        match self.idle_since {
-            Some(since) if self.busy == 0 && !self.pinged => Some(since + after),
-            _ => None,
         }
     }
 }
-
-/// Target transfer tags of pings: the high bit set, so that they are
-/// told apart from those of R2Ts, which count up from 1.
-const PING_TTT: u32 = 0x8000_0000;
 
 /// With `coalesce`, a batch holding this many bytes goes without waiting
 /// for more responses: sending it keeps the connection busy for a while.
@@ -274,15 +229,9 @@ impl Read for Counted {
     }
 }
 
-/// Applies the TCP test switches (quick acknowledgements, send buffer
-/// size) to a new connection.
+/// Applies the send buffer size to a new connection.
 fn tcp_options(stream: &TcpStream, target: &Target, peer: SocketAddr) {
     let c = &target.config;
-    if c.quick_ack {
-        if let Err(e) = wire::set_quick_ack(stream) {
-            warn!("{}: cannot turn on quick acknowledgements: {}", peer, e);
-        }
-    }
     if let Some(n) = c.send_buffer {
         if let Err(e) = wire::set_send_buffer(stream, n) {
             warn!("{}: cannot set the send buffer to {} bytes: {}", peer, n, e);
@@ -292,13 +241,8 @@ fn tcp_options(stream: &TcpStream, target: &Target, peer: SocketAddr) {
         Ok(n) => format!("{} bytes", n),
         Err(e) => format!("unknown ({})", e),
     };
-    if c.quick_ack || c.send_buffer.is_some() {
-        info!(
-            "{}: TCP send buffer {}, quick acknowledgements {}",
-            peer,
-            buffer,
-            if c.quick_ack { "on" } else { "off" }
-        );
+    if c.send_buffer.is_some() {
+        info!("{}: TCP send buffer {}", peer, buffer);
     } else {
         debug!("{}: TCP send buffer {}", peer, buffer);
     }
@@ -351,11 +295,6 @@ pub fn run(stream: TcpStream, target: Arc<Target>) -> io::Result<()> {
         pool: pool.clone(),
         target: target.clone(),
         flow: flow.clone(),
-        pings: 0,
-        last_send: None,
-        written: 0,
-        next_order: 0,
-        held: BTreeMap::new(),
     };
     let wh = std::thread::Builder::new().name("iscsi-writer".into()).spawn(move || writer.run(rx))?;
 
@@ -369,7 +308,6 @@ pub fn run(stream: TcpStream, target: Arc<Target>) -> io::Result<()> {
         tx,
         pending: HashMap::new(),
         next_ttt: 1,
-        next_order: 0,
         local,
         text_accum: Vec::new(),
         arrived: Instant::now(),
@@ -743,8 +681,6 @@ struct Ffp {
     tx: Sender<Out>,
     pending: HashMap<u32, Pending>,
     next_ttt: u32,
-    /// The order number of the next command run.
-    next_order: u64,
     local: SocketAddr,
     text_accum: Vec<u8>,
     /// When the PDU being handled arrived (its header was read).
@@ -818,10 +754,6 @@ impl Ffp {
             if let Some(since) = f.idle_since.take() {
                 w.idle.record(self.arrived.saturating_duration_since(since));
             }
-        }
-        if let Some(p) = f.ping.as_mut().filter(|p| !p.commanded) {
-            p.commanded = true;
-            w.ping_to_command.record(self.arrived.saturating_duration_since(p.sent));
         }
     }
 
@@ -1086,12 +1018,10 @@ impl Ffp {
         // dropped for an aborted task; both take the command off `busy`.
         lock(&self.flow).busy += 1;
         let ready = self.arrived;
-        let order = self.next_order;
-        self.next_order += 1;
         if fail.is_some() || !runs_on_pool(cdb[0]) || self.target.workers.is_none() {
             let out = execute(&self.target, &self.pool, itt, lun, cdb, &dout, is_read, edtl, fail, ready);
             self.pool.put(dout);
-            self.send(out.numbered(order));
+            self.send(out);
             return;
         }
         self.running.tasks.lock().unwrap().running.insert(itt, false);
@@ -1120,8 +1050,7 @@ impl Ffp {
                     (0, 0),
                     ready,
                 )
-            })
-            .numbered(order);
+            });
             pool.put(dout);
             let c = &target.counters;
             let queued = nanos(started - handed);
@@ -1145,9 +1074,6 @@ impl Ffp {
                     pool.put(data);
                 }
                 lock(&flow).done(1, Instant::now());
-                if target.config.in_order {
-                    let _ = tx.send(Out::Skip { order });
-                }
             } else {
                 let _ = tx.send(out);
             }
@@ -1163,16 +1089,6 @@ impl Ffp {
         let itt = bhs.itt();
         if itt == RESERVED_TAG {
             // The answer to a NOP-In, or a ping that wants no reply.
-            let ttt = bhs.u32_at(20);
-            let mut f = lock(&self.flow);
-            if let Some(p) = f.ping.as_mut().filter(|p| p.ttt == ttt && !p.answered) {
-                p.answered = true;
-                let w = &self.target.counters.wire;
-                w.ping_answer.record(self.arrived.saturating_duration_since(p.sent));
-                if !p.commanded {
-                    w.ping_answer_first.fetch_add(1, Ordering::Relaxed);
-                }
-            }
             return Ok(());
         }
         if !self.accept_cmd_sn(bhs) {
@@ -1381,7 +1297,7 @@ fn scsi_out(
     residual: (u8, u32),
     ready: Instant,
 ) -> Out {
-    let times = Times { ready, queued: Instant::now(), order: 0 };
+    let times = Times { ready, queued: Instant::now() };
     Out::Scsi { itt, lun, status: outcome.status, sense: outcome.sense, data, is_read, edtl, residual, times }
 }
 
@@ -1395,16 +1311,6 @@ struct Writer {
     pool: Arc<BufPool>,
     target: Arc<Target>,
     flow: Arc<Mutex<Flow>>,
-    /// The number of the last ping sent.
-    pings: u32,
-    /// When the last send call ended (for `send_gap`).
-    last_send: Option<Instant>,
-    /// Messages written into the buffer since the last send call.
-    written: usize,
-    /// With `in_order`: the order number of the next response to send, and
-    /// the responses that finished before it.
-    next_order: u64,
-    held: BTreeMap<u64, Out>,
 }
 
 impl Writer {
@@ -1419,27 +1325,23 @@ impl Writer {
     fn pump(&mut self, rx: &Receiver<Out>) -> io::Result<()> {
         // When each SCSI response of the batch being sent was ready to run.
         let mut ready: Vec<Instant> = Vec::new();
-        while let Some(msg) = self.next(rx)? {
+        while let Ok(msg) = rx.recv() {
             let start = Instant::now();
-            self.written = 0;
             let mut close = self.take(msg, &mut ready)?;
-            if !close && !self.target.config.send_each {
+            if !close {
                 close = self.gather(rx, &mut ready, start)?;
             }
-            if self.written > 0 {
-                let pool = &self.pool;
-                self.w.send(|b| pool.put(b))?;
-                let now = Instant::now();
-                self.last_send = Some(now);
-                let wire = &self.target.counters.wire;
-                wire.send.record(now - start);
-                if !ready.is_empty() {
-                    let n = ready.len() as u32;
-                    for r in ready.drain(..) {
-                        wire.turnaround.record(now.saturating_duration_since(r));
-                    }
-                    lock(&self.flow).done(n, now);
+            let pool = &self.pool;
+            self.w.send(|b| pool.put(b))?;
+            let now = Instant::now();
+            let wire = &self.target.counters.wire;
+            wire.send.record(now - start);
+            if !ready.is_empty() {
+                let n = ready.len() as u32;
+                for r in ready.drain(..) {
+                    wire.turnaround.record(now.saturating_duration_since(r));
                 }
+                lock(&self.flow).done(n, now);
             }
             if close {
                 let _ = self.w.get_ref().shutdown(Shutdown::Write);
@@ -1451,17 +1353,11 @@ impl Writer {
 
     /// Adds to the batch being sent the messages that are ready. With
     /// `coalesce`, also waits for the responses of the commands still
-    /// running, up to that long; with `send_gap`, until that long after
-    /// the last send call. Both wait spinning: the waits are microseconds,
+    /// running, up to that long, spinning: the wait is microseconds,
     /// shorter than the system's timers. Returns true when the connection
     /// should close.
     fn gather(&mut self, rx: &Receiver<Out>, ready: &mut Vec<Instant>, start: Instant) -> io::Result<bool> {
-        let (coalesce, gap) = (self.target.config.coalesce, self.target.config.send_gap);
-        let gap_until = match (gap, self.last_send) {
-            (Some(g), Some(last)) => last + g,
-            _ => start,
-        };
-        let wait_for = match coalesce {
+        let wait_for = match self.target.config.coalesce {
             Some(c) => {
                 let busy = lock(&self.flow).busy as usize;
                 (busy > ready.len()).then_some((start + c, busy))
@@ -1479,97 +1375,20 @@ impl Writer {
                 Err(TryRecvError::Disconnected) => return Ok(false),
                 Err(TryRecvError::Empty) => {}
             }
-            let now = Instant::now();
-            let gathered = match wait_for {
-                Some((until, n)) => ready.len() >= n || now >= until || self.w.len() >= COALESCE_MAX_BYTES,
-                None => true,
+            let Some((until, n)) = wait_for else {
+                return Ok(false);
             };
-            if now >= gap_until && gathered {
+            if ready.len() >= n || Instant::now() >= until || self.w.len() >= COALESCE_MAX_BYTES {
                 return Ok(false);
             }
             std::hint::spin_loop();
         }
     }
 
-    /// Takes a message from the reader or a worker into the batch. With
-    /// `in_order`, a SCSI response waits until those of the commands run
-    /// before it have gone (or were dropped), and then goes with every
-    /// waiting response that may follow it.
+    /// Takes a message from the reader or a worker into the batch, timing
+    /// how long a SCSI response waited for the writer. Returns true when
+    /// the connection should close.
     fn take(&mut self, msg: Out, ready: &mut Vec<Instant>) -> io::Result<bool> {
-        if !self.target.config.in_order {
-            return self.send_timed(msg, ready);
-        }
-        let order = match &msg {
-            Out::Scsi { times, .. } => times.order,
-            Out::Skip { order } => *order,
-            _ => return self.send_timed(msg, ready),
-        };
-        if order > self.next_order {
-            self.held.insert(order, msg);
-            return Ok(false);
-        }
-        // Below next_order cannot happen; send it rather than hold it forever.
-        let close = self.send_timed(msg, ready)?;
-        self.next_order = self.next_order.max(order + 1);
-        while let Some(m) = self.held.remove(&self.next_order) {
-            self.send_timed(m, ready)?;
-            self.next_order += 1;
-        }
-        Ok(close)
-    }
-
-    /// Waits for the next message, pinging the initiator when a pause
-    /// grows long enough (`TargetConfig::idle_ping`). `None` once the
-    /// reader has gone.
-    fn next(&mut self, rx: &Receiver<Out>) -> io::Result<Option<Out>> {
-        let Some(after) = self.target.config.idle_ping else {
-            return Ok(rx.recv().ok());
-        };
-        loop {
-            let due = lock(&self.flow).ping_due(after);
-            let Some(due) = due else {
-                return Ok(rx.recv().ok());
-            };
-            match rx.recv_timeout(due.saturating_duration_since(Instant::now())) {
-                Ok(m) => return Ok(Some(m)),
-                Err(RecvTimeoutError::Disconnected) => return Ok(None),
-                Err(RecvTimeoutError::Timeout) => self.ping(after)?,
-            }
-        }
-    }
-
-    /// Sends the current pause's ping if it is due: a NOP-In with a target
-    /// transfer tag, which the initiator answers with a NOP-Out. It does
-    /// not advance StatSN (RFC 7143, 11.19).
-    fn ping(&mut self, after: Duration) -> io::Result<()> {
-        let ttt = {
-            let mut f = lock(&self.flow);
-            match f.ping_due(after) {
-                Some(due) if Instant::now() >= due => {}
-                _ => return Ok(()),
-            }
-            self.pings = self.pings.wrapping_add(1);
-            let mut ttt = PING_TTT | (self.pings & !PING_TTT);
-            if ttt == RESERVED_TAG {
-                self.pings = self.pings.wrapping_add(1);
-                ttt = PING_TTT | (self.pings & !PING_TTT);
-            }
-            f.pinged = true;
-            f.ping = Some(Ping { ttt, sent: Instant::now(), answered: false, commanded: false });
-            ttt
-        };
-        let mut h = self.header(op::NOP_IN, 0x80, RESERVED_TAG, false);
-        h.set_u32(20, ttt);
-        self.w.pdu(&h, &[]);
-        let pool = &self.pool;
-        self.w.send(|b| pool.put(b))?;
-        self.target.counters.wire.pings.fetch_add(1, Ordering::Relaxed);
-        Ok(())
-    }
-
-    /// Sends one message, timing how long a SCSI response waited for the
-    /// writer.
-    fn send_timed(&mut self, msg: Out, ready: &mut Vec<Instant>) -> io::Result<bool> {
         if let Out::Scsi { times, .. } = &msg {
             self.target.counters.wire.writer_wait.record(times.queued.elapsed());
             ready.push(times.ready);
@@ -1596,11 +1415,7 @@ impl Writer {
 
     /// Sends one message. Returns true when the connection should close.
     fn send(&mut self, msg: Out) -> io::Result<bool> {
-        if !matches!(msg, Out::Skip { .. }) {
-            self.written += 1;
-        }
         match msg {
-            Out::Skip { .. } => {}
             Out::Scsi { itt, lun, status, sense, data, is_read, edtl, residual, times: _ } => {
                 self.scsi(itt, lun, status, sense, data, is_read, edtl, residual)?;
             }

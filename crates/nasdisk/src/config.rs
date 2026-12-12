@@ -35,24 +35,6 @@ pub struct NasLogin {
     pub chap: Option<(String, PathBuf)>,
 }
 
-/// The process priority while serving (Windows).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Priority {
-    Normal,
-    AboveNormal,
-    High,
-}
-
-impl Priority {
-    pub fn name(self) -> &'static str {
-        match self {
-            Priority::Normal => "normal",
-            Priority::AboveNormal => "above_normal",
-            Priority::High => "high",
-        }
-    }
-}
-
 /// How the served disk reaches this computer's programs.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Frontend {
@@ -152,37 +134,22 @@ pub struct Config {
     /// The service's log file.
     #[cfg_attr(not(windows), allow(dead_code))]
     pub log_path: PathBuf,
-    /// A switch for speed tests of the loopback connection (Windows):
-    /// acknowledge every TCP segment at once.
-    pub tcp_quick_ack: bool,
     /// The socket send buffer of the loopback connection (`None`: the
     /// system sizes it). 8 MiB on Windows by default: with the size Windows
     /// picks, a send of a large read waits for the initiator's
     /// acknowledgements, which halved the speed of 1 MiB reads.
     pub tcp_send_buffer: Option<usize>,
-    /// Send each response to the initiator on its own instead of the ready
-    /// ones together.
-    pub tcp_send_each: bool,
-    /// Ping the initiator once a pause between commands reaches this many
-    /// microseconds, to time where pauses come from; 0: never.
-    pub tcp_idle_ping_us: u32,
     /// Wait up to this many microseconds for the responses of the commands
     /// running and send them together; 0: send what is ready at once. 100
     /// on Windows by default: Windows' iSCSI initiator stops reading the
     /// connection for one or two 15.6 ms timer ticks when responses arrive
     /// microseconds apart, which made parallel reads 2 to 6 times slower.
     pub tcp_coalesce_us: u32,
-    /// Leave at least this many microseconds between sends; 0: no gap.
-    pub tcp_send_gap_us: u32,
-    /// The most one send call to the initiator carries (whole PDUs).
+    /// The most one send call to the initiator carries, in whole PDUs.
+    /// 256 KiB by default: Windows' initiator held its window shut most of
+    /// the time when a send carried megabytes, which made 1 MiB reads 3
+    /// times slower.
     pub tcp_send_chunk: usize,
-    /// Send responses in the order their commands were run.
-    pub tcp_in_order: bool,
-    /// The timer resolution to ask Windows for while serving, in
-    /// milliseconds; 0 leaves Windows' own.
-    pub timer_resolution: u32,
-    /// The process priority while serving (Windows).
-    pub priority: Priority,
 }
 
 fn yes_no(key: &str, v: &str) -> Result<bool, String> {
@@ -235,16 +202,9 @@ impl Config {
         let mut frontend = Frontend::native();
         let mut status_path = None;
         let mut log_path = None;
-        let mut tcp_quick_ack = false;
         let mut tcp_send_buffer = cfg!(windows).then_some(DEFAULT_SEND_BUFFER);
-        let mut tcp_send_each = false;
-        let mut tcp_idle_ping_us = 0u32;
         let mut tcp_coalesce_us = if cfg!(windows) { DEFAULT_COALESCE_US } else { 0 };
-        let mut tcp_send_gap_us = 0u32;
         let mut tcp_send_chunk = 256usize << 10;
-        let mut tcp_in_order = false;
-        let mut timer_resolution = 0u32;
-        let mut priority = Priority::Normal;
 
         for (n, raw) in text.lines().enumerate() {
             let line = raw.split('#').next().unwrap_or("").trim();
@@ -337,33 +297,18 @@ impl Config {
                 }
                 "status_path" => status_path = Some(PathBuf::from(v)),
                 "log_path" => log_path = Some(PathBuf::from(v)),
-                "tcp_quick_ack" => tcp_quick_ack = yes_no(k, v).map_err(at)?,
-                "tcp_send_each" => tcp_send_each = yes_no(k, v).map_err(at)?,
                 "tcp_coalesce_us" => {
                     tcp_coalesce_us = number(k, v).map_err(at)?;
                     if tcp_coalesce_us > 10_000 {
                         return Err(at("tcp_coalesce_us must be 0 (off) to 10000 microseconds".into()));
                     }
                 }
-                "tcp_send_gap_us" => {
-                    tcp_send_gap_us = number(k, v).map_err(at)?;
-                    if tcp_send_gap_us > 10_000 {
-                        return Err(at("tcp_send_gap_us must be 0 (off) to 10000 microseconds".into()));
-                    }
-                }
-                "tcp_in_order" => tcp_in_order = yes_no(k, v).map_err(at)?,
                 "tcp_send_chunk" => {
                     let b = parse_size(v).map_err(at)?;
                     if !(4 << 10..=64 << 20).contains(&b) {
                         return Err(at("tcp_send_chunk must be 4K to 64M".into()));
                     }
                     tcp_send_chunk = b as usize;
-                }
-                "tcp_idle_ping_us" => {
-                    tcp_idle_ping_us = number(k, v).map_err(at)?;
-                    if tcp_idle_ping_us != 0 && !(50..=1_000_000).contains(&tcp_idle_ping_us) {
-                        return Err(at("tcp_idle_ping_us must be 0 (never) or 50 to 1000000 microseconds".into()));
-                    }
                 }
                 "tcp_send_buffer" => {
                     tcp_send_buffer = if v.eq_ignore_ascii_case("auto") {
@@ -374,20 +319,6 @@ impl Config {
                             return Err(at("tcp_send_buffer must be auto, or 64K to 64M".into()));
                         }
                         Some(b as usize)
-                    }
-                }
-                "timer_resolution" => {
-                    timer_resolution = number(k, v).map_err(at)?;
-                    if timer_resolution > 15 {
-                        return Err(at("timer_resolution must be 0 (Windows' own) to 15 milliseconds".into()));
-                    }
-                }
-                "priority" => {
-                    priority = match v.to_ascii_lowercase().as_str() {
-                        "normal" => Priority::Normal,
-                        "above_normal" => Priority::AboveNormal,
-                        "high" => Priority::High,
-                        _ => return Err(at("priority must be normal, above_normal or high".into())),
                     }
                 }
                 _ => return Err(at(format!("unknown setting {k:?}"))),
@@ -468,16 +399,9 @@ impl Config {
             nas_initiator_name,
             status_path,
             log_path,
-            tcp_quick_ack,
             tcp_send_buffer,
-            tcp_send_each,
-            tcp_idle_ping_us,
             tcp_coalesce_us,
-            tcp_send_gap_us,
             tcp_send_chunk,
-            tcp_in_order,
-            timer_resolution,
-            priority,
         })
     }
 }
@@ -606,33 +530,24 @@ mod tests {
     }
 
     #[test]
-    fn speed_test_switches() {
+    fn loopback_connection_settings() {
         let base = "nas_serial = a\ncache_path = x\n";
         let c = parse(base).unwrap();
-        assert!(!c.tcp_quick_ack && !c.tcp_send_each && c.tcp_idle_ping_us == 0 && !c.tcp_in_order);
         // Windows' initiator needs the 8 MiB send buffer and the responses
         // sent together; elsewhere the system's defaults stand.
         let (buffer, coalesce) = if cfg!(windows) { (Some(8 << 20), 100) } else { (None, 0) };
-        assert_eq!((c.tcp_coalesce_us, c.tcp_send_gap_us), (coalesce, 0));
-        assert_eq!((c.tcp_send_buffer, c.timer_resolution, c.priority), (buffer, 0, Priority::Normal));
+        assert_eq!((c.tcp_send_buffer, c.tcp_coalesce_us, c.tcp_send_chunk), (buffer, coalesce, 256 << 10));
         let c = parse(&format!("{base}tcp_coalesce_us = 0\ntcp_send_buffer = auto")).unwrap();
-        assert_eq!((c.tcp_coalesce_us, c.tcp_send_buffer, c.tcp_send_chunk), (0, None, 256 << 10));
-        assert_eq!(parse(&format!("{base}tcp_send_chunk = 1M")).unwrap().tcp_send_chunk, 1 << 20);
+        assert_eq!((c.tcp_coalesce_us, c.tcp_send_buffer), (0, None));
+        let c = parse(&format!("{base}tcp_send_buffer = 8M\ntcp_coalesce_us = 200\ntcp_send_chunk = 1M")).unwrap();
+        assert_eq!((c.tcp_send_buffer, c.tcp_coalesce_us, c.tcp_send_chunk), (Some(8 << 20), 200, 1 << 20));
         assert!(parse(&format!("{base}tcp_send_chunk = 1K")).unwrap_err().contains("4K"));
-        let c = parse(&format!(
-            "{base}tcp_quick_ack = yes\ntcp_send_buffer = 8M\ntimer_resolution = 1\npriority = above_normal\ntcp_send_each = yes\ntcp_idle_ping_us = 1000\ntcp_coalesce_us = 100\ntcp_send_gap_us = 25\ntcp_in_order = yes"
-        ))
-        .unwrap();
-        assert!(c.tcp_quick_ack && c.tcp_send_each && c.tcp_idle_ping_us == 1000 && c.tcp_in_order);
-        assert_eq!((c.tcp_coalesce_us, c.tcp_send_gap_us), (100, 25));
-        assert!(parse(&format!("{base}tcp_send_gap_us = 10001")).is_err());
-        assert_eq!((c.tcp_send_buffer, c.timer_resolution, c.priority), (Some(8 << 20), 1, Priority::AboveNormal));
-        assert_eq!(parse(&format!("{base}tcp_send_buffer = auto")).unwrap().tcp_send_buffer, None);
-        assert_eq!(parse(&format!("{base}priority = HIGH")).unwrap().priority, Priority::High);
         assert!(parse(&format!("{base}tcp_send_buffer = 0")).unwrap_err().contains("64K"));
         assert!(parse(&format!("{base}tcp_send_buffer = 1G")).is_err());
-        assert!(parse(&format!("{base}timer_resolution = 16")).unwrap_err().contains("15"));
-        assert!(parse(&format!("{base}priority = realtime")).is_err());
+        assert!(parse(&format!("{base}tcp_coalesce_us = 10001")).unwrap_err().contains("10000"));
+        // The switches of the speed tests that did not help are gone.
+        assert!(parse(&format!("{base}tcp_quick_ack = yes")).is_err());
+        assert!(parse(&format!("{base}priority = high")).is_err());
     }
 
     #[test]

@@ -1,10 +1,8 @@
 <#
 .SYNOPSIS
-    Measures a nasdisk drive's cached reads under each of the speed-test
-    switches (tcp_quick_ack, tcp_send_buffer, tcp_send_each,
-    tcp_idle_ping_us, tcp_coalesce_us, tcp_send_gap_us, tcp_in_order,
-    tcp_send_chunk, priority, timer_resolution, workers): a test build of
-    nasdisk serves the drive with one set of switches at a time while
+    Measures a nasdisk drive's cached reads under each of several sets of
+    settings (tcp_send_buffer, tcp_coalesce_us, tcp_send_chunk, workers):
+    a test build of nasdisk serves the drive with one set at a time while
     DiskSpd reads a file on the drive that the cache holds.
 
 .DESCRIPTION
@@ -67,9 +65,8 @@ param(
     # A large file on the drive that the cache holds. It is only read.
     [Parameter(Mandatory = $true)][string]$TestFile,
     [Parameter(Mandatory = $true)][string]$DiskSpd,
-    # The variants to run, in order (names from $AllVariants below). The
-    # baseline runs again at the end to show drift.
-    [string[]]$Variants = @('baseline', 'quick_ack', 'send_buffer', 'priority', 'timer', 'workers', 'all', 'baseline'),
+    # The variants to run, in order (names from $AllVariants below).
+    [string[]]$Variants = @('baseline', 'no_coalesce', 'send_buffer_auto'),
     # Seconds measured, and seconds of warm-up before, for each test.
     [int]$Duration = 20,
     [int]$Warmup = 5,
@@ -109,31 +106,17 @@ $ErrorActionPreference = 'Stop'
 
 # The switches of each variant, as configuration settings.
 $AllVariants = [ordered]@{
-    baseline    = [ordered]@{}
-    quick_ack   = [ordered]@{ tcp_quick_ack = 'yes' }
-    send_buffer = [ordered]@{ tcp_send_buffer = '8M' }
-    priority    = [ordered]@{ priority = 'high' }
-    timer       = [ordered]@{ timer_resolution = '1' }
-    workers     = [ordered]@{ workers = '32' }
-    workers16   = [ordered]@{ workers = '16' }
-    workers32   = [ordered]@{ workers = '32' }
-    all         = [ordered]@{ tcp_quick_ack = 'yes'; tcp_send_buffer = '8M'; priority = 'high'; timer_resolution = '1'; workers = '32' }
-    send_each   = [ordered]@{ tcp_send_each = 'yes' }
-    ping        = [ordered]@{ tcp_idle_ping_us = '1000' }
-    workers1    = [ordered]@{ workers = '1' }
-    tcp_all     = [ordered]@{ tcp_quick_ack = 'yes'; tcp_send_buffer = '8M'; tcp_send_each = 'yes' }
-    buf8m       = [ordered]@{ tcp_send_buffer = '8M' }
-    coalesce    = [ordered]@{ tcp_send_buffer = '8M'; tcp_coalesce_us = '100' }
-    gap25       = [ordered]@{ tcp_send_buffer = '8M'; tcp_send_gap_us = '25' }
-    gap100      = [ordered]@{ tcp_send_buffer = '8M'; tcp_send_gap_us = '100' }
-    in_order    = [ordered]@{ tcp_send_buffer = '8M'; tcp_in_order = 'yes' }
-    coalesce_gap = [ordered]@{ tcp_send_buffer = '8M'; tcp_coalesce_us = '100'; tcp_send_gap_us = '25' }
-    coalesce50  = [ordered]@{ tcp_send_buffer = '8M'; tcp_coalesce_us = '50' }
-    coalesce200 = [ordered]@{ tcp_send_buffer = '8M'; tcp_coalesce_us = '200' }
-    no_coalesce = [ordered]@{ tcp_coalesce_us = '0' }
-    chunk64k    = [ordered]@{ tcp_send_chunk = '64K' }
-    chunk1m     = [ordered]@{ tcp_send_chunk = '1M' }
-    chunk16m    = [ordered]@{ tcp_send_chunk = '16M' }
+    baseline         = [ordered]@{}
+    workers1         = [ordered]@{ workers = '1' }
+    workers16        = [ordered]@{ workers = '16' }
+    workers32        = [ordered]@{ workers = '32' }
+    send_buffer_auto = [ordered]@{ tcp_send_buffer = 'auto' }
+    coalesce50       = [ordered]@{ tcp_coalesce_us = '50' }
+    coalesce200      = [ordered]@{ tcp_coalesce_us = '200' }
+    no_coalesce      = [ordered]@{ tcp_coalesce_us = '0' }
+    chunk64k         = [ordered]@{ tcp_send_chunk = '64K' }
+    chunk1m          = [ordered]@{ tcp_send_chunk = '1M' }
+    chunk16m         = [ordered]@{ tcp_send_chunk = '16M' }
 }
 # The tests each variant runs: reads only.
 $Tests = @(
@@ -557,7 +540,7 @@ function Invoke-Round([string]$Label, [string]$Variant, [string]$From) {
     Start-Drive $From
     # What the service said about the switches.
     foreach ($l in ((Read-LogSince $offset) -split "`r?`n")) {
-        if ($l -match 'timer resolution|priority|TCP send buffer|quick acknowledgements|cannot|WARN|ERROR') {
+        if ($l -match 'TCP send buffer|cannot|WARN|ERROR') {
             Add-Note "  service: $(($l -replace '^\S+ \S+\s+', '').Trim())"
         }
     }

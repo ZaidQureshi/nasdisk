@@ -139,14 +139,6 @@ pub struct WireCounters {
     pub socket_reads: AtomicU64,
     /// SCSI command PDUs received.
     pub scsi_pdus: AtomicU64,
-    /// Pings sent during pauses (see `TargetConfig::idle_ping`).
-    pub pings: AtomicU64,
-    /// From a ping being sent to the initiator's answer arriving.
-    pub ping_answer: Hist,
-    /// Of the answers, those that arrived before the pause's next command.
-    pub ping_answer_first: AtomicU64,
-    /// From a ping being sent to the pause's next command arriving.
-    pub ping_to_command: Hist,
 }
 
 impl WireCounters {
@@ -158,10 +150,6 @@ impl WireCounters {
             turnaround: self.turnaround.snapshot(),
             socket_reads: self.socket_reads.load(Ordering::Relaxed),
             scsi_pdus: self.scsi_pdus.load(Ordering::Relaxed),
-            pings: self.pings.load(Ordering::Relaxed),
-            ping_answer: self.ping_answer.snapshot(),
-            ping_answer_first: self.ping_answer_first.load(Ordering::Relaxed),
-            ping_to_command: self.ping_to_command.snapshot(),
         }
     }
 }
@@ -175,10 +163,6 @@ pub struct WireStats {
     pub turnaround: HistSnap,
     pub socket_reads: u64,
     pub scsi_pdus: u64,
-    pub pings: u64,
-    pub ping_answer: HistSnap,
-    pub ping_answer_first: u64,
-    pub ping_to_command: HistSnap,
 }
 
 impl WireStats {
@@ -190,16 +174,12 @@ impl WireStats {
             turnaround: self.turnaround.since(&earlier.turnaround),
             socket_reads: self.socket_reads.wrapping_sub(earlier.socket_reads),
             scsi_pdus: self.scsi_pdus.wrapping_sub(earlier.scsi_pdus),
-            pings: self.pings.wrapping_sub(earlier.pings),
-            ping_answer: self.ping_answer.since(&earlier.ping_answer),
-            ping_answer_first: self.ping_answer_first.wrapping_sub(earlier.ping_answer_first),
-            ping_to_command: self.ping_to_command.since(&earlier.ping_to_command),
         }
     }
 
     /// One line part for a statistics line.
     pub fn describe(&self) -> String {
-        let mut s = format!(
+        format!(
             "{} commands in {} socket reads; pauses with nothing to do: {}; command to response sent: {}; \
              responses waiting for the writer: {}; send batches: {}",
             self.scsi_pdus,
@@ -208,17 +188,7 @@ impl WireStats {
             self.turnaround.describe(),
             self.writer_wait.describe(),
             self.send.describe()
-        );
-        if self.pings > 0 || self.ping_answer.count() > 0 || self.ping_to_command.count() > 0 {
-            s += &format!(
-                "; pings in pauses: {} sent; answers: {} ({} before the next command); ping to next command: {}",
-                self.pings,
-                self.ping_answer.describe(),
-                self.ping_answer_first,
-                self.ping_to_command.describe()
-            );
-        }
-        s
+        )
     }
 }
 
@@ -316,14 +286,6 @@ pub fn tcp_info(stream: &TcpStream) -> io::Result<TcpInfo> {
     sys::tcp_info(stream)
 }
 
-/// Turns on quick acknowledgements: every segment received is
-/// acknowledged at once instead of after a second one or a timer. This is
-/// SIO_TCP_SET_ACK_FREQUENCY, which Windows does not document; Cygwin
-/// uses it for TCP_QUICKACK. Windows only.
-pub fn set_quick_ack(stream: &TcpStream) -> io::Result<()> {
-    sys::set_quick_ack(stream)
-}
-
 /// Sets the socket's send buffer (SO_SNDBUF), which also turns off
 /// Windows' automatic sizing of it. Windows only.
 pub fn set_send_buffer(stream: &TcpStream, bytes: usize) -> io::Result<()> {
@@ -349,10 +311,6 @@ mod sys {
         Err(unsupported())
     }
 
-    pub fn set_quick_ack(_: &TcpStream) -> io::Result<()> {
-        Err(unsupported())
-    }
-
     pub fn set_send_buffer(_: &TcpStream, _: usize) -> io::Result<()> {
         Err(unsupported())
     }
@@ -372,8 +330,6 @@ mod sys {
 
     /// _WSAIORW(IOC_VENDOR, 39).
     const SIO_TCP_INFO: u32 = 0xD800_0027;
-    /// _WSAIOW(IOC_VENDOR, 23).
-    const SIO_TCP_SET_ACK_FREQUENCY: u32 = 0x9800_0017;
     const SOL_SOCKET: i32 = 0xffff;
     const SO_SNDBUF: i32 = 0x1001;
 
@@ -505,11 +461,6 @@ mod sys {
         })
     }
 
-    pub fn set_quick_ack(stream: &TcpStream) -> io::Result<()> {
-        // 1 acknowledges every segment; 0 is Windows' default.
-        ioctl(stream, SIO_TCP_SET_ACK_FREQUENCY, &1, std::ptr::null_mut(), 0)
-    }
-
     pub fn set_send_buffer(stream: &TcpStream, bytes: usize) -> io::Result<()> {
         let v = i32::try_from(bytes).map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "too large"))?;
         // SAFETY: `v` is a valid i32 of the length given.
@@ -608,7 +559,6 @@ mod tests {
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let mut client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
         let (mut server, _) = listener.accept().unwrap();
-        set_quick_ack(&server).unwrap();
         set_send_buffer(&server, 4 << 20).unwrap();
         assert_eq!(send_buffer(&server).unwrap(), 4 << 20);
         server.write_all(&[7u8; 100_000]).unwrap();

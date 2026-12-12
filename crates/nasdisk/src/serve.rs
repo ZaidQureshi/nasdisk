@@ -149,9 +149,7 @@ pub(crate) fn run(cfg: &Config, host: &mut dyn Host) -> Result<(), String> {
     let mut status = StatusFile::new(cfg);
     host.state(State::Starting);
     info!("nasdisk {} starting with {}", env!("CARGO_PKG_VERSION"), cfg.file.display());
-    let tuning = crate::tuning::apply(cfg);
     let result = attach_and_serve(cfg, host, &mut status);
-    drop(tuning);
     // Failed before the volume and cache were locked.
     if status.state() != State::Stopped {
         finish(&mut status, &result);
@@ -411,13 +409,8 @@ impl Served {
                 tc.chap = chap;
                 tc.allowed_peer_pids = cfg.allowed_pids.clone();
                 tc.allowed_peer_services = cfg.allowed_services.clone();
-                tc.quick_ack = cfg.tcp_quick_ack;
                 tc.send_buffer = cfg.tcp_send_buffer;
-                tc.send_each = cfg.tcp_send_each;
-                tc.idle_ping = (cfg.tcp_idle_ping_us > 0).then(|| Duration::from_micros(cfg.tcp_idle_ping_us.into()));
                 tc.coalesce = (cfg.tcp_coalesce_us > 0).then(|| Duration::from_micros(cfg.tcp_coalesce_us.into()));
-                tc.send_gap = (cfg.tcp_send_gap_us > 0).then(|| Duration::from_micros(cfg.tcp_send_gap_us.into()));
-                tc.in_order = cfg.tcp_in_order;
                 tc.send_chunk = cfg.tcp_send_chunk;
                 let target = Target::new(tc, Arc::new(EngineDevice(engine.clone())));
                 let listener = bind(cfg.listen)?;

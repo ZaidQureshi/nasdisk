@@ -64,9 +64,6 @@ pub struct TargetConfig {
     /// `allowed_peer_pids` is set. The Microsoft iSCSI initiator's
     /// connections belong to the process of its service, MSiSCSI.
     pub allowed_peer_services: Vec<String>,
-    /// Acknowledge every TCP segment at once instead of delaying
-    /// acknowledgements (Windows only; see [`wire::set_quick_ack`]).
-    pub quick_ack: bool,
     /// The sockets' send buffer size; `None` leaves it to the system.
     pub send_buffer: Option<usize>,
     /// The most a send call carries: whole PDUs up to this many bytes (a
@@ -74,14 +71,6 @@ pub struct TargetConfig {
     /// send call hands it megabytes of large reads; 256 KiB is about what
     /// a 256 KiB buffered writer sends at a time.
     pub send_chunk: usize,
-    /// Send each response on its own, with one send call apiece, instead
-    /// of sending the responses that are ready together.
-    pub send_each: bool,
-    /// Ping the initiator (a NOP-In that it must answer) once a connection
-    /// has had nothing to work on for this long since its last response,
-    /// once per pause, and time the answer and the next command; `None`:
-    /// never. For finding out where pauses come from.
-    pub idle_ping: Option<std::time::Duration>,
     /// Once a response is ready, wait up to this long (spinning) for the
     /// responses of the other commands then running, and send them all
     /// with one send call; `None`: send what is ready at once. A batch that
@@ -89,12 +78,6 @@ pub struct TargetConfig {
     /// busy anyway, and waiting would leave it idle. (Windows' initiator
     /// stalls when small responses arrive microseconds apart.)
     pub coalesce: Option<std::time::Duration>,
-    /// Leave at least this long between send calls, gathering the
-    /// responses that become ready meanwhile (spinning); `None`: no gap.
-    pub send_gap: Option<std::time::Duration>,
-    /// Send the SCSI responses in the order their commands were run, even
-    /// when parallel workers finish them in another order.
-    pub in_order: bool,
 }
 
 impl TargetConfig {
@@ -112,14 +95,9 @@ impl TargetConfig {
             chap: None,
             allowed_peer_pids: None,
             allowed_peer_services: Vec::new(),
-            quick_ack: false,
             send_buffer: None,
             send_chunk: 256 * 1024,
-            send_each: false,
-            idle_ping: None,
             coalesce: None,
-            send_gap: None,
-            in_order: false,
         }
     }
 }
