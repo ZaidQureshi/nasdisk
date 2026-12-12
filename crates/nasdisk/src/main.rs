@@ -16,6 +16,8 @@ mod device;
 #[cfg(windows)]
 mod drive;
 mod events;
+#[cfg(target_os = "macos")]
+mod launchd;
 mod lock;
 mod nas;
 #[cfg_attr(windows, allow(dead_code))]
@@ -28,6 +30,8 @@ mod nfs;
 mod probe;
 mod ramdisk;
 mod readtree;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+mod rootfiles;
 mod serve;
 #[cfg(windows)]
 mod service;
@@ -52,8 +56,9 @@ Commands:
                  /dev/nbdN, on macOS as a disk image (see frontend)
   service        install, uninstall or start the service that serves the
                  disk from boot: on Windows a Windows service (also
-                 test-alert), on Linux a systemd unit (also restart: a new
-                 program takes the drive over without an unmount)
+                 test-alert), on Linux a systemd unit, on macOS a
+                 LaunchDaemon (on both also restart: a new program takes
+                 the drive over without an unmount)
   stop           Stop the service, or a running serve, and wait until it
                  has stopped; refused while a program has the drive open
                  (on Linux: while /dev/nbdN is mounted or open; on macOS:
@@ -241,8 +246,12 @@ fn main() -> ExitCode {
         Some("service") => systemd::command(&args[1..]),
         #[cfg(target_os = "linux")]
         Some("service-run") => systemd::run(&args[1..]),
-        #[cfg(not(any(windows, target_os = "linux")))]
-        Some("service" | "service-run") => Err("the service works on Windows and Linux only (for now)".into()),
+        #[cfg(target_os = "macos")]
+        Some("service") => launchd::command(&args[1..]),
+        #[cfg(target_os = "macos")]
+        Some("service-run") => launchd::run(&args[1..]),
+        #[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
+        Some("service" | "service-run") => Err("the service works on Windows, Linux and macOS only".into()),
         Some("cache-create") => admin::cache_create(&args[1..]),
         Some("cache-info") => admin::cache_info(&args[1..]),
         Some("cache-discard") => admin::cache_discard(&args[1..]),

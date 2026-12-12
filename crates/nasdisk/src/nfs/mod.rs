@@ -9,7 +9,7 @@
 #[cfg(target_os = "macos")]
 mod mac;
 mod parse;
-mod plist;
+pub(crate) mod plist;
 pub(crate) mod server;
 mod xdr;
 

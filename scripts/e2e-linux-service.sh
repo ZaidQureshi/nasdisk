@@ -29,7 +29,7 @@
 #             at a boot without the NAS (an iptables rule drops this
 #             machine's packets to the NAS portal, and is removed after):
 #             both wait, and the drive mounts once the NAS answers
-#   low memory  with swap off and all but about 1 GiB of memory held by
+#   low memory  with swap off and all but about 2 GiB of memory held by
 #             another program, 768 MiB are written to the drive and synced:
 #             the kernel writes its dirty pages through serve while it is
 #             short of memory, and nothing hangs. Only with STRESS_TEST=yes,
@@ -422,9 +422,13 @@ check "late NAS verify" "c reads back intact" verify "$MNT/c"
 if [ "$STRESS_TEST" = yes ]; then
   rm -rf "$MNT/a" "$MNT/b"
   swapoff -a
-  hog_mib=$(($(awk '/MemAvailable/ { print int($2 / 1024) }' /proc/meminfo) - 1024))
+  # About 2 GiB stay available: with less, a hosted runner's own agent
+  # stalls and the runner is shut down (seen once on ARM). The hog is the
+  # first thing the kernel kills if memory does run out.
+  hog_mib=$(($(awk '/MemAvailable/ { print int($2 / 1024) }' /proc/meminfo) - 2048))
   python3 -c "
 import mmap, sys, time
+open('/proc/self/oom_score_adj', 'w').write('1000')
 n = $hog_mib << 20
 m = mmap.mmap(-1, n)
 for i in range(0, n, 4096):
