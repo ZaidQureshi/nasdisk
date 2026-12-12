@@ -7,9 +7,10 @@
 //! map, an optional write log ([`log`]), and 256 KiB line slots. See
 //! [`engine`] for how reads, writes and restarts work.
 //!
-//! The crate uses only the standard library.
+//! The crate uses only the standard library (and the workspace's aligned-buf
+//! crate).
 
-pub mod align;
+pub use aligned_buf as align;
 pub mod crc32c;
 mod dirty;
 pub mod engine;

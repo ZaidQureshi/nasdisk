@@ -3,6 +3,10 @@
 version = 3
 
 [[package]]
+name = "aligned-buf"
+version = "0.1.0"
+
+[[package]]
 name = "iscsi-initiator"
 version = "0.1.0"
 dependencies = [
@@ -12,6 +16,9 @@ dependencies = [
 [[package]]
 name = "iscsi-target"
 version = "0.1.0"
+dependencies = [
+ "aligned-buf",
+]
 
 [[package]]
 name = "nasdisk"
@@ -25,3 +32,6 @@ dependencies = [
 [[package]]
 name = "nasdisk-engine"
 version = "0.1.0"
+dependencies = [
+ "aligned-buf",
+]

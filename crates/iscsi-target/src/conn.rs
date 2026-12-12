@@ -7,11 +7,13 @@
 use crate::params::{self, Params};
 use crate::pdu::{self, op, reject, Bhs, RESERVED_TAG};
 use crate::scsi::{status, Outcome, Sense};
+use crate::sendq::{self, SendQueue};
 use crate::text;
 use crate::wire;
 use crate::{debug, info, trace, warn, Target};
+use aligned_buf::{AlignedBuf, BufPool};
 use std::collections::{BTreeMap, HashMap};
-use std::io::{self, BufWriter, Read, Write};
+use std::io::{self, Read, Write};
 use std::net::{Shutdown, SocketAddr, TcpStream};
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::sync::atomic::{AtomicU32, Ordering};
@@ -38,42 +40,6 @@ pub struct LoginResult {
     /// CmdSN of the first command in the full feature phase.
     pub cmd_sn: u32,
     pub tsih: u16,
-}
-
-/// A small pool of data buffers, so large transfers don't hit the allocator.
-pub struct BufPool {
-    bufs: Mutex<Vec<Vec<u8>>>,
-    max_buffers: usize,
-    max_capacity: usize,
-}
-
-impl BufPool {
-    pub fn new(max_buffers: usize, max_capacity: usize) -> Self {
-        BufPool { bufs: Mutex::new(Vec::new()), max_buffers, max_capacity }
-    }
-
-    /// An empty buffer with at least `cap` bytes of capacity.
-    pub fn get(&self, cap: usize) -> Vec<u8> {
-        let mut g = self.bufs.lock().unwrap();
-        if let Some(i) = g.iter().position(|b| b.capacity() >= cap) {
-            let mut b = g.swap_remove(i);
-            b.clear();
-            return b;
-        }
-        drop(g);
-        Vec::with_capacity(cap)
-    }
-
-    pub fn put(&self, mut b: Vec<u8>) {
-        if b.capacity() == 0 || b.capacity() > self.max_capacity {
-            return;
-        }
-        b.clear();
-        let mut g = self.bufs.lock().unwrap();
-        if g.len() < self.max_buffers {
-            g.push(b);
-        }
-    }
 }
 
 /// Command sequence numbers, shared by reader and writer.
@@ -172,7 +138,7 @@ enum Out {
         lun: u64,
         status: u8,
         sense: Option<Sense>,
-        data: Vec<u8>,
+        data: AlignedBuf,
         is_read: bool,
         edtl: u32,
         /// Residual flags (0x02 underflow, 0x04 overflow) and count for
@@ -373,7 +339,7 @@ pub fn run(stream: TcpStream, target: Arc<Target>) -> io::Result<()> {
     let flow = Arc::new(Mutex::new(Flow::default()));
     let (tx, rx) = mpsc::channel::<Out>();
     let writer = Writer {
-        w: BufWriter::with_capacity(256 * 1024, stream.try_clone()?),
+        w: SendQueue::new(stream.try_clone()?),
         stat_sn: login.stat_sn,
         seq: seq.clone(),
         mrdsl: login.params.initiator_mrdsl as usize,
@@ -744,7 +710,7 @@ struct Pending {
     lun: u64,
     cdb: [u8; 16],
     edtl: usize,
-    buf: Vec<u8>,
+    buf: AlignedBuf,
     received: usize,
     /// True while unsolicited Data-Out may still arrive. R2Ts start only
     /// after the unsolicited sequence has ended.
@@ -914,14 +880,14 @@ impl Ffp {
 
         if is_read && is_write {
             pdu::skip_data(rd, imm)?;
-            self.complete(itt, lun, &cdb, Vec::new(), false, 0, Some(Sense::INVALID_FIELD_IN_CDB));
+            self.complete(itt, lun, &cdb, AlignedBuf::new(), false, 0, Some(Sense::INVALID_FIELD_IN_CDB));
             return Ok(());
         }
         if !is_write {
             if imm > 0 {
                 pdu::skip_data(rd, imm)?;
             }
-            self.complete(itt, lun, &cdb, Vec::new(), is_read, edtl as u32, None);
+            self.complete(itt, lun, &cdb, AlignedBuf::new(), is_read, edtl as u32, None);
             return Ok(());
         }
         if imm > edtl {
@@ -940,8 +906,8 @@ impl Ffp {
             pdu::skip_data(rd, imm)?;
             return Err(protocol_error(format!("ITT {:#x} is already in use", itt)));
         }
-        let mut buf = self.pool.get(edtl);
-        buf.resize(edtl, 0);
+        // Not zeroed: the task runs only once Data-Out has filled all of it.
+        let mut buf = self.pool.take(edtl);
         pdu::read_data(rd, &mut buf[..imm])?;
         // Unsolicited Data-Out may follow unless the F bit says otherwise, or
         // InitialR2T forbids it, or the immediate data already used up the
@@ -1081,7 +1047,7 @@ impl Ffp {
         if let Some(sense) = p.failed {
             if !p.unsol_open && p.r2ts.is_empty() {
                 self.pool.put(p.buf);
-                self.complete(itt, p.lun, &p.cdb, Vec::new(), false, p.edtl as u32, Some(sense));
+                self.complete(itt, p.lun, &p.cdb, AlignedBuf::new(), false, p.edtl as u32, Some(sense));
             } else {
                 self.pending.insert(itt, p);
             }
@@ -1107,7 +1073,7 @@ impl Ffp {
         itt: u32,
         lun: u64,
         cdb: &[u8; 16],
-        dout: Vec<u8>,
+        dout: AlignedBuf,
         is_read: bool,
         edtl: u32,
         fail: Option<Sense>,
@@ -1144,7 +1110,7 @@ impl Ffp {
                     itt,
                     lun,
                     Outcome::check(Sense::INTERNAL_TARGET_FAILURE),
-                    Vec::new(),
+                    AlignedBuf::new(),
                     is_read,
                     edtl,
                     (0, 0),
@@ -1377,7 +1343,7 @@ fn execute(
     ready: Instant,
 ) -> Out {
     let lu = &target.lun;
-    let mut din = if is_read { pool.get(edtl as usize) } else { Vec::new() };
+    let mut din = if is_read { pool.take(edtl as usize) } else { AlignedBuf::new() };
     let outcome = match fail {
         Some(s) => Outcome::check(s),
         None => lu.execute(pdu::decode_lun(lun), cdb, dout, &mut din),
@@ -1405,7 +1371,7 @@ fn scsi_out(
     itt: u32,
     lun: u64,
     outcome: Outcome,
-    data: Vec<u8>,
+    data: AlignedBuf,
     is_read: bool,
     edtl: u32,
     residual: (u8, u32),
@@ -1417,7 +1383,7 @@ fn scsi_out(
 
 /// Full feature phase, writing side.
 struct Writer {
-    w: BufWriter<TcpStream>,
+    w: SendQueue<TcpStream>,
     stat_sn: u32,
     seq: Arc<Seq>,
     mrdsl: usize,
@@ -1457,7 +1423,8 @@ impl Writer {
                 close = self.gather(rx, &mut ready, start)?;
             }
             if self.written > 0 {
-                self.w.flush()?;
+                let pool = &self.pool;
+                self.w.send(|b| pool.put(b))?;
                 let now = Instant::now();
                 self.last_send = Some(now);
                 let wire = &self.target.counters.wire;
@@ -1589,8 +1556,9 @@ impl Writer {
         };
         let mut h = self.header(op::NOP_IN, 0x80, RESERVED_TAG, false);
         h.set_u32(20, ttt);
-        pdu::write_pdu(&mut self.w, &h, &[])?;
-        self.w.flush()?;
+        self.w.pdu(&h, &[]);
+        let pool = &self.pool;
+        self.w.send(|b| pool.put(b))?;
         self.target.counters.wire.pings.fetch_add(1, Ordering::Relaxed);
         Ok(())
     }
@@ -1639,7 +1607,7 @@ impl Writer {
                 h.set_u32(36, r2tsn);
                 h.set_u32(40, offset);
                 h.set_u32(44, len);
-                pdu::write_pdu(&mut self.w, &h, &[])?;
+                self.w.pdu(&h, &[]);
             }
             Out::NopIn { itt, lun, data } => {
                 let mut h = self.header(op::NOP_IN, 0x80, itt, true);
@@ -1647,31 +1615,31 @@ impl Writer {
                 h.set_u32(20, RESERVED_TAG);
                 let n = data.len().min(self.mrdsl);
                 h.set_data_len(n);
-                pdu::write_pdu(&mut self.w, &h, &data[..n])?;
+                self.w.pdu(&h, &data[..n]);
             }
             Out::Tmf { itt, response, close } => {
                 let mut h = self.header(op::TMF_RSP, 0x80, itt, true);
                 h.set_u8(2, response);
-                pdu::write_pdu(&mut self.w, &h, &[])?;
+                self.w.pdu(&h, &[]);
                 return Ok(close);
             }
             Out::Text { itt, ttt, fin, data } => {
                 let mut h = self.header(op::TEXT_RSP, if fin { 0x80 } else { 0 }, itt, true);
                 h.set_u32(20, ttt);
                 h.set_data_len(data.len());
-                pdu::write_pdu(&mut self.w, &h, &data)?;
+                self.w.pdu(&h, &data);
             }
             Out::Logout { itt, response } => {
                 let mut h = self.header(op::LOGOUT_RSP, 0x80, itt, true);
                 h.set_u8(2, response);
-                pdu::write_pdu(&mut self.w, &h, &[])?;
+                self.w.pdu(&h, &[]);
                 return Ok(true);
             }
             Out::Reject { reason, header } => {
                 let mut h = self.header(op::REJECT, 0x80, RESERVED_TAG, true);
                 h.set_u8(2, reason);
                 h.set_data_len(header.len());
-                pdu::write_pdu(&mut self.w, &h, &header)?;
+                self.w.pdu(&h, &header);
             }
         }
         Ok(false)
@@ -1684,7 +1652,7 @@ impl Writer {
         lun: u64,
         status: u8,
         sense: Option<Sense>,
-        data: Vec<u8>,
+        data: AlignedBuf,
         is_read: bool,
         edtl: u32,
         residual: (u8, u32),
@@ -1715,7 +1683,11 @@ impl Writer {
         }
 
         if status == status::GOOD && send_len > 0 {
-            // Data-In PDUs; the last one carries the status.
+            // Data-In PDUs; the last one carries the status. A large read
+            // goes out from its own buffer, which the queue keeps until it
+            // has been sent; a small one is copied.
+            let (mut copy, kept) =
+                if send_len >= sendq::DIRECT_MIN { (None, Some(self.w.keep(data))) } else { (Some(data), None) };
             let mut offset = 0usize;
             let mut data_sn = 0u32;
             let mut burst_left = self.max_burst;
@@ -1743,7 +1715,11 @@ impl Writer {
                 h.set_u32(36, data_sn);
                 h.set_u32(40, offset as u32);
                 h.set_data_len(chunk);
-                pdu::write_pdu(&mut self.w, &h, &data[offset..offset + chunk])?;
+                match (&copy, kept) {
+                    (Some(data), _) => self.w.pdu(&h, &data[offset..offset + chunk]),
+                    (None, Some(k)) => self.w.pdu_kept(&h, k, offset, offset + chunk),
+                    (None, None) => unreachable!("the data is copied or kept"),
+                }
                 data_sn += 1;
                 offset += chunk;
                 burst_left -= chunk;
@@ -1751,7 +1727,9 @@ impl Writer {
                     burst_left = self.max_burst;
                 }
             }
-            self.pool.put(data);
+            if let Some(data) = copy.take() {
+                self.pool.put(data);
+            }
             return Ok(());
         }
         self.pool.put(data);
@@ -1767,7 +1745,8 @@ impl Writer {
             body.extend_from_slice(&sb);
         }
         h.set_data_len(body.len());
-        pdu::write_pdu(&mut self.w, &h, &body)
+        self.w.pdu(&h, &body);
+        Ok(())
     }
 }
 

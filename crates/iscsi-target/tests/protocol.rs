@@ -406,7 +406,9 @@ impl Initiator {
             ("ErrorRecoveryLevel", "0"),
             ("MaxRecvDataSegmentLength", "65536"),
         ];
-        for (k, v) in base.iter().chain(keys.iter()) {
+        // A key in `keys` replaces the same key in `base`.
+        let base = base.iter().filter(|(k, _)| !keys.iter().any(|(o, _)| o == k));
+        for (k, v) in base.chain(keys.iter()) {
             text.extend_from_slice(format!("{}={}\0", k, v).as_bytes());
         }
         let mut b = [0u8; 48];
@@ -579,6 +581,59 @@ fn write_with_immediate_data_then_read_back() {
         assert_eq!(ini.response(itt).0, 0);
         assert_eq!(ini.read10(10, 8), data);
     }
+}
+
+#[test]
+fn large_reads_in_flight_together_arrive_whole_in_data_in_pdus() {
+    // Reads this large go out from the buffers the disk filled (no copy);
+    // the PDUs must still follow the initiator's limits and sequence rules.
+    const MRDSL: usize = 8192;
+    const BURST: usize = 32768;
+    const BLOCKS: usize = 512; // 256 KiB per read
+                               // No repeats: every piece of the disk differs from every other.
+    let disk: Vec<u8> = (0..8u64 << 20).map(|i| (i.wrapping_mul(0x9e37_79b9_7f4a_7c15) >> 56) as u8).collect();
+    let addr = start_target_on(Arc::new(MemDisk(Mutex::new(disk.clone()))));
+    let mut ini = Initiator::login(
+        addr,
+        &[("MaxRecvDataSegmentLength", &MRDSL.to_string()), ("MaxBurstLength", &BURST.to_string())],
+    );
+    let lbas = [0u32, 4096, 1000, 77];
+    let mut reads = HashMap::new(); // ITT -> (LBA, data, next DataSN, next offset)
+    for &lba in &lbas {
+        let mut cdb = [0u8; 10];
+        cdb[0] = 0x28;
+        cdb[2..6].copy_from_slice(&lba.to_be_bytes());
+        cdb[7..9].copy_from_slice(&(BLOCKS as u16).to_be_bytes());
+        let itt = ini.command(&cdb, 0x80 | 0x40, (BLOCKS * BS) as u32, &[]);
+        reads.insert(itt, (lba, vec![0u8; BLOCKS * BS], 0u32, 0usize));
+    }
+    let mut done = 0;
+    while done < lbas.len() {
+        let p = ini.recv().unwrap();
+        assert_eq!(p.opcode(), 0x25, "Data-In");
+        let (_, data, next_sn, next_off) = reads.get_mut(&p.itt()).expect("a read in flight");
+        assert_eq!(p.u32_at(36), *next_sn, "DataSN");
+        assert_eq!(p.u32_at(40) as usize, *next_off, "buffer offset");
+        let (off, len) = (*next_off, p.data.len());
+        assert!(len > 0 && len <= MRDSL, "segment of {len} bytes");
+        data[off..off + len].copy_from_slice(&p.data);
+        *next_sn += 1;
+        *next_off += len;
+        let last = *next_off == BLOCKS * BS;
+        let end_of_burst = last || *next_off % BURST == 0;
+        assert_eq!(p.bhs[1] & 0x80 != 0, end_of_burst, "F bit at {}", *next_off);
+        assert_eq!(p.bhs[1] & 0x01 != 0, last, "status only in the last PDU");
+        if last {
+            assert_eq!(p.bhs[3], 0, "read status");
+            done += 1;
+        }
+    }
+    for (lba, data, _, _) in reads.values() {
+        let at = *lba as usize * BS;
+        assert!(data[..] == disk[at..at + BLOCKS * BS], "read at LBA {lba}");
+    }
+    // The connection still works: a small read (copied) after them.
+    assert_eq!(ini.read10(3, 1), disk[3 * BS..4 * BS]);
 }
 
 #[test]

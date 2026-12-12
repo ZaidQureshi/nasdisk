@@ -30,9 +30,20 @@ unsafe impl Send for AlignedBuf {}
 unsafe impl Sync for AlignedBuf {}
 
 impl AlignedBuf {
-    /// An empty buffer with room for at least `cap` bytes.
+    /// An empty buffer that has allocated nothing yet.
+    pub const fn new() -> Self {
+        // SAFETY: not null. The pointer is aligned like an allocation, and
+        // never read or written through, since the capacity is 0.
+        AlignedBuf { ptr: unsafe { NonNull::new_unchecked(ALIGN as *mut u8) }, len: 0, cap: 0 }
+    }
+
+    /// An empty buffer with room for at least `cap` bytes. A capacity of 0
+    /// allocates nothing.
     pub fn with_capacity(cap: usize) -> Self {
-        let cap = cap.max(1).next_multiple_of(ALIGN);
+        if cap == 0 {
+            return Self::new();
+        }
+        let cap = cap.next_multiple_of(ALIGN);
         let layout = Layout::from_size_align(cap, ALIGN).expect("buffer size overflows");
         // SAFETY: the layout has a nonzero size.
         let ptr = unsafe { alloc_zeroed(layout) };
@@ -97,6 +108,9 @@ impl AlignedBuf {
 
 impl Drop for AlignedBuf {
     fn drop(&mut self) {
+        if self.cap == 0 {
+            return; // nothing was allocated
+        }
         // SAFETY: the pointer came from alloc_zeroed with this layout.
         unsafe { dealloc(self.ptr.as_ptr(), Layout::from_size_align_unchecked(self.cap, ALIGN)) }
     }
@@ -119,7 +133,7 @@ impl DerefMut for AlignedBuf {
 
 impl Default for AlignedBuf {
     fn default() -> Self {
-        Self::with_capacity(0)
+        Self::new()
     }
 }
 
@@ -230,6 +244,21 @@ mod tests {
         b.extend_from_slice(&[1, 2, 3]);
         assert_eq!(&b[..], &[1, 2, 3]);
         assert_eq!(b.clone()[..], b[..]);
+    }
+
+    #[test]
+    fn an_empty_buffer_allocates_nothing() {
+        let mut b = AlignedBuf::default();
+        assert_eq!((b.len(), b.capacity()), (0, 0));
+        assert_eq!(b.as_ptr() as usize % ALIGN, 0);
+        assert!(b.is_empty());
+        assert_eq!(b.clone().capacity(), 0);
+        b.extend_from_slice(&[5; 10]);
+        assert_eq!(b.as_ptr() as usize % ALIGN, 0);
+        assert_eq!(&b[..], &[5; 10]);
+        assert_eq!(b.capacity(), ALIGN);
+        assert_eq!(AlignedBuf::with_capacity(0).capacity(), 0);
+        assert_eq!(AlignedBuf::zeroed(0).capacity(), 0);
     }
 
     #[test]

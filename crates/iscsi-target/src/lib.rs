@@ -19,6 +19,7 @@ pub mod pdu;
 pub mod peer;
 pub mod random;
 pub mod scsi;
+mod sendq;
 pub mod text;
 pub mod wire;
 
