@@ -148,6 +148,16 @@ jobs:
         run: |
           export NASDISK_BIN="$GITHUB_WORKSPACE/target/debug/nasdisk$( [ "$RUNNER_OS" = Windows ] && echo .exe )"
           cargo test --locked
+      - name: Requests through the pipe to an elevated nasdisk (Windows)
+        if: runner.os == 'Windows'
+        working-directory: app
+        shell: bash
+        run: |
+          # Runs again with its output shown: it says whether it ran (it
+          # needs administrator rights, which the runner has).
+          export NASDISK_BIN="$GITHUB_WORKSPACE/target/debug/nasdisk.exe"
+          cargo test --locked --lib requests_reach_an_elevated_nasdisk -- --nocapture 2>&1 | tee pipe-test.txt
+          grep -q "setup through the pipe:" pipe-test.txt
       - name: Screenshots that differ
         if: failure()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
