@@ -95,7 +95,7 @@ read-tree need --config FILE (or -c FILE), the configuration file. Example:
   cache_path = C:\\ProgramData\\nasdisk\\cache.bin
   cache_size = 48G
   name = steam
-  chap_secret_file = C:\\ProgramData\\nasdisk\\loopback-chap.txt
+  chap_secret_file = C:\\ProgramData\\nasdisk\\loopback-chap.txt  # Windows only
 
 Other settings: nas_path and nas_sector (a file instead of a disk, for
 tests), listen (default 127.0.0.1:3260), iqn, chap_user (default nasdisk),

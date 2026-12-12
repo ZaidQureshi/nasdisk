@@ -7,6 +7,11 @@ reboots, refuses a volume that was rolled back under it, starts and stops
 with Windows, and writes back about twice as fast as a simple
 send-then-flush loop would.
 
+It was written for Windows. The engine's parts (the NAS link's deadlines,
+the volume header and rollback checks, the commands, writeback) work the
+same on Linux and macOS; their services and how they start, stop and shut
+down are in [linux.md](linux.md) and [macos.md](macos.md).
+
 ## Goals
 
 1. **A NAS outage never takes the drive down.** Cached reads and all

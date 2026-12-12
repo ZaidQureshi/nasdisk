@@ -171,6 +171,18 @@ What the service does:
 - Leave `/private/var/run/nasdisk` alone: it holds serve's socket and the
   hidden NFS mount the disk image is attached from.
 
+## Uninstalling
+
+```
+sudo nasdisk detach -c /etc/nasdisk/data.conf
+sudo nasdisk service uninstall -c /etc/nasdisk/data.conf
+```
+
+`detach` ejects the drive (refused while a program has a file open on
+it) after writing everything back to the NAS. Then delete the cache file
+and `/usr/local/bin/nasdisk`. The data stays on the NAS volume; to use it
+again, set nasdisk up with the same volume and skip `image-format`.
+
 ## Testing on a Mac
 
 `scripts/e2e-macos-nfs.sh` runs nasdisk end to end with `nasdisk
@@ -179,9 +191,10 @@ back, a stop refused while a file is open, stop and warm start, the NAS
 away during a copy, an eject in the way Finder does it, detach and a cold
 start with `diskutil verifyVolume`, with every file checked by hash and
 the speeds reported, and bursts of writes, each timed until it is on
-stable storage (one that stalls fails the test). `scripts/e2e-macos-service.sh` tests the service:
-install, a crash, a refused stop, a restart in place, stop and start, a
-shutdown with a file open, a start while the NAS is away, and uninstall.
+stable storage (one that stalls fails the test).
+`scripts/e2e-macos-service.sh` tests the service: install, a crash, a
+refused stop, a restart in place, stop and start, a shutdown with a file
+open, a start while the NAS is away, and uninstall.
 Both run as root, make APFS volumes named `nasdisk-e2e` and
 `nasdisk-e2esvc`, and remove everything at the end; CI runs them on
 macOS 15, 26 and 27.
