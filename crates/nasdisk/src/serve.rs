@@ -812,8 +812,8 @@ fn activity(d: &Stats, evictions: u64, t: &TargetStats, secs: f64) -> String {
     }
     if d.log.size > 0 {
         s += &format!(
-            "; log {} of {} used ({} unsent, {} unverified, {} dirty), {} records, cache flushes {}, waits for \
-             space {}, for order {}; written back {} in {} writes ({} batches, {} trims, {} partial-sector reads), \
+            "; log {} of {} used ({} unsent, {} unverified, {} dirty), {} records, cache flushes {} (avg {}), waits \
+             for space {}, for order {}; written back {} in {} writes ({} batches, {} trims, {} partial-sector reads), \
              NAS flushes {} ({} for overlaps)",
             mib(d.log.used),
             mib(d.log.size),
@@ -822,6 +822,7 @@ fn activity(d: &Stats, evictions: u64, t: &TargetStats, secs: f64) -> String {
             mib(d.log.dirty_bytes),
             d.log_records,
             d.log_flushes,
+            ms_each(d.log_flush_ns, d.log_flushes),
             d.log_waits,
             d.log_order_waits,
             mib(d.wb_bytes),

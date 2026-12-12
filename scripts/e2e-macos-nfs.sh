@@ -29,7 +29,8 @@
 # Every check reads the files back with VERIFY_THREADS readers at once,
 # after the disk was unmounted and mounted again, so nothing comes from the
 # file cache. Sizes (environment): DATA_MIB of test data in BIG_MIB files
-# plus SMALL_FILES small ones, CACHE_SIZE, LOG_SIZE, OUTAGE_SECS, BURST_MIB.
+# plus SMALL_FILES small ones, CACHE_SIZE, LOG_SIZE, OUTAGE_SECS, BURSTS of
+# BURST_MIB each.
 # Every step prints PASS or FAIL; results land in summary.md in the results
 # directory. Written for the bash 3.2 that macOS ships.
 set -uo pipefail
@@ -47,6 +48,7 @@ CACHE_SIZE=${CACHE_SIZE:-1536M}
 LOG_SIZE=${LOG_SIZE:-256M}
 OUTAGE_SECS=${OUTAGE_SECS:-45}
 BURST_MIB=${BURST_MIB:-256}
+BURSTS=${BURSTS:-3}
 KILL_AFTER=${KILL_AFTER:-1}
 VERIFY_THREADS=${VERIFY_THREADS:-4}
 LABEL=e2e-trial
@@ -499,16 +501,30 @@ verify_timed "F verify" "every file reads back intact" b
 kernel_note F "$mark"
 serve_log | grep -E "NAS|logged in|try later" | tail -n 8 >> "$LOG"
 
-# H: a burst of writes, which the write log takes first.
-t0=$(now)
-if tmo 900 dd if=/dev/zero of="$VOL/burst" bs=4m count=$((BURST_MIB / 4)) 2>> "$LOG" \
-  && fullsync "$VOL/burst" 2>> "$LOG"; then
-  burst=$(mibps $((BURST_MIB << 20)) "$t0" "$(now)")
-else
-  burst="?"
-  result FAIL "H burst" "writing $BURST_MIB MiB and F_FULLFSYNC failed: $(tail -n 2 "$LOG" | tr '\n' ' ')"
-fi
-rm -f "$VOL/burst"
+# H: bursts of writes, which the write log takes first, each timed until
+# it is on stable storage. The NFS client's call counts go to the log
+# before and after, to show retransmissions.
+echo "== nfsstat -c before the bursts" >> "$LOG"
+nfsstat -c >> "$LOG" 2>&1
+burst=
+i=1
+while [ $i -le "$BURSTS" ]; do
+  t0=$(now)
+  if tmo 900 dd if=/dev/zero of="$VOL/burst" bs=4m count=$((BURST_MIB / 4)) 2>> "$LOG" \
+    && fullsync "$VOL/burst" 2>> "$LOG"; then
+    t1=$(now)
+    log "burst $i: $BURST_MIB MiB on stable storage in $(secs "$t0" "$t1") s"
+    burst="$burst${burst:+, }$(mibps $((BURST_MIB << 20)) "$t0" "$t1")"
+  else
+    burst="$burst${burst:+, }?"
+    result FAIL "H burst" "writing $BURST_MIB MiB and F_FULLFSYNC failed: $(tail -n 2 "$LOG" | tr '\n' ' ')"
+  fi
+  rm -f "$VOL/burst"
+  i=$((i + 1))
+done
+echo "== nfsstat -c after the bursts" >> "$LOG"
+nfsstat -c >> "$LOG" 2>&1
+serve_log | grep -E "flushing the cache device took|last [0-9]+ s:" | tail -n 6 >> "$LOG"
 
 # E: the disk ejected outside serve.
 if tmo 120 diskutil eject "$DEV" >> "$LOG" 2>&1; then
@@ -555,7 +571,7 @@ cold=$RATE
 remount
 verify_timed "D verify warm" "and again, from the SSD cache" a b
 warm=$RATE
-result PASS "H speeds" "reading and hashing every file, $VERIFY_THREADS at once: from the NAS $cold, from the SSD cache $warm (and $warm_restart after a restart); a $BURST_MIB MiB burst of writes $burst"
+result PASS "H speeds" "reading and hashing every file, $VERIFY_THREADS at once: from the NAS $cold, from the SSD cache $warm (and $warm_restart after a restart); $BURSTS bursts of $BURST_MIB MiB of writes $burst"
 if out=$(tmo 180 "$BIN" stop -c "$CONF" 2>&1) && wait_gone "$SERVE_PID" 30; then
   result PASS "end" "stopped: $out"
 else
