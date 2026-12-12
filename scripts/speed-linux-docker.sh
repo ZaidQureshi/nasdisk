@@ -8,9 +8,9 @@
 #
 # The test's settings come from the environment, as for speed-linux.sh:
 # NAS_SETTINGS, WIPE_NAS_VOLUME, SPAN, CACHE_SIZE, LOG_SIZE, ROUNDS,
-# RUNTIME, RAMP, TRIM_AT_END and EXTRA_CONF. The NAS_SETTINGS file and the
-# CHAP secret file it names are handed to the container read-only, at the
-# same paths.
+# RUNTIME, RAMP, TRIM_AT_END, EXTRA_CONF and VARIANTS. The NAS_SETTINGS
+# file and the CHAP secret file it names are handed to the container
+# read-only, at the same paths.
 #
 # The container builds nasdisk from a copy of this clone, sees the
 # machine's /dev (the nbd device nodes appear there when the module loads)
@@ -25,7 +25,7 @@
 set -uo pipefail
 
 say() { echo "[$(date +%T)] $*"; }
-PASS_VARS="NAS_SETTINGS WIPE_NAS_VOLUME SPAN CACHE_SIZE LOG_SIZE ROUNDS RUNTIME RAMP TRIM_AT_END EXTRA_CONF"
+PASS_VARS="NAS_SETTINGS WIPE_NAS_VOLUME SPAN CACHE_SIZE LOG_SIZE ROUNDS RUNTIME RAMP TRIM_AT_END EXTRA_CONF VARIANTS"
 
 # --- Inside the container ----------------------------------------------------
 if [ "${1:-}" = --inside ]; then

@@ -17,22 +17,28 @@
 # NAS (bench-nas), serves the drive and writes SPAN of random data to it,
 # waits for the write log to empty and reads it all once, so that all of
 # it is in the SSD cache. It writes as much to a file beside the cache,
-# then runs each test ROUNDS times on the drive and on the file, taking
-# turns:
+# then runs each test ROUNDS times on the drive and on the file:
 #
 #   4K random reads at queue depth 4, then 32, one job (as on Windows)
 #   1 MiB sequential reads at queue depth 8, one job (as on Windows)
 #   4K random reads, 4 jobs at queue depth 32 each
 #
 # with fio (libaio, direct I/O), RAMP seconds of warm-up and RUNTIME
-# seconds measured. At the end it trims what it wrote (TRIM_AT_END=no keeps
-# it on the volume), detaches the drive and removes the cache and the file.
+# seconds measured. serve restarts (a warm start: the cache stays) before
+# each round's runs on the drive.
 #
-# Results: summary.md (averages, and the drive's speed as a share of the
-# file's), results.csv (every run, with the CPU time serve used), the fio
-# output and serve's log. EXTRA_CONF adds lines to the drive's
-# configuration, for example "workers = 16". Needs root, the nbd module,
-# fio and jq. The last line printed is "speed-linux: done, exit code N".
+# VARIANTS compares settings of the drive in one run, on the same data:
+# "name:setting, setting; name:setting", for example
+# "base:; w32:workers = 32". Each round runs every variant (serve restarts
+# with its settings) and the file once, in an order that turns from round
+# to round. EXTRA_CONF adds lines to every variant's configuration.
+#
+# At the end it trims what it wrote (TRIM_AT_END=no keeps it on the
+# volume), detaches the drive and removes the cache and the file. Results:
+# summary.md (averages, each variant's speed as a share of the file's, p99
+# and the CPU serve used), results.csv (every run), the fio output and
+# serve's logs. Needs root, the nbd module, fio and jq. The last line
+# printed is "speed-linux: done, exit code N".
 set -uo pipefail
 
 BIN=$(readlink -f "${1:-target/release/nasdisk}")
@@ -46,9 +52,11 @@ RUNTIME=${RUNTIME:-20}
 RAMP=${RAMP:-5}
 TRIM_AT_END=${TRIM_AT_END:-yes}
 EXTRA_CONF=${EXTRA_CONF:-}
+VARIANTS=${VARIANTS:-}
 LABEL=speed-trial
 NAME=speed
 CONF="$OUT/nasdisk.conf"
+BASE_CONF="$OUT/base.conf"
 STATUS="$OUT/$NAME.status"
 CACHE="$OUT/cache.bin"
 LOCAL="$OUT/local.bin"
@@ -69,6 +77,8 @@ TESTS=(
 
 NAS_PID=
 SERVE_PID=
+SERVES=0
+SERVE_LOG=
 DEV=
 FAILED=0
 CLK_TCK=$(getconf CLK_TCK)
@@ -92,6 +102,30 @@ wait_gone() {
   return 1
 }
 
+# The variants: names in VNAMES, their settings (one per line) in VCONFS.
+VNAMES=()
+VCONFS=()
+if [ -n "$VARIANTS" ]; then
+  IFS=';' read -ra parts <<< "$VARIANTS"
+  for p in "${parts[@]}"; do
+    p=$(echo "$p" | sed 's/^ *//; s/ *$//')
+    [ -z "$p" ] && continue
+    vname=${p%%:*}
+    vconf=
+    [ "$vname" != "$p" ] && vconf=${p#*:}
+    if ! [[ "$vname" =~ ^[A-Za-z0-9_-]+$ ]] || [ "$vname" = local ]; then
+      echo "variant name \"$vname\": use letters, digits, '-' and '_' (and not \"local\")" >&2
+      exit 2
+    fi
+    VNAMES+=("$vname")
+    VCONFS+=("$(echo "$vconf" | tr ',' '\n' | sed 's/^ *//; s/ *$//' | grep -v '^$')")
+  done
+fi
+if [ ${#VNAMES[@]} = 0 ]; then
+  VNAMES=(drive)
+  VCONFS=("")
+fi
+
 nas_start() {
   printf 'speed-nas-secret\n' > "$OUT/nas-chap.txt"
   chmod 600 "$OUT/nas-chap.txt"
@@ -106,12 +140,23 @@ nas_start() {
   return 1
 }
 
+# write_conf N: the configuration of variant N.
+write_conf() {
+  {
+    cat "$BASE_CONF"
+    [ -n "$EXTRA_CONF" ] && echo "$EXTRA_CONF"
+    [ -n "${VCONFS[$1]}" ] && echo "${VCONFS[$1]}"
+  } > "$CONF"
+}
+
 # serve_start: starts serve and waits until it serves /dev/nbdN (in DEV).
 serve_start() {
-  "$BIN" serve -c "$CONF" > "$OUT/serve.log" 2>&1 &
+  SERVES=$((SERVES + 1))
+  SERVE_LOG="$OUT/serve-$SERVES.log"
+  "$BIN" serve -c "$CONF" > "$SERVE_LOG" 2>&1 &
   SERVE_PID=$!
   for _ in $(seq 600); do
-    DEV=$(sed -n 's/.*serving the disk as \(\/dev\/nbd[0-9]*\).*/\1/p' "$OUT/serve.log" | head -1)
+    DEV=$(sed -n 's/.*serving the disk as \(\/dev\/nbd[0-9]*\).*/\1/p' "$SERVE_LOG" | head -1)
     if [ -n "$DEV" ]; then
       udevadm settle 2> /dev/null || sleep 0.5
       return 0
@@ -119,7 +164,7 @@ serve_start() {
     kill -0 "$SERVE_PID" 2> /dev/null || break
     sleep 0.1
   done
-  tail -n 20 "$OUT/serve.log" | tee -a "$LOG"
+  tail -n 20 "$SERVE_LOG" | tee -a "$LOG"
   return 1
 }
 
@@ -129,6 +174,29 @@ our_devices() {
   for b in /sys/block/nbd*/backend; do
     [ -r "$b" ] && grep -q "^nasdisk:$NAME:" "$b" 2> /dev/null && basename "$(dirname "$b")"
   done
+}
+
+# serve_stop: stops serve (the cache stays) and waits for the device to go.
+serve_stop() {
+  if [ -z "$SERVE_PID" ] || ! kill -0 "$SERVE_PID" 2> /dev/null; then return 0; fi
+  if ! "$BIN" stop -c "$CONF" >> "$LOG" 2>&1 || ! wait_gone "$SERVE_PID" 30; then
+    log "serve did not stop"
+    return 1
+  fi
+  for _ in $(seq 100); do
+    [ -z "$(our_devices)" ] && return 0
+    sleep 0.1
+  done
+  log "the device is still attached 10 s after the stop"
+  return 1
+}
+
+# use_variant N: serve again, with variant N's settings.
+use_variant() {
+  serve_stop || return 1
+  write_conf "$1"
+  serve_start || return 1
+  grep -q "warm start" "$SERVE_LOG" || log "note: serve $SERVES did not report a warm start"
 }
 
 status_value() { sed -n "s/^$1 *= *//p" "$STATUS" 2> /dev/null | head -1; }
@@ -177,8 +245,11 @@ run_test() {
   fi
   t1=$(now)
   c1=$(serve_ticks)
-  cpu=$(awk -v a="$c0" -v b="$c1" -v t="$CLK_TCK" -v s="$(secs "$t0" "$t1")" \
-    'BEGIN { if (s > 0) printf "%.0f", (b - a) / t / s * 100; else print 0 }')
+  cpu=0
+  if [ "$where" != local ]; then
+    cpu=$(awk -v a="$c0" -v b="$c1" -v t="$CLK_TCK" -v s="$(secs "$t0" "$t1")" \
+      'BEGIN { if (s > 0) printf "%.0f", (b - a) / t / s * 100; else print 0 }')
+  fi
   line=$(jq -r --arg r "$round" --arg w "$where" --arg t "$id" --arg c "$cpu" '.jobs[0].read |
     [$r, $w, $t, (.iops | round), (.bw_bytes / 1048576 | round), (.lat_ns.mean / 1e6 * 1000 | round / 1000),
      ((.clat_ns.percentile["99.000000"] // 0) / 1e6 * 1000 | round / 1000), $c] | join(",")' "$json") || {
@@ -188,6 +259,22 @@ run_test() {
   }
   echo "$line" >> "$CSV"
   log "round $round, $where, $name: $(echo "$line" | awk -F, '{ printf "%s IOPS, %s MiB/s, mean %s ms, p99 %s ms, serve CPU %s%%", $4, $5, $6, $7, $8 }')"
+}
+
+# run_block ROUND WHERE: every test on the file ("local") or on the drive
+# with variant WHERE (a number).
+run_block() {
+  local test
+  if [ "$2" = local ]; then
+    for test in "${TESTS[@]}"; do run_test "$1" local "$LOCAL" "$test"; done
+    return
+  fi
+  if ! use_variant "$2"; then
+    log "FAIL: round $1, ${VNAMES[$2]}: serve did not start with its settings"
+    FAILED=$((FAILED + 1))
+    return
+  fi
+  for test in "${TESTS[@]}"; do run_test "$1" "${VNAMES[$2]}" "$DEV" "$test"; done
 }
 
 # shellcheck disable=SC2329 # the EXIT trap runs it
@@ -226,7 +313,7 @@ NAS_SIZE=$(((SPAN_BYTES >> 20) + 64))M
 # What it runs on.
 src=$(df --output=source "$OUT" | tail -n 1)
 disk=$(lsblk -no PKNAME "$src" 2> /dev/null | head -1)
-model=$( [ -n "$disk" ] && tr -s ' ' < "/sys/block/$disk/device/model" 2> /dev/null)
+model=$([ -n "$disk" ] && tr -s ' ' < "/sys/block/$disk/device/model" 2> /dev/null)
 {
   echo "# nasdisk read speed on Linux"
   echo
@@ -236,9 +323,15 @@ model=$( [ -n "$disk" ] && tr -s ' ' < "/sys/block/$disk/device/model" 2> /dev/n
   echo "Cache and local file on $src${model:+ ($model)}. NAS: $([ -n "$NAS_SETTINGS" ] && echo "a real NAS volume" || echo "ram-target")." \
     "$SPAN of data, $ROUNDS rounds, each test $RUNTIME s after $RAMP s of warm-up (fio, libaio, direct I/O)."
   [ -n "$EXTRA_CONF" ] && echo && echo "Extra configuration: $(echo "$EXTRA_CONF" | paste -sd';' -)"
+  if [ -n "$VARIANTS" ]; then
+    echo
+    for i in "${!VNAMES[@]}"; do
+      echo "- ${VNAMES[$i]}: $([ -n "${VCONFS[$i]}" ] && echo "${VCONFS[$i]}" | paste -sd';' - || echo "default settings")"
+    done
+  fi
 } > "$SUMMARY"
 echo "round,where,test,iops,mib_s,mean_ms,p99_ms,serve_cpu_pct" > "$CSV"
-log "nasdisk read speed test: $BIN, results in $OUT"
+log "nasdisk read speed test: $BIN, results in $OUT; variants: ${VNAMES[*]}"
 
 # The NAS (or its stand-in), the configuration, the cache and the volume.
 if [ -n "$NAS_SETTINGS" ]; then
@@ -246,13 +339,13 @@ if [ -n "$NAS_SETTINGS" ]; then
     echo "NAS_SETTINGS names a real NAS volume, which this test overwrites: set WIPE_NAS_VOLUME=yes" >&2
     done_with 2
   fi
-  grep -E '^ *nas_' "$NAS_SETTINGS" > "$CONF"
+  grep -E '^ *nas_' "$NAS_SETTINGS" > "$BASE_CONF"
 else
   nas_start || {
     log "ram-target did not start"
     done_with 1
   }
-  cat > "$CONF" << EOF
+  cat > "$BASE_CONF" << EOF
 nas_serial = $NAS_SERIAL
 nas_target = $NAS_IQN
 nas_portal = 127.0.0.1:$NAS_PORT
@@ -261,7 +354,7 @@ nas_chap_secret_file = $OUT/nas-chap.txt
 nas_initiator_name = iqn.2026-12.local.nasdisk.client:speed
 EOF
 fi
-cat >> "$CONF" << EOF
+cat >> "$BASE_CONF" << EOF
 cache_path = $CACHE
 cache_size = $CACHE_SIZE
 log_size = $LOG_SIZE
@@ -270,7 +363,7 @@ status_path = $STATUS
 frontend = nbd
 stats_interval = 10
 EOF
-[ -n "$EXTRA_CONF" ] && echo "$EXTRA_CONF" >> "$CONF"
+write_conf 0
 if [ -n "$(our_devices)" ]; then
   log "an earlier run's device is still attached: $(our_devices | tr '\n' ' ')"
   done_with 1
@@ -329,29 +422,30 @@ if ! local_fill=$(fill local "$LOCAL"); then
 fi
 log "wrote $SPAN to $LOCAL at $local_fill MiB/s"
 
-# The tests, taking turns: drive first in odd rounds, the file first in even.
-MARK=$(wc -l < "$OUT/serve.log")
+# The tests. Each round runs the file and every variant, starting one
+# place further along the list than the round before.
+FIRST_TEST_SERVE=$((SERVES + 1))
+order=(local "${!VNAMES[@]}")
 for round in $(seq "$ROUNDS"); do
-  for test in "${TESTS[@]}"; do
-    if [ $((round % 2)) = 1 ]; then
-      run_test "$round" drive "$DEV" "$test"
-      run_test "$round" local "$LOCAL" "$test"
-    else
-      run_test "$round" local "$LOCAL" "$test"
-      run_test "$round" drive "$DEV" "$test"
-    fi
+  n=${#order[@]}
+  for k in $(seq 0 $((n - 1))); do
+    run_block "$round" "${order[$(((k + round - 1) % n))]}"
   done
 done
 
 # The summary: averages over the rounds.
+cols="${VNAMES[*]} local"
 {
   echo
-  echo "| Test | Drive | Local file | Drive vs file | Drive p99 | File p99 | serve CPU |"
-  echo "|---|---|---|---|---|---|---|"
+  printf '| Test |'
+  for c in $cols; do printf ' %s |' "$([ "$c" = local ] && echo "Local file" || echo "$c")"; done
+  echo
+  printf '|---|'
+  for _ in $cols; do printf -- '---|'; done
+  echo
   for test in "${TESTS[@]}"; do
     IFS='|' read -r id name _ what <<< "$test"
-    awk -F, -v id="$id" -v name="$name" -v what="$what" '
-      $3 == id { n[$2]++; iops[$2] += $4; mibs[$2] += $5; if ($7 > p99[$2]) p99[$2] = $7; cpu[$2] += $8 }
+    awk -F, -v id="$id" -v name="$name" -v what="$what" -v cols="$cols" '
       function commas(x, s, r) {
         s = sprintf("%.0f", x)
         r = ""
@@ -361,33 +455,61 @@ done
         }
         return s r
       }
-      function show(w) {
-        if (!n[w]) return "-"
-        return what == "iops" ? commas(iops[w] / n[w]) " IOPS" : commas(mibs[w] / n[w]) " MiB/s"
-      }
+      $3 == id { n[$2]++; iops[$2] += $4; mibs[$2] += $5 }
       END {
-        d = what == "iops" ? iops["drive"] : mibs["drive"]
-        l = what == "iops" ? iops["local"] : mibs["local"]
-        ratio = (n["drive"] && n["local"] && l > 0) ? sprintf("%.2fx", (d / n["drive"]) / (l / n["local"])) : "-"
-        printf "| %s | %s | %s | %s | %s | %s | %s |\n", name, show("drive"), show("local"), ratio,
-          n["drive"] ? p99["drive"] " ms" : "-", n["local"] ? p99["local"] " ms" : "-",
-          n["drive"] ? sprintf("%.0f%%", cpu["drive"] / n["drive"]) : "-"
+        k = split(cols, c, " ")
+        ln = n["local"]
+        l = ln ? (what == "iops" ? iops["local"] : mibs["local"]) / ln : 0
+        line = "| " name
+        for (i = 1; i <= k; i++) {
+          w = c[i]
+          if (!n[w]) { line = line " | -"; continue }
+          v = (what == "iops" ? iops[w] : mibs[w]) / n[w]
+          cell = commas(v) (what == "iops" ? " IOPS" : " MiB/s")
+          if (w != "local" && l > 0) cell = cell sprintf(" (%.2fx)", v / l)
+          line = line " | " cell
+        }
+        print line " |"
       }' "$CSV"
   done
   echo
-  echo "p99: the highest of the rounds. serve CPU: the CPU time serve used during the drive's runs, in % of one CPU."
+  echo "In brackets: the speed as a share of the local file's. Below: p99 (the highest of the rounds) and the CPU time serve used during the runs, in % of one CPU."
+  echo
+  printf '| Test |'
+  for c in $cols; do printf ' %s |' "$([ "$c" = local ] && echo "Local file" || echo "$c")"; done
+  echo
+  printf '|---|'
+  for _ in $cols; do printf -- '---|'; done
+  echo
+  for test in "${TESTS[@]}"; do
+    IFS='|' read -r id name _ _ <<< "$test"
+    awk -F, -v id="$id" -v name="$name" -v cols="$cols" '
+      $3 == id { n[$2]++; if ($7 > p99[$2]) p99[$2] = $7; cpu[$2] += $8 }
+      END {
+        k = split(cols, c, " ")
+        line = "| " name
+        for (i = 1; i <= k; i++) {
+          w = c[i]
+          if (!n[w]) { line = line " | -"; continue }
+          cell = p99[w] " ms"
+          if (w != "local") cell = cell sprintf(", %.0f%%", cpu[w] / n[w])
+          line = line " | " cell
+        }
+        print line " |"
+      }' "$CSV"
+  done
   echo
   echo "Writing $SPAN: to the drive $drive_fill MiB/s, to the file $local_fill MiB/s. NAS read directly: ${nas_speed:-failed}."
-  tail -n +"$((MARK + 1))" "$OUT/serve.log" | awk '
+  for s in $(seq "$FIRST_TEST_SERVE" "$SERVES"); do cat "$OUT/serve-$s.log"; done 2> /dev/null | awk '
     /INFO  last [0-9]+ s: reads/ {
       if (match($0, /[0-9.]+% from the SSD/)) { p = substr($0, RSTART, RLENGTH) + 0; if (!n++ || p < low) low = p }
       if (match($0, /NAS reads [0-9.]+ MiB/)) nas += substr($0, RSTART + 10, RLENGTH - 14)
     }
-    END { if (n) printf "During the tests serve read %.1f MiB from the NAS; the SSD served at least %.1f%% of the reads in each %d s.\n", nas, low, 10 }'
+    END { if (n) printf "During the tests serve read %.1f MiB from the NAS; the SSD served at least %.1f%% of the reads in each 10 s.\n", nas, low }'
 } >> "$SUMMARY"
 
 # The end: trim what the test wrote, detach, remove the cache and the file.
-if [ "$TRIM_AT_END" = yes ]; then
+if [ -n "$SERVE_PID" ] && kill -0 "$SERVE_PID" 2> /dev/null && [ "$TRIM_AT_END" = yes ]; then
   if blkdiscard -o 0 -l "$SPAN_BYTES" "$DEV" >> "$LOG" 2>&1; then log "trimmed the $SPAN the test wrote"; else
     log "could not trim what the test wrote"
   fi
@@ -399,7 +521,7 @@ else
   log "detach failed: $(echo "$out" | tail -n 2 | tr '\n' ' ')"
   FAILED=$((FAILED + 1))
 fi
-grep -h "totals:" "$OUT/serve.log" >> "$LOG"
+grep -h "totals:" "$OUT"/serve-*.log >> "$LOG"
 rm -f "$CACHE" "$LOCAL"
 echo >> "$SUMMARY"
 echo "Failed runs or steps: $FAILED." >> "$SUMMARY"
