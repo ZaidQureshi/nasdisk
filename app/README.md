@@ -6,11 +6,12 @@ settings, and walks through adding a drive in five steps (the NAS, the
 volume, where the cache goes and how big, the drive letter or folder, and a
 review before anything changes).
 
-**Work in progress.** Today the app lists drives, mounts, unmounts, shows a
-drive's settings, and finds the volumes a NAS offers (Add a drive's first
-two steps). Setting up a drive, resizing its cache, growing it and
-removing it come next; until then the app says so, and
-[docs/install.md](../docs/install.md) has the commands. Try every screen
+**Work in progress.** On Windows the app lists drives, mounts and unmounts
+them, shows a drive's settings, sets a drive up (Add a drive) and removes
+one (Manage). Resizing a drive's cache and growing a drive come next. On
+Linux and macOS it lists, mounts and unmounts; setting drives up and
+removing them there come later ([docs/linux.md](../docs/linux.md) and
+[docs/macos.md](../docs/macos.md) have the commands). Try every screen
 with `--demo`, which shows made-up drives and changes nothing.
 
 ```
@@ -26,6 +27,16 @@ input) and the status file each drive's service rewrites every second. Each chan
 runs nasdisk once with administrator rights, which the system asks for:
 User Account Control on Windows, polkit (`pkexec`) on Linux, the password
 dialog on macOS.
+
+Setting a drive up and removing it are one such run each: `nasdisk setup`
+and `nasdisk remove`, which take a request of `key = value` lines (`nasdisk
+--help` lists them). On Windows the app makes a pipe that only
+administrators can open, starts `nasdisk setup --pipe NAME` through User
+Account Control, checks that the program at the other end is the one it
+started, sends the request (the CHAP secret never goes on a command line)
+and shows each step as nasdisk reports it. nasdisk checks every value
+again, looks at the volume itself, chooses every path, and undoes what it
+did if a step fails.
 
 It runs the `nasdisk` beside it, else the one `NASDISK_BIN` names, else the
 installed one (`C:\Program Files\nasdisk\nasdisk.exe`,
@@ -61,4 +72,8 @@ them before committing. On Linux the tests need a Vulkan driver, which
 
 With `NASDISK_BIN` naming a built nasdisk, one test also checks that the
 app reads what the real `nasdisk drives`, `nasdisk local-disks` and
-`nasdisk nas-find` print (against `nasdisk ram-target` as the NAS).
+`nasdisk nas-find` print (against `nasdisk ram-target` as the NAS), and on
+Windows, when the tests run as an administrator (as on CI, where no prompt
+appears), another sends `nasdisk setup` and `nasdisk remove` requests
+through the pipe. The setup itself, on a real Windows iSCSI initiator, is
+tested end to end by `scripts/e2e-windows-setup.ps1`.

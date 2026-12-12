@@ -60,9 +60,10 @@ impl Default for Contents {
 }
 
 impl NasVolume {
-    /// Whether a new drive can be made from it.
+    /// Whether a new drive can be made from it: nasdisk finds it again by
+    /// its serial number.
     pub fn usable(&self) -> bool {
-        self.in_use_by.is_none() && !matches!(self.contents, Contents::Unknown(_))
+        self.in_use_by.is_none() && !matches!(self.contents, Contents::Unknown(_)) && !self.serial.is_empty()
     }
 }
 
@@ -107,8 +108,11 @@ pub trait Backend: Send + Sync {
     fn unmount(&self, d: &DriveInfo) -> Result<String, String>;
     /// The volumes a NAS offers.
     fn find_volumes(&self, nas: &NasAddress) -> Result<Vec<NasVolume>, String>;
-    /// Sets up a new drive.
-    fn set_up(&self, plan: &Plan) -> Result<String, String>;
+    /// Sets up a new drive, telling `progress` each step as it starts.
+    fn set_up(&self, plan: &Plan, progress: &dyn Fn(&str)) -> Result<String, String>;
+    /// Takes a drive away: everything is written back first; the volume on
+    /// the NAS keeps what it holds.
+    fn remove(&self, d: &DriveInfo, delete_cache: bool, progress: &dyn Fn(&str)) -> Result<String, String>;
     /// The time, in Unix seconds.
     fn now(&self) -> u64 {
         SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs())
@@ -278,13 +282,58 @@ impl Backend for System {
         Ok(found.volumes.into_iter().map(volume_from).collect())
     }
 
-    fn set_up(&self, _plan: &Plan) -> Result<String, String> {
-        Err(NOT_YET.into())
+    fn set_up(&self, plan: &Plan, progress: &dyn Fn(&str)) -> Result<String, String> {
+        let request = setup_request(plan)?;
+        crate::elevate::run_with_request(&self.nasdisk, "setup", &request, progress)
+    }
+
+    fn remove(&self, d: &DriveInfo, delete_cache: bool, progress: &dyn Fn(&str)) -> Result<String, String> {
+        let request = format!("name = {}\ndelete_cache = {}\n", d.name, yes(delete_cache));
+        crate::elevate::run_with_request(&self.nasdisk, "remove", &request, progress)
     }
 }
 
-const NOT_YET: &str = "Setting up a drive from the app comes with the next nasdisk: for now, set it up with the \
-                       steps in docs/install.md (try these steps with nasdisk-app --demo).";
+fn yes(b: bool) -> &'static str {
+    if b {
+        "yes"
+    } else {
+        "no"
+    }
+}
+
+/// The request `nasdisk setup` takes for a plan: `key = value` lines.
+pub fn setup_request(plan: &Plan) -> Result<String, String> {
+    let mut pairs = vec![
+        ("name", plan.name.clone()),
+        ("nas_portal", portal(&plan.nas.host, plan.nas.port)),
+        ("nas_target", plan.volume.target.clone()),
+        ("nas_serial", plan.volume.serial.clone()),
+    ];
+    if !plan.nas.chap_user.is_empty() {
+        pairs.push(("nas_chap_user", plan.nas.chap_user.clone()));
+        pairs.push(("nas_chap_secret", plan.nas.chap_secret.clone()));
+    }
+    pairs.extend([
+        ("cache_dir", plan.cache_root.clone()),
+        ("cache_size", plan.cache_size.to_string()),
+        ("log_size", plan.write_log.to_string()),
+        ("format", yes(plan.format).into()),
+        ("erase_other_data", yes(plan.format && matches!(plan.volume.contents, Contents::Other(_))).into()),
+        ("mount_at", plan.mount_at.clone()),
+        ("at_startup", yes(plan.at_startup).into()),
+    ]);
+    if !plan.label.is_empty() {
+        pairs.push(("label", plan.label.clone()));
+    }
+    let mut text = String::new();
+    for (k, v) in pairs {
+        if v.contains(['\n', '\r']) {
+            return Err(format!("{k} cannot hold a line break"));
+        }
+        text += &format!("{k} = {v}\n");
+    }
+    Ok(text)
+}
 
 // ------------------------------------------------------------------ demo --
 
@@ -321,6 +370,13 @@ impl Demo {
 
     fn make(now: u64, fixed_time: Option<u64>, windows: bool) -> Demo {
         Demo { state: Mutex::new(DemoState { drives: demo_drives(now, windows), last: now }), fixed_time, windows }
+    }
+
+    /// A moment between the steps of a change, unless time stands still.
+    fn pause(&self) {
+        if self.fixed_time.is_none() {
+            std::thread::sleep(std::time::Duration::from_millis(400));
+        }
     }
 
     fn lock(&self) -> std::sync::MutexGuard<'_, DemoState> {
@@ -536,12 +592,23 @@ impl Backend for Demo {
         ])
     }
 
-    fn set_up(&self, plan: &Plan) -> Result<String, String> {
+    fn set_up(&self, plan: &Plan, progress: &dyn Fn(&str)) -> Result<String, String> {
+        if self.lock().drives.iter().any(|d| d.name == plan.name) {
+            return Err(format!("there is a drive called {} already", plan.name));
+        }
+        let mut steps =
+            vec!["Checking the request", "Writing the drive's settings", "Logging in to the volume on the NAS"];
+        if plan.format {
+            steps.push("Erasing the volume and making a new nasdisk volume");
+        }
+        steps.extend(["Creating the cache", "Installing and starting the drive's service"]);
+        steps.push(if plan.format { "Making a file system on the drive" } else { "Mounting the drive" });
+        for step in steps {
+            progress(step);
+            self.pause();
+        }
         let now = self.now();
         let mut s = self.lock();
-        if s.drives.iter().any(|d| d.name == plan.name) {
-            return Err(format!("there is already a drive called {}", plan.name));
-        }
         let conf_dir = if self.windows { r"C:\ProgramData\nasdisk\" } else { "/etc/nasdisk/" };
         let cache_path = if self.windows {
             format!("{}nasdisk\\{}-cache.bin", plan.cache_root, plan.name)
@@ -581,7 +648,29 @@ impl Backend for Demo {
             }],
             ..DriveInfo::default()
         });
-        Ok(format!("{} is set up and mounted", plan.name))
+        Ok(format!("the drive {} is set up and mounted at {}", plan.name, plan.mount_at))
+    }
+
+    fn remove(&self, d: &DriveInfo, delete_cache: bool, progress: &dyn Fn(&str)) -> Result<String, String> {
+        if !self.lock().drives.iter().any(|x| x.name == d.name) {
+            return Err(format!("there is no drive called {}", d.name));
+        }
+        let mut steps = vec![];
+        if d.service_state != "running" {
+            steps.push("Starting the drive, to write everything back");
+        }
+        steps.extend(["Writing everything back to the NAS and releasing the volume", "Removing the drive's service"]);
+        steps.push(if delete_cache {
+            "Deleting the drive's cache and settings"
+        } else {
+            "Deleting the drive's settings"
+        });
+        for step in steps {
+            progress(step);
+            self.pause();
+        }
+        self.lock().drives.retain(|x| x.name != d.name);
+        Ok(format!("the drive {} is removed; its volume on the NAS keeps everything it holds", d.name))
     }
 
     fn now(&self) -> u64 {
@@ -644,6 +733,55 @@ mod tests {
         assert!(e.unwrap_err().contains("cannot ask"));
     }
 
+    /// The way in to an elevated nasdisk (the pipe, the request, the steps
+    /// and the outcome), where the tests run as an administrator, as on CI:
+    /// then Windows asks nothing. nasdisk refuses both requests before it
+    /// changes anything.
+    #[cfg(windows)]
+    #[test]
+    fn requests_reach_an_elevated_nasdisk_through_the_pipe() {
+        #[link(name = "shell32")]
+        extern "system" {
+            fn IsUserAnAdmin() -> i32;
+        }
+        // SAFETY: no arguments.
+        let elevated = unsafe { IsUserAnAdmin() } != 0;
+        if std::env::var_os("NASDISK_BIN").is_none() || !elevated {
+            eprintln!("skipped: needs NASDISK_BIN and administrator rights (elevated: {elevated})");
+            return;
+        }
+        let system = System::new();
+        let steps = std::cell::RefCell::new(Vec::new());
+        let plan = Plan {
+            name: "pipe-test".into(),
+            nas: NasAddress { host: "127.0.0.1".into(), port: 3260, ..NasAddress::default() },
+            volume: NasVolume {
+                target: "iqn.2026-12.test:pipe".into(),
+                size: TIB,
+                serial: "PIPETEST0001".into(),
+                contents: Contents::Blank,
+                in_use_by: None,
+            },
+            cache_root: r"Q:\".into(),
+            cache_size: 8 * GIB,
+            write_log: GIB,
+            mount_at: "P:".into(),
+            label: "Pipe test".into(),
+            at_startup: false,
+            format: true,
+        };
+        let e = system.set_up(&plan, &|s| steps.borrow_mut().push(s.to_string())).unwrap_err();
+        assert!(e.contains(r"Q:\ is not one of this computer's own disks"), "{e}");
+        assert_eq!(steps.borrow().as_slice(), ["Checking the request"]);
+        eprintln!("setup through the pipe: {e}");
+
+        steps.borrow_mut().clear();
+        let d = DriveInfo { name: "no-such-drive".into(), ..DriveInfo::default() };
+        let e = system.remove(&d, true, &|s| steps.borrow_mut().push(s.to_string())).unwrap_err();
+        assert_eq!(e, "there is no drive called no-such-drive");
+        assert_eq!(steps.borrow().as_slice(), ["Finding the drive"]);
+    }
+
     #[test]
     fn the_demo_mounts_and_unmounts() {
         let demo = Demo::at(1_000, true);
@@ -668,6 +806,70 @@ mod tests {
         let games = demo.drives().unwrap().remove(0);
         let st = games.status.unwrap();
         assert!(st.log_unsent.unwrap() < 1_288_490_188, "{st:?}");
+    }
+
+    #[test]
+    fn a_plan_makes_a_request() {
+        let plan = Plan {
+            name: "media".into(),
+            nas: NasAddress {
+                host: "nas.local".into(),
+                port: 3260,
+                chap_user: "pc".into(),
+                chap_secret: "abcdefghijkl".into(),
+            },
+            volume: NasVolume {
+                target: "iqn.2005-10.org.freenas.ctl:media".into(),
+                size: 4 * TIB,
+                serial: "6589cfc000000a1b".into(),
+                contents: Contents::Other("an NTFS file system".into()),
+                in_use_by: None,
+            },
+            cache_root: r"D:\".into(),
+            cache_size: 200 * GIB,
+            write_log: 12 * GIB,
+            mount_at: "M:".into(),
+            label: "Media".into(),
+            at_startup: true,
+            format: true,
+        };
+        assert_eq!(
+            setup_request(&plan).unwrap(),
+            "name = media\nnas_portal = nas.local:3260\nnas_target = iqn.2005-10.org.freenas.ctl:media\n\
+             nas_serial = 6589cfc000000a1b\nnas_chap_user = pc\nnas_chap_secret = abcdefghijkl\ncache_dir = D:\\\n\
+             cache_size = 214748364800\nlog_size = 12884901888\nformat = yes\nerase_other_data = yes\nmount_at = M:\n\
+             at_startup = yes\nlabel = Media\n"
+        );
+        let no_chap = Plan { nas: NasAddress { chap_user: String::new(), ..plan.nas.clone() }, ..plan.clone() };
+        assert!(!setup_request(&no_chap).unwrap().contains("chap"));
+        let sneaky = Plan { label: "a\nformat = yes".into(), ..plan.clone() };
+        assert!(setup_request(&sneaky).unwrap_err().contains("line break"));
+    }
+
+    #[test]
+    fn the_demo_sets_up_and_removes_with_steps() {
+        let demo = Demo::at(1_000, true);
+        let steps = std::cell::RefCell::new(Vec::new());
+        let plan = Plan {
+            name: "media".into(),
+            nas: NasAddress::default(),
+            volume: NasVolume { size: TIB, serial: "x".into(), contents: Contents::Blank, ..NasVolume::default() },
+            cache_root: r"C:\".into(),
+            cache_size: 64 * GIB,
+            write_log: 4 * GIB,
+            mount_at: "M:".into(),
+            label: "Media".into(),
+            at_startup: true,
+            format: true,
+        };
+        demo.set_up(&plan, &|s| steps.borrow_mut().push(s.to_string())).unwrap();
+        assert!(steps.borrow().iter().any(|s| s.contains("Erasing")));
+        let media = demo.drives().unwrap().into_iter().find(|d| d.name == "media").unwrap();
+        steps.borrow_mut().clear();
+        demo.remove(&media, true, &|s| steps.borrow_mut().push(s.to_string())).unwrap();
+        assert!(steps.borrow().last().unwrap().contains("cache"));
+        assert!(demo.drives().unwrap().iter().all(|d| d.name != "media"));
+        assert!(demo.remove(&media, true, &|_| {}).unwrap_err().contains("no drive"));
     }
 
     #[test]

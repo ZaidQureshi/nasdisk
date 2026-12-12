@@ -30,6 +30,8 @@ enum Job {
     Unmount(DriveInfo),
     FindVolumes(NasAddress),
     SetUp(Box<Plan>),
+    /// Remove the drive; and its cache?
+    Remove(Box<DriveInfo>, bool),
 }
 
 /// What comes back.
@@ -37,12 +39,21 @@ enum Reply {
     Drives(Result<Vec<DriveInfo>, String>),
     Statuses(Vec<(String, Result<Status, String>)>),
     LocalDisks(Result<Vec<LocalDisk>, String>),
-    Changed { drive: String, result: Result<String, String> },
+    Changed {
+        drive: String,
+        result: Result<String, String>,
+    },
     Volumes(Result<Vec<NasVolume>, String>),
     SetUp(Result<String, String>),
+    Removed {
+        drive: String,
+        result: Result<String, String>,
+    },
+    /// A step of a set up or remove has started.
+    Progress(String),
 }
 
-fn run_job(b: &dyn Backend, job: Job) -> Reply {
+fn run_job(b: &dyn Backend, job: Job, progress: &dyn Fn(&str)) -> Reply {
     match job {
         Job::Drives => Reply::Drives(b.drives()),
         Job::Statuses(list) => Reply::Statuses(list.into_iter().map(|(name, path)| (name, b.status(&path))).collect()),
@@ -50,7 +61,8 @@ fn run_job(b: &dyn Backend, job: Job) -> Reply {
         Job::Mount(d) => Reply::Changed { result: b.mount(&d), drive: d.name },
         Job::Unmount(d) => Reply::Changed { result: b.unmount(&d), drive: d.name },
         Job::FindVolumes(nas) => Reply::Volumes(b.find_volumes(&nas)),
-        Job::SetUp(plan) => Reply::SetUp(b.set_up(&plan)),
+        Job::SetUp(plan) => Reply::SetUp(b.set_up(&plan, progress)),
+        Job::Remove(d, delete_cache) => Reply::Removed { result: b.remove(&d, delete_cache, progress), drive: d.name },
     }
 }
 
@@ -67,9 +79,15 @@ impl Worker {
     fn send(&self, job: Job) {
         let (backend, tx, ctx) = (self.backend.clone(), self.tx.clone(), self.ctx.clone());
         let work = move || {
-            let reply = run_job(&*backend, job);
+            let say = |step: &str| {
+                let _ = tx.send(Reply::Progress(step.to_string()));
+                if let Some(c) = &ctx {
+                    c.request_repaint();
+                }
+            };
+            let reply = run_job(&*backend, job, &say);
             let _ = tx.send(reply);
-            if let Some(c) = ctx {
+            if let Some(c) = &ctx {
                 c.request_repaint();
             }
         };
@@ -146,6 +164,16 @@ impl Default for Wizard {
 
 const STEPS: [&str; 5] = ["NAS", "Volume", "Cache", "Drive", "Review"];
 
+/// Remove, asked for on the Manage screen.
+struct Removal {
+    name: String,
+    delete_cache: bool,
+    running: bool,
+    error: Option<String>,
+    /// Scrolled into view already.
+    shown: bool,
+}
+
 /// A line under the top bar: what the last change did.
 struct Message {
     text: String,
@@ -173,6 +201,9 @@ pub struct App {
     next_drives: f64,
     next_statuses: f64,
     wizard: Wizard,
+    /// The steps of the set up or remove under way, or of the last one.
+    progress: Vec<String>,
+    removal: Option<Removal>,
 }
 
 impl App {
@@ -207,6 +238,8 @@ impl App {
             next_drives: 0.0,
             next_statuses: 0.0,
             wizard: Wizard::default(),
+            progress: Vec::new(),
+            removal: None,
         }
     }
 
@@ -270,12 +303,14 @@ impl App {
                         Err(e) => w.error = Some(e),
                     }
                 }
+                Reply::Progress(step) => self.progress.push(step),
                 Reply::SetUp(r) => {
                     self.wizard.setting_up = false;
                     match r {
                         Ok(t) => {
                             self.message = Some(Message { text: format!("Done: {t}."), error: false });
                             self.wizard = Wizard::default();
+                            self.progress.clear();
                             self.screen = Screen::Drives;
                             self.drives_pending = false;
                             self.refresh();
@@ -283,6 +318,23 @@ impl App {
                         Err(e) => self.wizard.error = Some(e),
                     }
                 }
+                Reply::Removed { drive, result } => match result {
+                    Ok(t) => {
+                        self.message = Some(Message { text: format!("Done: {t}."), error: false });
+                        self.removal = None;
+                        self.progress.clear();
+                        self.drives.retain(|d| d.name != drive);
+                        self.screen = Screen::Drives;
+                        self.drives_pending = false;
+                        self.refresh();
+                    }
+                    Err(e) => {
+                        if let Some(r) = self.removal.as_mut().filter(|r| r.name == drive) {
+                            r.running = false;
+                            r.error = Some(e);
+                        }
+                    }
+                },
             }
         }
     }
@@ -352,6 +404,9 @@ impl App {
             if self.screen != Screen::Drives {
                 if ui.button("\u{2190} Drives").clicked() {
                     self.screen = Screen::Drives;
+                    if !self.removal.as_ref().is_some_and(|r| r.running) {
+                        self.removal = None;
+                    }
                 }
                 ui.add_space(4.0);
             }
@@ -563,23 +618,84 @@ impl App {
             }
         });
         ui.add_space(10.0);
-        card(ui, theme, |ui| {
-            ui.label(RichText::new("Changes").family(theme::semibold()).size(16.0));
-            ui.label(
-                RichText::new(
-                    "Resizing the cache, growing the drive, detaching it from this computer and removing it come \
-                     with the next step of the app. Until then, the commands in docs/install.md do them.",
-                )
-                .color(theme::weak(theme)),
-            );
-            ui.horizontal_wrapped(|ui| {
-                for label in ["Resize the cache", "Grow the drive", "Detach", "Remove"] {
-                    ui.add_enabled(false, Button::new(label)).on_disabled_hover_text("Comes with the next step");
-                }
+        if self.removal.as_ref().is_some_and(|r| r.name == name) {
+            self.removal_card(ui, theme, &d);
+        } else {
+            let mut ask_remove = false;
+            card(ui, theme, |ui| {
+                ui.label(RichText::new("Changes").family(theme::semibold()).size(16.0));
+                ui.label(
+                    RichText::new("Resizing the cache and growing the drive come with the next step of the app.")
+                        .color(theme::weak(theme)),
+                );
+                ui.horizontal_wrapped(|ui| {
+                    for label in ["Resize the cache", "Grow the drive"] {
+                        ui.add_enabled(false, Button::new(label)).on_disabled_hover_text("Comes with the next step");
+                    }
+                    ask_remove = ui.add_enabled(!busy, Button::new("Remove\u{2026}")).clicked();
+                });
             });
-        });
+            if ask_remove {
+                self.removal = Some(Removal {
+                    name: name.to_string(),
+                    delete_cache: true,
+                    running: false,
+                    error: None,
+                    shown: false,
+                });
+                self.progress.clear();
+            }
+        }
         if let Some(mount) = action {
             self.change(name, mount);
+        }
+    }
+
+    /// Asks before a drive is removed, then shows how it goes.
+    fn removal_card(&mut self, ui: &mut Ui, theme: Theme, d: &DriveInfo) {
+        let Some(r) = self.removal.as_mut() else { return };
+        let mut go = false;
+        let mut cancel = false;
+        card(ui, theme, |ui| {
+            ui.label(RichText::new(format!("Remove {}?", d.name)).family(theme::semibold()).size(16.0));
+            ui.label(
+                "nasdisk first writes everything the cache holds back to the NAS, then takes the drive off this \
+                 computer. The volume on the NAS keeps everything it holds: it can be set up again, here or on \
+                 another computer.",
+            );
+            ui.add_space(4.0);
+            let st = d.status.as_ref();
+            let cache = match (st.and_then(|s| s.cache_size), st.and_then(|s| s.cache_path.as_deref())) {
+                (Some(size), Some(path)) => format!(" ({} on {})", view::size(size), view::cache_place(path)),
+                _ => String::new(),
+            };
+            ui.add_enabled(
+                !r.running,
+                egui::Checkbox::new(&mut r.delete_cache, format!("Delete the cache too{cache}")),
+            );
+            steps(ui, theme, &self.progress, r.running, r.error.is_some());
+            if let Some(e) = &r.error {
+                ui.colored_label(theme::danger(theme), capitalized(e));
+            }
+            ui.add_space(6.0);
+            ui.horizontal(|ui| {
+                cancel = ui.add_enabled(!r.running, Button::new("Cancel")).clicked();
+                go = ui.add_enabled(!r.running, danger_button(theme, "Remove the drive")).clicked();
+            });
+        });
+        if !r.shown {
+            r.shown = true;
+            ui.scroll_to_cursor(Some(Align::Max));
+        }
+        if cancel {
+            self.removal = None;
+            self.progress.clear();
+        } else if go {
+            r.running = true;
+            r.error = None;
+            let delete_cache = r.delete_cache;
+            self.progress.clear();
+            self.worker.send(Job::Remove(Box::new(d.clone()), delete_cache));
         }
     }
 
@@ -640,10 +756,15 @@ impl App {
         labelled_text(ui, theme, "User name", &mut w.chap_user, false);
         labelled_text(ui, theme, "Secret", &mut w.chap_secret, true);
         if let Some(e) = &w.error {
-            ui.colored_label(theme::danger(theme), e);
+            ui.colored_label(theme::danger(theme), capitalized(e));
+        }
+        // What Windows and TrueNAS take.
+        let chap_ok = w.chap_user.trim().is_empty() || (12..=16).contains(&w.chap_secret.chars().count());
+        if !chap_ok && !w.chap_secret.is_empty() {
+            ui.colored_label(theme::danger(theme), "The secret must be 12 to 16 characters.");
         }
         let port = w.port.trim().parse::<u16>().ok().filter(|p| *p > 0);
-        let ready = !w.host.trim().is_empty() && port.is_some() && !w.finding;
+        let ready = !w.host.trim().is_empty() && port.is_some() && chap_ok && !w.finding;
         ui.add_space(6.0);
         ui.horizontal(|ui| {
             if ui.add_enabled(ready, primary_button(theme, "Find volumes")).clicked() {
@@ -803,7 +924,7 @@ impl App {
         if taken {
             ui.colored_label(theme::danger(theme), "There is already a drive with this name.");
         } else if !w.name.is_empty() && !name_ok {
-            ui.colored_label(theme::danger(theme), "Use letters, digits and dashes.");
+            ui.colored_label(theme::danger(theme), "Use letters, digits and dashes (not at either end).");
         }
         if self.windows {
             let used = used_letters(self.local_disks.as_ref(), &self.drives);
@@ -827,11 +948,15 @@ impl App {
             Some(Ok(v)) => v.get(i).map(|v| !matches!(v.contents, Contents::Nasdisk(_))),
             _ => None,
         });
+        let label_ok = formats != Some(true) || valid_label(w.label.trim());
         if formats == Some(true) {
             labelled_text(ui, theme, "Label", &mut w.label, false);
+            if !label_ok {
+                ui.colored_label(theme::danger(theme), "At most 32 characters, without \" \\ / * ? < > |");
+            }
         }
         ui.checkbox(&mut w.at_startup, "Mount when the computer starts");
-        let ok = name_ok && !w.mount_at.trim().is_empty();
+        let ok = name_ok && label_ok && !w.mount_at.trim().is_empty();
         match next_back(ui, theme, ok, true) {
             Some(true) => w.step = 4,
             Some(false) => w.step = 2,
@@ -910,8 +1035,9 @@ impl App {
             ui.label("The volume is already a nasdisk drive: what it holds stays.");
         }
         let w = &mut self.wizard;
+        steps(ui, theme, &self.progress, w.setting_up, w.error.is_some());
         if let Some(e) = &w.error {
-            ui.colored_label(theme::danger(theme), e);
+            ui.colored_label(theme::danger(theme), capitalized(e));
         }
         ui.add_space(8.0);
         let mut set_up = false;
@@ -922,14 +1048,15 @@ impl App {
             if ui.add_enabled(!w.setting_up, primary_button(theme, "Set up")).clicked() {
                 set_up = true;
             }
-            if w.setting_up {
+            if w.setting_up && self.progress.is_empty() {
                 ui.spinner();
-                ui.label("Setting up\u{2026}");
+                ui.label("Waiting for permission\u{2026}");
             }
         });
         if set_up {
             w.setting_up = true;
             w.error = None;
+            self.progress.clear();
             self.worker.send(Job::SetUp(Box::new(plan)));
         }
     }
@@ -974,9 +1101,46 @@ fn local_disk_label(d: &LocalDisk) -> String {
     text
 }
 
-/// A drive name nasdisk takes: letters, digits, dashes and dots.
+/// A drive name nasdisk setup takes: letters, digits and dashes, not at
+/// either end.
 pub fn valid_name(s: &str) -> bool {
-    !s.is_empty() && s.len() <= 32 && s.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '.')
+    !s.is_empty()
+        && s.len() <= 32
+        && s.chars().all(|c| c.is_ascii_alphanumeric() || c == '-')
+        && !s.starts_with('-')
+        && !s.ends_with('-')
+}
+
+/// A file system label Windows takes: at most 32 characters, none of
+/// `" \ / * ? < > |`.
+pub fn valid_label(s: &str) -> bool {
+    s.chars().count() <= 32 && !s.chars().any(|c| c.is_control() || "\"\\/*?<>|".contains(c))
+}
+
+/// The steps of a set up or remove so far: the ones done, then the one
+/// under way, or the one that failed.
+fn steps(ui: &mut Ui, theme: Theme, steps: &[String], running: bool, failed: bool) {
+    if steps.is_empty() {
+        return;
+    }
+    ui.add_space(6.0);
+    for (i, step) in steps.iter().enumerate() {
+        let last = i + 1 == steps.len();
+        ui.horizontal(|ui| {
+            if last && running {
+                ui.spinner();
+                ui.label(format!("{step}\u{2026}"));
+            } else if last && failed {
+                ui.colored_label(theme::danger(theme), format!("{step}: failed"));
+            } else {
+                ui.label(RichText::new(format!("{step}: done")).color(theme::weak(theme)));
+            }
+        });
+    }
+}
+
+fn danger_button(theme: Theme, text: &str) -> Button<'static> {
+    Button::new(RichText::new(text.to_string()).color(Color32::WHITE)).fill(theme::danger(theme))
 }
 
 /// Drive letters in use by local disks and by drives.

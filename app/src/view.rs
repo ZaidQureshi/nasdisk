@@ -82,7 +82,7 @@ pub fn short_place(at: &str) -> String {
 }
 
 /// Where a cache file is: its drive letter (`C:`) or its folder.
-fn cache_place(path: &str) -> String {
+pub fn cache_place(path: &str) -> String {
     let b = path.as_bytes();
     if b.len() >= 2 && b[0].is_ascii_alphabetic() && b[1] == b':' {
         return path[..2].to_ascii_uppercase();

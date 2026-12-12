@@ -161,8 +161,84 @@ fn add_a_drive_in_five_steps() {
     snapshot(&mut h, "add-review");
     h.get_by_label("Set up").click();
     h.run();
-    assert!(has(&h, "Done: media is set up and mounted."));
+    assert!(has(&h, "Done: the drive media is set up and mounted at M:."));
     assert_eq!(h.query_all_by_label("Mounted").count(), 2);
+}
+
+/// The demo, but setting up fails at the login to the NAS.
+struct LoginFails(Demo);
+
+impl Backend for LoginFails {
+    fn drives(&self) -> Result<Vec<DriveInfo>, String> {
+        self.0.drives()
+    }
+    fn status(&self, path: &str) -> Result<Status, String> {
+        self.0.status(path)
+    }
+    fn local_disks(&self) -> Result<Vec<LocalDisk>, String> {
+        self.0.local_disks()
+    }
+    fn mount(&self, d: &DriveInfo) -> Result<String, String> {
+        self.0.mount(d)
+    }
+    fn unmount(&self, d: &DriveInfo) -> Result<String, String> {
+        self.0.unmount(d)
+    }
+    fn find_volumes(&self, nas: &NasAddress) -> Result<Vec<NasVolume>, String> {
+        self.0.find_volumes(nas)
+    }
+    fn set_up(&self, _: &Plan, progress: &dyn Fn(&str)) -> Result<String, String> {
+        progress("Checking the request");
+        progress("Writing the drive's settings");
+        progress("Logging in to the volume on the NAS");
+        Err("cannot log in to the NAS volume: authentication failed (CHAP name or secret)".into())
+    }
+    fn remove(&self, d: &DriveInfo, delete_cache: bool, progress: &dyn Fn(&str)) -> Result<String, String> {
+        self.0.remove(d, delete_cache, progress)
+    }
+    fn windows(&self) -> bool {
+        true
+    }
+}
+
+#[test]
+fn a_set_up_that_fails_shows_where() {
+    let mut h = harness_with(Arc::new(LoginFails(Demo::at(NOW, true))), Theme::Light);
+    to_the_drive_step(&mut h);
+    h.get_by_label("Next").click();
+    h.run();
+    h.get_by_label("Set up").click();
+    h.run();
+    assert!(has(&h, "Checking the request: done"));
+    assert!(has(&h, "Logging in to the volume on the NAS: failed"));
+    assert!(has(&h, "authentication failed (CHAP name or secret)"));
+    // Still on the review, to go back and fix the sign-in.
+    assert!(!h.get_by_label("Set up").accesskit_node().is_disabled());
+    snapshot(&mut h, "add-failed");
+}
+
+#[test]
+fn remove_a_drive() {
+    let mut h = harness();
+    h.run();
+    h.query_all_by_label("Manage").next().unwrap().click();
+    h.run();
+    h.get_by_label("Remove\u{2026}").click();
+    h.run();
+    assert!(has(&h, "Remove games?"));
+    assert!(has(&h, "Delete the cache too (1 TiB on C:)"));
+    snapshot(&mut h, "manage-remove");
+    // Cancel changes nothing.
+    h.get_by_label("Cancel").click();
+    h.run();
+    assert!(!has(&h, "Remove games?"));
+    h.get_by_label("Remove\u{2026}").click();
+    h.run();
+    h.get_by_label("Remove the drive").click();
+    h.run();
+    assert!(has(&h, "Done: the drive games is removed; its volume on the NAS keeps everything it holds."));
+    assert!(has(&h, "Add a drive"));
+    assert_eq!(h.query_all_by_label("Manage").count(), 1);
 }
 
 /// Goes to the drive step of Add a drive, with the blank volume.
@@ -236,7 +312,10 @@ impl Backend for Broken {
     fn find_volumes(&self, _: &NasAddress) -> Result<Vec<NasVolume>, String> {
         Err("no".into())
     }
-    fn set_up(&self, _: &Plan) -> Result<String, String> {
+    fn set_up(&self, _: &Plan, _: &dyn Fn(&str)) -> Result<String, String> {
+        Err("no".into())
+    }
+    fn remove(&self, _: &DriveInfo, _: bool, _: &dyn Fn(&str)) -> Result<String, String> {
         Err("no".into())
     }
 }
