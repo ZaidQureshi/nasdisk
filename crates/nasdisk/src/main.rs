@@ -18,6 +18,10 @@ mod drive;
 mod events;
 mod lock;
 mod nas;
+#[cfg_attr(windows, allow(dead_code))]
+mod nas_iscsi;
+#[cfg(target_os = "linux")]
+mod nbd;
 mod probe;
 mod ramdisk;
 mod readtree;
@@ -26,6 +30,8 @@ mod serve;
 mod service;
 mod shutdown;
 mod status;
+#[cfg(target_os = "linux")]
+mod systemd;
 mod tuning;
 
 use iscsi_target::params::Prefs;
@@ -39,15 +45,19 @@ const USAGE: &str = "\
 Usage: nasdisk <command> [options]
 
 Commands:
-  serve          Serve the cached disk over iSCSI until stopped (Ctrl+C,
-                 or nasdisk stop)
-  service        install, uninstall or start the Windows service that
-                 serves the disk from boot, or test-alert (Windows)
+  serve          Serve the cached disk until stopped (Ctrl+C, or nasdisk
+                 stop): over iSCSI on the loopback address, or on Linux
+                 as /dev/nbdN (see frontend)
+  service        install, uninstall or start the service that serves the
+                 disk from boot: on Windows a Windows service (also
+                 test-alert), on Linux a systemd unit (also restart: a new
+                 program takes the drive over without an unmount)
   stop           Stop the service, or a running serve, and wait until it
                  has stopped; refused while a program has the drive open
-                 (Windows)
-  detach         Have the service log the drive out, write everything
-                 back to the NAS, release the volume and stop (Windows)
+                 (on Linux: while /dev/nbdN is mounted or open)
+  detach         Have the service (Windows) or a running serve take the
+                 drive away, write everything back to the NAS, release
+                 the volume and stop; refused like stop
   status         Show what serve or the service is doing
   cache-create   Create the cache file and initialize it
   cache-info     Show the cache's state
@@ -59,12 +69,14 @@ Commands:
   chap-create    Write a new random CHAP secret for the loopback login
   list-disks     List the disks Windows sees, with their serial numbers
   ram-target     Serve a RAM disk over iSCSI (to benchmark the loopback
-                 path; no authentication)
+                 path, or to stand in for the NAS in tests)
   probe-flush    Show a raw disk's cache settings, then time writes with and
                  without flushes (Windows only; DESTROYS DATA in the range
                  it writes)
   bench-read     Time random reads from a file the way serve reads its
                  cache file (only reads)
+  bench-nas      Time sequential reads straight from the NAS volume, as
+                 serve reaches it (only reads; not while serve runs)
   read-tree      Time reading every file under a folder with several
                  threads, as a game loads its files (only reads)
 
@@ -94,8 +106,13 @@ fail at once), status_path and log_path (default NAME.status and
 NAME.log beside the configuration file: the status file, and the
 service's log), and nas_target, nas_portal (address[:port]),
 nas_chap_user and nas_chap_secret_file: the NAS login the service makes
-when Windows has no session to the NAS. Relative paths are relative to
-the configuration file's folder.
+when Windows has no session to the NAS. On Linux and macOS nasdisk logs
+in to the NAS itself with these, as nas_initiator_name (default
+iqn.2026-12.local.nasdisk.client:HOSTNAME; the NAS target must allow it).
+frontend: how this computer gets the disk: nbd (Linux, the default
+there: /dev/nbdN, needs root) or iscsi (the iSCSI target on listen; the
+default elsewhere). Relative paths are relative to the configuration
+file's folder.
 
 Switches for speed tests (Windows): tcp_quick_ack (no: acknowledge every
 TCP segment of the loopback connection at once), tcp_send_buffer (auto,
@@ -116,8 +133,12 @@ serve options:
 
 service install options:
   --start               Start the service once installed
+  --mount DIR           Also mount the drive at DIR once it is served, with
+                        a systemd mount unit (Linux)
+  --mount-options OPTS  Mount options for --mount (default: defaults)
 service start options:
-  --wait SECONDS        How long to wait for the drive (default 180)
+  --wait SECONDS        How long to wait for the drive (default 180;
+                        Windows)
 
 cache-create options:
   --size SIZE           Cache size (default: cache_size)
@@ -160,6 +181,11 @@ ram-target options:
                         the other disk commands (default 8; 0 runs them on
                         the connection's reading thread)
   --prefault            Allocate all RAM disk memory at start (for benchmarks)
+  --block-size N        Logical block size, 512 or 4096 (default 512)
+  --serial TEXT         The disk's serial number (default NASDISKRAM0001)
+  --chap-user NAME      With --chap-secret-file: logins need CHAP (by
+                        default they need no authentication)
+  --chap-secret-file F  The CHAP secret, as chap-create writes it
   -v, --verbose         More logging (repeat for protocol traces)
   -q, --quiet           Warnings and errors only
 
@@ -173,6 +199,12 @@ bench-read FILE options:
   --seconds N           Seconds per mode, after 1 s of warm-up (default 10)
   --aligned             Read into 4 KiB-aligned buffers (by default the
                         buffers are unaligned and copied, as in serve)
+
+bench-nas options:
+  --threads N           Sequential streams at once (default 4)
+  --block SIZE          Read size (default 1M)
+  --span SIZE           Read within the first SIZE of the disk (default all)
+  --seconds N           How long to read (default 10)
 
 read-tree FOLDER... options:
   --threads N           Files read at once (default 8)
@@ -207,8 +239,14 @@ fn main() -> ExitCode {
         Some("service-run") => service::run(&args[1..]),
         #[cfg(windows)]
         Some("detach") => service::detach(&args[1..]),
-        #[cfg(not(windows))]
-        Some("service" | "service-run" | "detach") => Err("the service works on Windows only".into()),
+        #[cfg(unix)]
+        Some("detach") => serve::detach(&args[1..]),
+        #[cfg(target_os = "linux")]
+        Some("service") => systemd::command(&args[1..]),
+        #[cfg(target_os = "linux")]
+        Some("service-run") => systemd::run(&args[1..]),
+        #[cfg(not(any(windows, target_os = "linux")))]
+        Some("service" | "service-run") => Err("the service works on Windows and Linux only (for now)".into()),
         Some("cache-create") => admin::cache_create(&args[1..]),
         Some("cache-info") => admin::cache_info(&args[1..]),
         Some("cache-discard") => admin::cache_discard(&args[1..]),
@@ -221,6 +259,7 @@ fn main() -> ExitCode {
         Some("ram-target" | "spike-target") => ram_target(&args[1..]),
         Some("probe-flush") => probe::probe_flush(&args[1..]),
         Some("bench-read") => bench::bench_read(&args[1..]),
+        Some("bench-nas") => bench::bench_nas(&args[1..]),
         Some("read-tree") => readtree::read_tree(&args[1..]),
         Some("-V") | Some("--version") => {
             println!("nasdisk {}", env!("CARGO_PKG_VERSION"));
@@ -279,6 +318,10 @@ fn ram_target(args: &[String]) -> Result<(), String> {
     let mut workers: usize = 8;
     let mut prefault = false;
     let mut level = logging::INFO;
+    let mut block: u32 = 512;
+    let mut serial = "NASDISKRAM0001".to_string();
+    let mut chap_user = None;
+    let mut chap_secret_file = None;
 
     let mut it = args.iter();
     while let Some(a) = it.next() {
@@ -302,6 +345,15 @@ fn ram_target(args: &[String]) -> Result<(), String> {
                 }
             }
             "--prefault" => prefault = true,
+            "--block-size" => {
+                block = value(&mut it, a)?.parse().map_err(|_| "--block-size needs a number".to_string())?;
+                if block != 512 && block != 4096 {
+                    return Err("--block-size must be 512 or 4096".into());
+                }
+            }
+            "--serial" => serial = value(&mut it, a)?.to_string(),
+            "--chap-user" => chap_user = Some(value(&mut it, a)?.to_string()),
+            "--chap-secret-file" => chap_secret_file = Some(value(&mut it, a)?.to_string()),
             "-v" | "--verbose" => level = (level + 1).min(logging::TRACE),
             "-vv" => level = logging::TRACE,
             "-q" | "--quiet" => level = logging::WARN,
@@ -311,15 +363,25 @@ fn ram_target(args: &[String]) -> Result<(), String> {
     if size < 1 << 20 {
         return Err("--size must be at least 1M".into());
     }
+    let chap = match (chap_user, chap_secret_file) {
+        (Some(user), Some(f)) => {
+            Some(iscsi_target::chap::ChapCredentials { user, secret: config::read_chap_secret(f.as_ref())? })
+        }
+        (None, None) => None,
+        _ => return Err("--chap-user and --chap-secret-file go together".into()),
+    };
     logging::set_level(level);
 
-    let dev = Arc::new(RamDisk::new(size, 512, 3));
+    // 4 KiB physical blocks behind 512-byte ones, 64 KiB behind 4 KiB ones
+    // (as a TrueNAS zvol with its default block size).
+    let dev = Arc::new(RamDisk::new(size, block, if block == 512 { 3 } else { 4 }));
     if prefault {
         let t = std::time::Instant::now();
         dev.prefault();
         info!("allocated {} MiB of RAM disk memory in {:.1} s", size >> 20, t.elapsed().as_secs_f64());
     }
-    let mut cfg = TargetConfig::new(iqn, "NASDISKRAM0001");
+    let mut cfg = TargetConfig::new(iqn, serial);
+    cfg.chap = chap;
     cfg.alias = Some("nasdisk ramdisk".into());
     cfg.product = "nasdisk ramdisk".into();
     cfg.prefs = prefs;
@@ -329,11 +391,14 @@ fn ram_target(args: &[String]) -> Result<(), String> {
 
     let listener = TcpListener::bind(&listen).map_err(|e| format!("cannot listen on {listen}: {e}"))?;
     info!(
-        "nasdisk {} RAM disk target {} serving a {} MiB RAM disk on {}",
+        "nasdisk {} RAM disk target {} serving a {} MiB RAM disk ({}-byte blocks, serial {}) on {}{}",
         env!("CARGO_PKG_VERSION"),
         target.config.iqn,
         size >> 20,
-        listen
+        block,
+        target.config.serial,
+        listen,
+        if target.config.chap.is_some() { " with CHAP" } else { "" }
     );
     iscsi_target::serve(listener, target).map_err(|e| e.to_string())
 }

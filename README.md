@@ -37,6 +37,9 @@ Early software, in daily use by its author. Version 0.1 has:
 - TRIM all the way to the NAS, so deleted files free pool space.
 
 Only TrueNAS has been tested as the NAS, and only x64 Windows 10 and 11.
+Linux (x86-64 and ARM64) is coming as a client too: the drive works there
+in console mode, through the kernel's NBD driver and an iSCSI initiator
+built into nasdisk, and is experimental. See [docs/linux.md](docs/linux.md).
 
 ## Install
 

@@ -77,7 +77,7 @@ impl Env {
             conf,
             format!(
                 "nas_path = {}\nnas_sector = 4096\ncache_path = {}\ncache_size = 64M\nlisten = {addr}\n\
-                 allowed_pids = any\nchap_secret_file = {}\nname = e2e\nstats_interval = 1\n",
+                 allowed_pids = any\nchap_secret_file = {}\nname = e2e\nstats_interval = 1\nfrontend = iscsi\n",
                 nas.display(),
                 dir.join("cache.bin").display(),
                 dir.join("chap.txt").display()
@@ -395,6 +395,25 @@ fn status_of(env: &Env) -> std::collections::BTreeMap<String, String> {
     text.lines().filter_map(|l| l.split_once(" = ")).map(|(k, v)| (k.to_string(), v.to_string())).collect()
 }
 
+/// The status file once it shows `state`. serve logs that it is serving a
+/// moment before it writes the file, so a test that saw the log line waits.
+fn status_once(env: &Env, state: &str) -> std::collections::BTreeMap<String, String> {
+    let t = Instant::now();
+    loop {
+        let st = status_of(env);
+        if st.get("state").map(String::as_str) == Some(state) {
+            return st;
+        }
+        assert!(t.elapsed() < Duration::from_secs(10), "the status file never showed {state}: {st:?}");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+#[cfg(target_os = "linux")]
+const SIGUSR1: i32 = 10;
+#[cfg(not(target_os = "linux"))]
+const SIGUSR1: i32 = 30;
+
 fn signal(server: &Server, sig: i32) {
     extern "C" {
         fn kill(pid: i32, sig: i32) -> i32;
@@ -408,8 +427,7 @@ fn the_status_file_follows_serve() {
     let env = Env::with_log("status", 64);
     let c = env.conf.to_str().unwrap();
     let server = env.start();
-    let st = status_of(&env);
-    assert_eq!(st["state"], "serving");
+    let st = status_once(&env, "serving");
     assert_eq!(st["nas"], "up");
     assert_eq!(st["pid"], server.child.id().to_string());
     let mut ini = env.login();
@@ -449,7 +467,7 @@ fn detach_writes_everything_back_and_releases_the_volume() {
     random_io(&mut ini, &mut model, &mut rng, 400);
     ini.logout().unwrap();
     assert!(image_dirty(&env));
-    signal(&server, 10);
+    signal(&server, SIGUSR1);
     // serve stops by itself once the log is empty.
     let t = Instant::now();
     let mut server = server;
@@ -470,6 +488,58 @@ fn detach_writes_everything_back_and_releases_the_volume() {
     assert_eq!(st["state"], "stopped");
     assert!(st["detached"].ends_with("everything is on the NAS, and the volume is released"), "{st:?}");
     assert!(st["detached_unix_ms"].parse::<u64>().is_ok(), "{st:?}");
+}
+
+/// Waits for a serve that was asked to stop by a command; returns its log.
+fn wait_exit(mut server: Server) -> String {
+    let t = Instant::now();
+    loop {
+        if let Some(status) = server.child.try_wait().unwrap() {
+            assert!(status.success(), "serve exited with {status}:\n{}", server.log());
+            return server.log();
+        }
+        assert!(t.elapsed() < Duration::from_secs(30), "serve did not stop:\n{}", server.log());
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+#[test]
+fn the_stop_and_detach_commands_reach_a_console_serve() {
+    let env = Env::with_log("commands", 64);
+    let c = env.conf.to_str().unwrap();
+    // Nothing runs yet.
+    assert!(nasdisk_ok(&["stop", "-c", c]).contains("is not running"));
+    let out = nasdisk(&["detach", "-c", c]);
+    assert!(!out.status.success() && String::from_utf8_lossy(&out.stderr).contains("is not running"), "{out:?}");
+
+    // stop: serve saves the cache map and exits; the writes stay in the log.
+    let server = env.start();
+    let mut ini = env.login();
+    let mut model = Model::new();
+    let mut rng = Rng(13);
+    random_io(&mut ini, &mut model, &mut rng, 200);
+    ini.logout().unwrap();
+    let out = nasdisk_ok(&["stop", "-c", c]);
+    assert!(out.contains("Stopped."), "{out}");
+    let log = wait_exit(server);
+    assert!(log.contains("closed: the cache map was saved"), "{log}");
+    assert_eq!(status_of(&env)["state"], "stopped");
+
+    // detach: everything is written back and the volume released.
+    let server = env.start();
+    let mut ini = env.login();
+    random_io(&mut ini, &mut model, &mut rng, 200);
+    ini.logout().unwrap();
+    assert!(image_dirty(&env));
+    let out = nasdisk_ok(&["detach", "-c", c]);
+    assert!(out.contains("Detached: everything is on the NAS"), "{out}");
+    let log = wait_exit(server);
+    assert!(log.contains("detached: everything is on the NAS, and the volume is released"), "{log}");
+    assert!(!image_dirty(&env), "{log}");
+    model.verify_nas_file(&env.nas);
+
+    // A stale status file never gets another process signalled.
+    assert!(nasdisk_ok(&["stop", "-c", c]).contains("is not running"));
 }
 
 #[test]
@@ -608,4 +678,149 @@ fn cache_commands_keep_unwritten_writes_and_recover_from_a_rolled_back_volume() 
     assert_eq!(ini.read(0, 8).unwrap(), vec![1u8; 4096]);
     ini.logout().unwrap();
     server.stop();
+}
+
+/// The signals that pause and resume a process.
+#[cfg(target_os = "linux")]
+const SIGSTOP_SIGCONT: (i32, i32) = (19, 18);
+#[cfg(not(target_os = "linux"))]
+const SIGSTOP_SIGCONT: (i32, i32) = (17, 19);
+
+/// `nasdisk ram-target` standing in for the NAS: an iSCSI target with
+/// 4 KiB blocks and CHAP, as a TrueNAS zvol, that serve logs in to with its
+/// built-in initiator.
+struct RamNas {
+    child: Child,
+    addr: SocketAddr,
+    secret_file: PathBuf,
+}
+
+const NAS_IQN: &str = "iqn.2026-12.local.nasdisk:ci-nas";
+const NAS_SERIAL: &str = "NASDISKCI0001";
+
+impl RamNas {
+    fn start(dir: &std::path::Path) -> RamNas {
+        let addr: SocketAddr = format!("127.0.0.1:{}", free_port()).parse().unwrap();
+        let secret_file = dir.join("nas-chap.txt");
+        fs::write(&secret_file, "nas-secret-0123\n").unwrap();
+        let child = Command::new(env!("CARGO_BIN_EXE_nasdisk"))
+            .args(["ram-target", "--listen", &addr.to_string(), "--size", "33M", "--block-size", "4096"])
+            .args(["--serial", NAS_SERIAL, "--iqn", NAS_IQN, "--chap-user", "nas", "--chap-secret-file"])
+            .arg(&secret_file)
+            .stdout(Stdio::null())
+            .stderr(File::create(dir.join("ram-target.log")).unwrap())
+            .spawn()
+            .unwrap();
+        let t = Instant::now();
+        while std::net::TcpStream::connect(addr).is_err() {
+            assert!(t.elapsed() < Duration::from_secs(10), "ram-target did not start");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        RamNas { child, addr, secret_file }
+    }
+
+    fn signal(&self, sig: i32) {
+        extern "C" {
+            fn kill(pid: i32, sig: i32) -> i32;
+        }
+        // SAFETY: signals our own child.
+        unsafe { kill(self.child.id() as i32, sig) };
+    }
+}
+
+impl Drop for RamNas {
+    fn drop(&mut self) {
+        self.signal(SIGSTOP_SIGCONT.1);
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+#[test]
+fn serve_logs_in_to_the_nas_itself() {
+    let env_dir = std::env::temp_dir().join(format!("nasdisk-e2e-initiator-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&env_dir);
+    fs::create_dir_all(&env_dir).unwrap();
+    let nas = RamNas::start(&env_dir);
+    let addr: SocketAddr = format!("127.0.0.1:{}", free_port()).parse().unwrap();
+    let conf = env_dir.join("nasdisk.conf");
+    fs::write(
+        &conf,
+        format!(
+            "nas_serial = {}\nnas_target = {NAS_IQN}\nnas_portal = {}\nnas_chap_user = nas\nnas_chap_secret_file = {}\n\
+             nas_initiator_name = iqn.2026-12.local.nasdisk.client:ci\ncache_path = {}\ncache_size = 160M\n\
+             log_size = 64M\nlisten = {addr}\nallowed_pids = any\nchap_secret_file = {}\nname = e2e\n\
+             stats_interval = 1\nfrontend = iscsi\n",
+            NAS_SERIAL.to_lowercase(),
+            nas.addr,
+            nas.secret_file.display(),
+            env_dir.join("cache.bin").display(),
+            env_dir.join("chap.txt").display()
+        ),
+    )
+    .unwrap();
+    let c = conf.to_str().unwrap();
+    nasdisk_ok(&["chap-create", "-c", c]);
+    nasdisk_ok(&["cache-create", "-c", c]);
+    nasdisk_ok(&["image-format", "-c", c, "--yes-destroy-data", "--label", "e2e"]);
+    // bench-nas reads the volume the way serve reaches it.
+    let bench = nasdisk_ok(&["bench-nas", "-c", c, "--seconds", "1", "--threads", "2", "--block", "64K"]);
+    assert!(bench.contains("2 streams of sequential 64.0 KiB reads") && bench.contains(" MiB/s, "), "{bench}");
+    let secret = fs::read_to_string(env_dir.join("chap.txt")).unwrap().trim().as_bytes().to_vec();
+    let login = || Initiator::login(addr, IQN, "nasdisk", &secret).expect("login failed");
+    let start = |n: usize| Server::start(&conf, &env_dir.join(format!("serve-{n}.log")));
+
+    let server = start(0);
+    assert!(server.log().contains("logged in to"), "{}", server.log());
+    let mut ini = login();
+    let mut model = Model::new();
+    let mut rng = Rng(17);
+    random_io(&mut ini, &mut model, &mut rng, 300);
+    model.verify_all(&mut ini, "first run");
+
+    // The NAS stops answering for 3 s: writes go on into the log, reads
+    // that need the NAS wait for it.
+    nas.signal(SIGSTOP_SIGCONT.0);
+    let resume = {
+        let pid = nas.child.id() as i32;
+        std::thread::spawn(move || {
+            extern "C" {
+                fn kill(pid: i32, sig: i32) -> i32;
+            }
+            std::thread::sleep(Duration::from_secs(3));
+            // SAFETY: signals our own child.
+            unsafe { kill(pid, SIGSTOP_SIGCONT.1) };
+        })
+    };
+    random_io(&mut ini, &mut model, &mut rng, 200);
+    resume.join().unwrap();
+    model.verify_all(&mut ini, "after a NAS pause");
+
+    // A crash: the next serve logs in again with the same ISID, which ends
+    // any session the old one left on the NAS.
+    let log = server.kill();
+    drop(ini);
+    let isid = |log: &str| log.split("ISID ").nth(1).map(|s| s.split(',').next().unwrap().to_string());
+    let first = isid(&log).expect("no ISID in the log");
+    let server = start(1);
+    assert_eq!(isid(&server.log()), Some(first), "{}", server.log());
+    let mut ini = login();
+    model.verify_all(&mut ini, "after a kill");
+    random_io(&mut ini, &mut model, &mut rng, 200);
+    ini.logout().unwrap();
+
+    // Detach writes everything back; then a cold start from an emptied
+    // cache reads it all from the NAS.
+    let out = nasdisk_ok(&["detach", "-c", c]);
+    assert!(out.contains("Detached"), "{out}");
+    wait_exit(server);
+    nasdisk_ok(&["cache-discard", "-c", c, "--yes"]);
+    let server = start(2);
+    let mut ini = login();
+    model.verify_all(&mut ini, "cold, from the NAS");
+    ini.logout().unwrap();
+    let log = server.stop();
+    assert!(log.contains("closed: the cache map was saved"), "{log}");
+    drop(nas);
+    let _ = fs::remove_dir_all(&env_dir);
 }

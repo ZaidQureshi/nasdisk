@@ -1,16 +1,24 @@
 # Releasing
 
-Pushing a tag `vX.Y.Z` runs `.github/workflows/release.yml` on a GitHub
-Windows runner. It:
+Pushing a tag `vX.Y.Z` runs `.github/workflows/release.yml`. It:
 
 1. checks that the tag matches `version` in `Cargo.toml`;
-2. runs the tests and builds `nasdisk.exe`;
+2. on a GitHub Windows runner, runs the tests and builds `nasdisk.exe`;
 3. signs it with Azure Artifact Signing, timestamped, and checks the
    signature;
 4. packages `nasdisk-vX.Y.Z-windows-x64.zip` (the program, README,
-   INSTALL.md, licences, changelog), the bare `nasdisk.exe`, its `.pdb` and
-   `SHA256SUMS.txt`, with a GitHub build provenance attestation;
-5. creates a **draft** release with those files.
+   INSTALL.md, licences, changelog), the bare `nasdisk.exe` and its `.pdb`,
+   with a GitHub build provenance attestation;
+5. on GitHub Linux runners (x86_64 and arm64), in an Ubuntu 22.04
+   container, runs the tests, builds `nasdisk`, checks that it needs no
+   glibc newer than 2.34 (`scripts/check-glibc.sh`), and packages
+   `nasdisk-vX.Y.Z-linux-x86_64.tar.gz` and `nasdisk-vX.Y.Z-linux-arm64.tar.gz`
+   (the program, README, INSTALL.md from `docs/linux.md`, licences,
+   changelog), attested the same way;
+6. creates a **draft** release with all of those and `SHA256SUMS.txt`.
+
+CI builds the Linux programs the same way on every pull request, so a
+release does not find a glibc problem first.
 
 A maintainer then reads the draft, edits its notes and publishes it.
 
@@ -76,4 +84,11 @@ workflow's `env` block.
 ```
 gh attestation verify nasdisk.exe --repo ZaidQureshi/nasdisk
 Get-AuthenticodeSignature nasdisk.exe
+```
+
+On Linux:
+
+```
+sha256sum --ignore-missing -c SHA256SUMS.txt
+gh attestation verify nasdisk-vX.Y.Z-linux-arm64.tar.gz --repo ZaidQureshi/nasdisk
 ```

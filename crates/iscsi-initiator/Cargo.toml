@@ -1,0 +1,12 @@
+[package]
+name = "iscsi-initiator"
+description = "A small user-mode iSCSI initiator (RFC 7143): one session with one connection, for one LUN"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+# The PDU framing, CHAP and text-key code the target already has.
+iscsi-target = { path = "../iscsi-target" }

@@ -1,0 +1,175 @@
+# nasdisk end to end on Linux through the kernel's NBD driver, with a RAM
+# disk iSCSI target standing in for the NAS: scripts/e2e-linux-nbd.sh, on
+# the runner itself and, through scripts/e2e-linux-docker.sh, in a
+# privileged container the way it runs on a machine that should stay clean;
+# the systemd service: scripts/e2e-linux-service.sh; and a machine
+# restart with the drive in use, in a virtual machine:
+# scripts/e2e-linux-reboot-vm.sh runs scripts/e2e-linux-reboot.sh.
+name: Linux end to end (NBD)
+
+on:
+  push:
+    branches: [main, 'claude/project-thread-n6xjt3']
+    paths:
+      - 'crates/**'
+      - 'Cargo.lock'
+      - 'scripts/e2e-linux-nbd.sh'
+      - 'scripts/e2e-linux-docker.sh'
+      - 'scripts/e2e-linux-service.sh'
+      - 'scripts/e2e-linux-reboot.sh'
+      - 'scripts/e2e-linux-reboot-vm.sh'
+      - 'scripts/build-linux-docker.sh'
+      - '.github/workflows/linux-e2e.yml'
+  pull_request:
+    paths:
+      - 'crates/**'
+      - 'Cargo.lock'
+      - 'scripts/e2e-linux-nbd.sh'
+      - 'scripts/e2e-linux-docker.sh'
+      - 'scripts/e2e-linux-service.sh'
+      - 'scripts/e2e-linux-reboot.sh'
+      - 'scripts/e2e-linux-reboot-vm.sh'
+      - 'scripts/build-linux-docker.sh'
+      - '.github/workflows/linux-e2e.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  nbd:
+    name: NBD end to end (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, ubuntu-24.04-arm]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - name: Rust toolchain
+        run: |
+          if ! command -v rustup > /dev/null; then
+            curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal
+            echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+            export PATH="$HOME/.cargo/bin:$PATH"
+          fi
+          rustup toolchain install stable --profile minimal && rustup default stable
+      - name: Build
+        run: cargo build --release --locked -p nasdisk
+      - name: Kernel NBD driver
+        run: |
+          uname -a
+          if ! sudo modprobe nbd; then
+            echo "nbd is not in the base module package; trying linux-modules-extra"
+            sudo apt-get update -q
+            sudo apt-get install -y -q "linux-modules-extra-$(uname -r)"
+            sudo modprobe nbd
+          fi
+          modinfo nbd | grep -E '^(filename|vermagic)'
+      - name: End to end
+        run: sudo scripts/e2e-linux-nbd.sh target/release/nasdisk "$RUNNER_TEMP/nbd-e2e"
+      - name: Summary and logs
+        if: always()
+        run: |
+          cat "$RUNNER_TEMP/nbd-e2e/summary.md" >> "$GITHUB_STEP_SUMMARY" || true
+          cat "$RUNNER_TEMP/nbd-e2e/summary.md" || true
+          for f in "$RUNNER_TEMP"/nbd-e2e/serve-*.log; do echo "== $f"; grep -vE 'INFO  last [0-9]+ s:' "$f" | tail -n 40; done || true
+          sudo dmesg | grep -iE 'nbd|ext4|I/O error' | tail -n 60 || true
+
+  docker:
+    name: NBD end to end in a container (ubuntu-24.04-arm)
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - name: End to end in a container
+        run: scripts/e2e-linux-docker.sh "$RUNNER_TEMP/nbd-e2e-docker"
+      - name: Build in a container
+        run: |
+          scripts/build-linux-docker.sh "$RUNNER_TEMP/docker-build" | tee "$RUNNER_TEMP/docker-build.log"
+          tail -n 1 "$RUNNER_TEMP/docker-build.log" | grep -q 'exit code 0$'
+          "$RUNNER_TEMP/docker-build/nasdisk" --version
+          test "$(stat -c %u "$RUNNER_TEMP/docker-build/nasdisk")" = "$(id -u)"
+      - name: Summary and logs
+        if: always()
+        run: |
+          cat "$RUNNER_TEMP/nbd-e2e-docker/summary.md" >> "$GITHUB_STEP_SUMMARY" || true
+          for f in "$RUNNER_TEMP"/nbd-e2e-docker/serve-*.log; do echo "== $f"; grep -vE 'INFO  last [0-9]+ s:' "$f" | tail -n 40; done || true
+          sudo dmesg | grep -iE 'nbd|ext4|I/O error' | tail -n 60 || true
+
+  service:
+    name: systemd service end to end (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, ubuntu-24.04-arm]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - name: Rust toolchain
+        run: |
+          if ! command -v rustup > /dev/null; then
+            curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal
+            echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+            export PATH="$HOME/.cargo/bin:$PATH"
+          fi
+          rustup toolchain install stable --profile minimal && rustup default stable
+      - name: Build
+        run: cargo build --release --locked -p nasdisk
+      - name: Kernel NBD driver
+        run: sudo modprobe nbd
+      - name: Service end to end
+        run: sudo scripts/e2e-linux-service.sh target/release/nasdisk "$RUNNER_TEMP/svc-e2e"
+      - name: Summary and logs
+        if: always()
+        run: |
+          cat "$RUNNER_TEMP/svc-e2e/summary.md" >> "$GITHUB_STEP_SUMMARY" || true
+          sudo grep -vE 'INFO  last [0-9]+ s:' "$RUNNER_TEMP/svc-e2e/journal.txt" | tail -n 150 || true
+          sudo dmesg | grep -iE 'nbd|ext4|I/O error' | tail -n 60 || true
+
+  reboot:
+    name: Machine restart with the drive in use (virtual machine, x86_64)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - name: Rust toolchain
+        run: |
+          if ! command -v rustup > /dev/null; then
+            curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal
+            echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+            export PATH="$HOME/.cargo/bin:$PATH"
+          fi
+          rustup toolchain install stable --profile minimal && rustup default stable
+      - name: Build
+        run: cargo build --release --locked -p nasdisk
+      - name: QEMU and KVM
+        run: |
+          sudo apt-get update -q > /dev/null
+          sudo apt-get install -y -q qemu-system-x86 qemu-utils cloud-image-utils > /dev/null
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
+          sudo udevadm control --reload-rules
+          sudo udevadm trigger --name-match=kvm
+          ls -l /dev/kvm
+      - name: Restart test
+        run: scripts/e2e-linux-reboot-vm.sh target/release/nasdisk "$RUNNER_TEMP/reboot-vm"
+      - name: Summary and logs
+        if: always()
+        run: |
+          for s in "$RUNNER_TEMP"/reboot-vm/results-hold-*/summary.md; do cat "$s" >> "$GITHUB_STEP_SUMMARY"; done || true
+          for f in "$RUNNER_TEMP"/reboot-vm/results-hold-*/shutdown-journal.txt; do
+            echo "== $f"; grep -vE 'INFO  last [0-9]+ s:' "$f" | tail -n 60
+          done || true
+          for f in "$RUNNER_TEMP"/reboot-vm/results-hold-*/log.txt; do echo "== $f"; tail -n 40 "$f"; done || true
+          echo "== console"; grep -E 'nasdisk|nbd|Unmount|unmount|EXT4|Failed|Stopping|Stopped|Reached target' \
+            "$RUNNER_TEMP/reboot-vm/vm-console.log" | tail -n 120 || true
