@@ -460,7 +460,6 @@ mod imp {
 #[cfg(windows)]
 mod imp {
     use super::*;
-    use crate::admin::fmt_size;
     use crate::config::{Config, NasSource};
     use crate::drives::Installed;
     use crate::status::read_status;
@@ -501,6 +500,11 @@ mod imp {
     const TOKEN_QUERY: u32 = 0x8;
     /// TOKEN_INFORMATION_CLASS TokenUser.
     const TOKEN_USER: u32 = 1;
+
+    /// A size as the app shows sizes: `300 GiB`, `1.5 TiB`.
+    fn fmt_size(b: u64) -> String {
+        crate::admin::fmt_size(b).replacen(".0 ", " ", 1)
+    }
 
     /// The process of the app that made the pipe.
     static APP_PROCESS: OnceLock<u32> = OnceLock::new();
@@ -1183,7 +1187,7 @@ if ([string]$p.DriveLetter -ne $env:NASDISK_LETTER) { Set-Partition -InputObject
         step("Writing everything back to the NAS and releasing the volume");
         crate::service::detach(&args(&[]))?;
 
-        step(&format!("Making a new {} cache on {}", fmt_size(r.cache_size), disk.root));
+        step(&format!("Making a new {} cache on {}", fmt_size(r.cache_size), disk.root.trim_end_matches('\\')));
         if !same_disk {
             private_dir(new_path.parent().unwrap_or(Path::new(&disk.root)))?;
         }

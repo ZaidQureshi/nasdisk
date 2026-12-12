@@ -4,13 +4,13 @@
 //! prompt) happens on threads of its own; the window keeps drawing, and
 //! picks the answers up as they come.
 
-use crate::backend::{Backend, Contents, NasAddress, NasVolume, Plan};
+use crate::backend::{Backend, CacheChange, Contents, NasAddress, NasVolume, Plan};
 use crate::model::{DriveInfo, LocalDisk, Status};
 use crate::theme;
 use crate::view::{self, drive_view, Bar, DriveView, Health};
 use eframe::egui::{
-    self, Align, Button, Color32, ComboBox, Frame, Layout, Margin, Rect, RichText, Sense, Slider, Stroke, TextEdit,
-    Theme, Ui, UiBuilder,
+    self, Align, Button, Color32, ComboBox, Frame, Layout, Margin, RadioButton, Rect, RichText, Sense, Slider, Stroke,
+    TextEdit, Theme, Ui, UiBuilder,
 };
 use std::collections::HashSet;
 use std::sync::mpsc::{channel, Receiver, Sender};
@@ -34,6 +34,7 @@ enum Job {
     SetUp(Box<Plan>),
     /// Remove the drive; and its cache?
     Remove(Box<DriveInfo>, bool),
+    ResizeCache(Box<DriveInfo>, CacheChange),
 }
 
 /// What comes back.
@@ -51,7 +52,11 @@ enum Reply {
         drive: String,
         result: Result<String, String>,
     },
-    /// A step of a set up or remove has started.
+    Resized {
+        drive: String,
+        result: Result<String, String>,
+    },
+    /// A step of a set up, remove or resize has started.
     Progress(String),
 }
 
@@ -66,6 +71,7 @@ fn run_job(b: &dyn Backend, job: Job, progress: &dyn Fn(&str)) -> Reply {
         Job::FindVolumes(nas) => Reply::Volumes(b.find_volumes(&nas)),
         Job::SetUp(plan) => Reply::SetUp(b.set_up(&plan, progress)),
         Job::Remove(d, delete_cache) => Reply::Removed { result: b.remove(&d, delete_cache, progress), drive: d.name },
+        Job::ResizeCache(d, change) => Reply::Resized { result: b.resize_cache(&d, &change, progress), drive: d.name },
     }
 }
 
@@ -177,6 +183,20 @@ struct Removal {
     shown: bool,
 }
 
+/// Resize the cache, asked for on the Manage screen.
+struct Resizing {
+    name: String,
+    /// Where the new cache goes: an index into the local disks, once they
+    /// are listed.
+    disk: Option<usize>,
+    cache_gib: u64,
+    fast_writes: bool,
+    running: bool,
+    error: Option<String>,
+    /// Scrolled into view already.
+    shown: bool,
+}
+
 /// A line under the top bar: what the last change did.
 struct Message {
     text: String,
@@ -207,6 +227,7 @@ pub struct App {
     /// The steps of the set up or remove under way, or of the last one.
     progress: Vec<String>,
     removal: Option<Removal>,
+    resizing: Option<Resizing>,
 }
 
 impl App {
@@ -243,6 +264,7 @@ impl App {
             wizard: Wizard::default(),
             progress: Vec::new(),
             removal: None,
+            resizing: None,
         }
     }
 
@@ -338,6 +360,25 @@ impl App {
                         }
                     }
                 },
+                Reply::Resized { drive, result } => {
+                    self.busy.remove(&drive);
+                    match result {
+                        Ok(t) => {
+                            self.message = Some(Message { text: format!("Done: {t}."), error: false });
+                            self.resizing = None;
+                            self.progress.clear();
+                        }
+                        Err(e) => {
+                            if let Some(r) = self.resizing.as_mut().filter(|r| r.name == drive) {
+                                r.running = false;
+                                r.error = Some(e);
+                            }
+                        }
+                    }
+                    // Mounted or not, and its cache, as they are now.
+                    self.drives_pending = false;
+                    self.refresh();
+                }
             }
         }
     }
@@ -409,6 +450,9 @@ impl App {
                     self.screen = Screen::Drives;
                     if !self.removal.as_ref().is_some_and(|r| r.running) {
                         self.removal = None;
+                    }
+                    if !self.resizing.as_ref().is_some_and(|r| r.running) {
+                        self.resizing = None;
                     }
                 }
                 ui.add_space(4.0);
@@ -641,9 +685,13 @@ impl App {
         ui.add_space(10.0);
         if self.removal.as_ref().is_some_and(|r| r.name == name) {
             self.removal_card(ui, theme, &d);
+        } else if self.resizing.as_ref().is_some_and(|r| r.name == name) {
+            self.resize_card(ui, theme, &d);
         } else {
             let mut ask_remove = false;
+            let mut ask_resize = false;
             let mut allow = false;
+            let cache = cache_now(&d);
             card(ui, theme, |ui| {
                 ui.label(RichText::new("Changes").family(theme::semibold()).size(16.0));
                 if self.windows && !d.mount_without_admin {
@@ -655,13 +703,27 @@ impl App {
                     ui.add_space(6.0);
                 }
                 ui.label(
-                    RichText::new("Resizing the cache and growing the drive come with the next step of the app.")
-                        .color(theme::weak(theme)),
+                    RichText::new(if self.windows {
+                        "Growing the drive, once its volume is bigger on the NAS, comes with the next step of the app."
+                    } else {
+                        "Resizing the cache and growing the drive come to Linux and macOS with a later step of the app."
+                    })
+                    .color(theme::weak(theme)),
                 );
                 ui.horizontal_wrapped(|ui| {
-                    for label in ["Resize the cache", "Grow the drive"] {
-                        ui.add_enabled(false, Button::new(label)).on_disabled_hover_text("Comes with the next step");
-                    }
+                    let resize = ui
+                        .add_enabled(self.windows && cache.is_some() && !busy, Button::new("Resize the cache\u{2026}"));
+                    ask_resize = resize
+                        .on_disabled_hover_text(if !self.windows {
+                            "Comes to Linux and macOS later"
+                        } else if cache.is_none() {
+                            "nasdisk cannot read where this drive's cache is"
+                        } else {
+                            "Wait for the change under way"
+                        })
+                        .clicked();
+                    ui.add_enabled(false, Button::new("Grow the drive"))
+                        .on_disabled_hover_text("Comes with the next step");
                     ask_remove = ui.add_enabled(!busy, Button::new("Remove\u{2026}")).clicked();
                 });
             });
@@ -677,6 +739,20 @@ impl App {
                     shown: false,
                 });
                 self.progress.clear();
+            }
+            if let (true, Some(c)) = (ask_resize, &cache) {
+                self.resizing = Some(Resizing {
+                    name: name.to_string(),
+                    disk: None,
+                    cache_gib: (c.size + GIB / 2) / GIB,
+                    fast_writes: c.log > 0,
+                    running: false,
+                    error: None,
+                    shown: false,
+                });
+                self.progress.clear();
+                self.local_disks = None;
+                self.worker.send(Job::LocalDisks);
             }
         }
         if let Some(mount) = action {
@@ -729,6 +805,148 @@ impl App {
             let delete_cache = r.delete_cache;
             self.progress.clear();
             self.worker.send(Job::Remove(Box::new(d.clone()), delete_cache));
+        }
+    }
+
+    /// A new cache for the drive: where it goes, how big, and its writes;
+    /// then how the change goes.
+    fn resize_card(&mut self, ui: &mut Ui, theme: Theme, d: &DriveInfo) {
+        let Some(now) = cache_now(d) else {
+            self.resizing = None;
+            return;
+        };
+        let Some(r) = self.resizing.as_mut() else { return };
+        let mut change = None;
+        let mut go = false;
+        let mut cancel = false;
+        card(ui, theme, |ui| {
+            ui.label(RichText::new(format!("Resize the cache of {}", d.name)).family(theme::semibold()).size(16.0));
+            let mut text = "nasdisk first writes everything the cache holds back to the NAS, then makes a new, empty \
+                            cache, which fills again as the drive is used."
+                .to_string();
+            if d.service_state == "running" {
+                text += " The drive is unmounted for a moment and mounted again: programs must close their files \
+                         on it first.";
+            }
+            ui.label(text);
+            ui.add_space(4.0);
+            let disks = match &self.local_disks {
+                None => {
+                    ui.horizontal(|ui| {
+                        ui.spinner();
+                        ui.label("Looking at this computer's disks\u{2026}");
+                    });
+                    None
+                }
+                Some(Err(e)) => {
+                    ui.colored_label(theme::danger(theme), format!("Cannot list this computer's disks: {e}"));
+                    None
+                }
+                Some(Ok(list)) => Some(list),
+            };
+            if let Some(disks) = disks {
+                let here = disk_holding(disks, &now.path);
+                if r.disk.is_none() {
+                    r.disk = here;
+                }
+                ui.label(RichText::new("Where the cache lives").family(theme::semibold()));
+                for (i, disk) in disks.iter().enumerate() {
+                    let mut label = local_disk_label(disk);
+                    if Some(i) == here {
+                        label += ", where it is now";
+                    }
+                    let ok = disk.unsuitable.is_none() && !r.running;
+                    if ui.add_enabled(ok, RadioButton::new(r.disk == Some(i), label)).clicked() {
+                        r.disk = Some(i);
+                    }
+                }
+                if let Some(disk) = r.disk.and_then(|i| disks.get(i)) {
+                    // The old cache's room is free again on its own disk.
+                    let freed = if r.disk == here { now.size } else { 0 };
+                    let max = max_cache_gib(&LocalDisk { free_bytes: disk.free_bytes + freed, ..disk.clone() });
+                    ui.add_space(8.0);
+                    let heading = ui.label(RichText::new("Cache size").family(theme::semibold()));
+                    if max >= MIN_CACHE_GIB {
+                        r.cache_gib = r.cache_gib.clamp(MIN_CACHE_GIB, max);
+                        ui.add_enabled(
+                            !r.running,
+                            Slider::new(&mut r.cache_gib, MIN_CACHE_GIB..=max).suffix(" GiB").logarithmic(true),
+                        )
+                        .labelled_by(heading.id);
+                        let left = (disk.free_bytes + freed).saturating_sub(r.cache_gib * GIB);
+                        ui.label(
+                            RichText::new(format!(
+                                "Leaves {} free on {}.",
+                                view::size(left),
+                                view::short_place(&disk.root)
+                            ))
+                            .color(theme::weak(theme)),
+                        );
+                        ui.add_space(8.0);
+                        ui.label(RichText::new("Writes").family(theme::semibold()));
+                        let fast = "Fast: a write is done once the SSD has it (recommended)";
+                        if ui.add_enabled(!r.running, RadioButton::new(r.fast_writes, fast)).clicked() {
+                            r.fast_writes = true;
+                        }
+                        let safest = "Safest: every write waits for the NAS";
+                        if ui.add_enabled(!r.running, RadioButton::new(!r.fast_writes, safest)).clicked() {
+                            r.fast_writes = false;
+                        }
+                        let size = r.cache_gib * GIB;
+                        let log = new_write_log(r.fast_writes, now.log, size);
+                        let moved = r.disk != here;
+                        ui.add_space(6.0);
+                        egui::Grid::new("resize").num_columns(2).spacing([16.0, 6.0]).show(ui, |ui| {
+                            ui.label(RichText::new("Now").color(theme::weak(theme)));
+                            ui.label(cache_text(now.size, &view::cache_place(&now.path), now.log));
+                            ui.end_row();
+                            ui.label(RichText::new("New").color(theme::weak(theme)));
+                            ui.label(cache_text(size, &view::short_place(&disk.root), log));
+                            ui.end_row();
+                        });
+                        if moved || size != now.size || log != now.log {
+                            change = Some(CacheChange {
+                                cache_root: moved.then(|| disk.root.clone()),
+                                cache_size: size,
+                                write_log: log,
+                            });
+                        }
+                    } else {
+                        ui.colored_label(theme::danger(theme), "Too little free space here for a cache.");
+                    }
+                }
+            }
+            steps(ui, theme, &self.progress, r.running, r.error.is_some());
+            if let Some(e) = &r.error {
+                ui.colored_label(theme::danger(theme), capitalized(e));
+            }
+            ui.add_space(6.0);
+            ui.horizontal(|ui| {
+                cancel = ui.add_enabled(!r.running, Button::new("Cancel")).clicked();
+                go = ui
+                    .add_enabled(!r.running && change.is_some(), primary_button(theme, "Resize the cache"))
+                    .on_disabled_hover_text("Pick another size, place or kind of writes")
+                    .clicked();
+                if r.running && self.progress.is_empty() {
+                    ui.spinner();
+                    ui.label("Waiting for permission\u{2026}");
+                }
+            });
+        });
+        if !r.shown {
+            r.shown = true;
+            ui.scroll_to_cursor(Some(Align::Max));
+        }
+        if cancel {
+            self.resizing = None;
+            self.progress.clear();
+        } else if let (true, Some(change)) = (go, change) {
+            r.running = true;
+            r.error = None;
+            self.progress.clear();
+            self.message = None;
+            self.busy.insert(d.name.clone());
+            self.worker.send(Job::ResizeCache(Box::new(d.clone()), change));
         }
     }
 
@@ -1046,7 +1264,7 @@ impl App {
             row(
                 "Writes",
                 if plan.write_log > 0 {
-                    format!("Fast, with a {} write log in the cache", view::size(plan.write_log))
+                    format!("Fast, with a write log of {} in the cache", view::size(plan.write_log))
                 } else {
                     "Safest: each write waits for the NAS".into()
                 },
@@ -1113,6 +1331,61 @@ fn default_cache_gib(d: &LocalDisk) -> u64 {
 /// The write log for fast writes: a sixteenth of the cache, 1 to 64 GiB.
 pub fn write_log_size(cache: u64) -> u64 {
     (cache / 16 / GIB).clamp(1, 64) * GIB
+}
+
+/// The write log a new cache of `cache` gets: none for the safest writes;
+/// for fast writes the one it has (`now`, 0 for none), unless that would
+/// take more than an eighth of the new cache.
+pub fn new_write_log(fast: bool, now: u64, cache: u64) -> u64 {
+    match fast {
+        false => 0,
+        true if now > 0 && now <= cache / 8 => now,
+        true => write_log_size(cache),
+    }
+}
+
+/// A drive's cache as it is.
+struct CacheNow {
+    path: String,
+    size: u64,
+    /// Its write log; 0 for none.
+    log: u64,
+}
+
+/// A drive's cache, from its settings (what nasdisk reads when it starts),
+/// else from its status file.
+fn cache_now(d: &DriveInfo) -> Option<CacheNow> {
+    let (set, st) = (d.settings.as_ref(), d.status.as_ref());
+    Some(CacheNow {
+        path: set.and_then(|s| s.cache_path.clone()).or_else(|| st.and_then(|s| s.cache_path.clone()))?,
+        size: set.and_then(|s| s.cache_size_bytes).or_else(|| st.and_then(|s| s.cache_size))?,
+        log: set.and_then(|s| s.log_size_bytes).or_else(|| st.and_then(|s| s.log_size)).unwrap_or(0),
+    })
+}
+
+/// `300 GiB on C:, with a write log of 8 GiB`.
+fn cache_text(size: u64, place: &str, log: u64) -> String {
+    if log > 0 {
+        format!("{} on {place}, with a write log of {}", view::size(size), view::size(log))
+    } else {
+        format!("{} on {place}, without a write log", view::size(size))
+    }
+}
+
+/// The local file system a path is on: the one whose root is the longest
+/// start of it.
+fn disk_holding(disks: &[LocalDisk], path: &str) -> Option<usize> {
+    let path = path.to_ascii_lowercase();
+    disks
+        .iter()
+        .enumerate()
+        .filter(|(_, d)| {
+            let root = d.root.to_ascii_lowercase();
+            let root = root.trim_end_matches(['\\', '/']);
+            path.strip_prefix(root).is_some_and(|rest| rest.starts_with(['\\', '/']))
+        })
+        .max_by_key(|(_, d)| d.root.len())
+        .map(|(i, _)| i)
 }
 
 /// A place for a cache, as the Cache step lists it: `C: NVMe SSD, 612 GiB

@@ -7,10 +7,11 @@ volume, where the cache goes and how big, the drive letter or folder, and a
 review before anything changes).
 
 **Work in progress.** On Windows the app lists drives, mounts and unmounts
-them, shows a drive's settings, sets a drive up (Add a drive) and removes
-one (Manage). Resizing a drive's cache and growing a drive come next. On
-Linux and macOS it lists, mounts and unmounts; setting drives up and
-removing them there come later ([docs/linux.md](../docs/linux.md) and
+them, shows a drive's settings, sets a drive up (Add a drive), and gives a
+drive a cache of another size or on another disk, or removes it (Manage).
+Growing a drive comes next. On Linux and macOS it lists, mounts and
+unmounts; setting drives up, resizing caches and removing drives there
+come later ([docs/linux.md](../docs/linux.md) and
 [docs/macos.md](../docs/macos.md) have the commands). Try every screen
 with `--demo`, which shows made-up drives and changes nothing.
 
@@ -28,15 +29,19 @@ runs nasdisk once with administrator rights, which the system asks for:
 User Account Control on Windows, polkit (`pkexec`) on Linux, the password
 dialog on macOS.
 
-Setting a drive up and removing it are one such run each: `nasdisk setup`
-and `nasdisk remove`, which take a request of `key = value` lines (`nasdisk
+Setting a drive up, resizing its cache and removing it are one such run
+each: `nasdisk setup`, `nasdisk resize-cache` and `nasdisk remove`, which
+take a request of `key = value` lines (`nasdisk
 --help` lists them). On Windows the app makes a pipe that only
 administrators can open, starts `nasdisk setup --pipe NAME` through User
 Account Control, checks that the program at the other end is the one it
 started, sends the request (the CHAP secret never goes on a command line)
 and shows each step as nasdisk reports it. nasdisk checks every value
 again, looks at the volume itself, chooses every path, and undoes what it
-did if a step fails.
+did if a step fails. A new cache starts empty: `resize-cache` writes
+everything back to the NAS first (refused while a program has a file open
+on the drive), makes the new cache, and mounts the drive again if it was
+mounted.
 
 Mounting and unmounting ask for nothing on Windows for the account that
 set the drive up: setup lets that account (the one running the app at the
@@ -88,4 +93,5 @@ appears), another sends `nasdisk setup`, `remove`, `mount`, `unmount` and
 `allow-mount` requests through the pipe. The setup itself, on a real
 Windows iSCSI initiator, is tested end to end by
 `scripts/e2e-windows-setup.ps1`, which also mounts and unmounts the drive
-as the same account without its administrator rights.
+as the same account without its administrator rights, and resizes its
+cache and moves it to another disk.

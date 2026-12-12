@@ -94,6 +94,18 @@ pub struct Plan {
     pub format: bool,
 }
 
+/// A new cache for a drive, as the Resize the cache card describes it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CacheChange {
+    /// The file system the new cache goes on (`C:\`, `/`); `None` keeps it
+    /// where it is.
+    pub cache_root: Option<String>,
+    pub cache_size: u64,
+    /// Fast writes (a write log on the SSD); 0: writes go straight to the
+    /// NAS.
+    pub write_log: u64,
+}
+
 /// Where facts come from and changes go.
 pub trait Backend: Send + Sync {
     /// The drives installed on this computer.
@@ -116,6 +128,9 @@ pub trait Backend: Send + Sync {
     /// Takes a drive away: everything is written back first; the volume on
     /// the NAS keeps what it holds.
     fn remove(&self, d: &DriveInfo, delete_cache: bool, progress: &dyn Fn(&str)) -> Result<String, String>;
+    /// Gives the drive a new, empty cache: everything is written back
+    /// first, and the drive is mounted again if it was.
+    fn resize_cache(&self, d: &DriveInfo, change: &CacheChange, progress: &dyn Fn(&str)) -> Result<String, String>;
     /// The time, in Unix seconds.
     fn now(&self) -> u64 {
         SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs())
@@ -341,6 +356,23 @@ impl Backend for System {
         let request = format!("name = {}\ndelete_cache = {}\n", d.name, yes(delete_cache));
         crate::elevate::run_with_request(&self.nasdisk, "remove", &request, progress)
     }
+
+    fn resize_cache(&self, d: &DriveInfo, change: &CacheChange, progress: &dyn Fn(&str)) -> Result<String, String> {
+        let request = resize_request(&d.name, change)?;
+        crate::elevate::run_with_request(&self.nasdisk, "resize-cache", &request, progress)
+    }
+}
+
+/// The request `nasdisk resize-cache` takes: `key = value` lines.
+pub fn resize_request(name: &str, change: &CacheChange) -> Result<String, String> {
+    let mut text = format!("name = {name}\ncache_size = {}\nlog_size = {}\n", change.cache_size, change.write_log);
+    if let Some(root) = &change.cache_root {
+        if root.contains(['\n', '\r']) {
+            return Err("cache_dir cannot hold a line break".into());
+        }
+        text += &format!("cache_dir = {root}\n");
+    }
+    Ok(text)
 }
 
 fn yes(b: bool) -> &'static str {
@@ -738,6 +770,64 @@ impl Backend for Demo {
         Ok(format!("the drive {} is removed; its volume on the NAS keeps everything it holds", d.name))
     }
 
+    fn resize_cache(&self, d: &DriveInfo, change: &CacheChange, progress: &dyn Fn(&str)) -> Result<String, String> {
+        let (old_path, mounted) = {
+            let s = self.lock();
+            let x = s.drives.iter().find(|x| x.name == d.name).ok_or(format!("there is no drive called {}", d.name))?;
+            (x.status.as_ref().and_then(|st| st.cache_path.clone()).unwrap_or_default(), x.service_state == "running")
+        };
+        // Where nasdisk puts a cache on another file system: beside the
+        // settings on the system drive, else in a folder of its own.
+        let (path, root) = match &change.cache_root {
+            None => (old_path.clone(), crate::view::cache_place(&old_path)),
+            Some(root) => {
+                let file = format!("{}-cache.bin", d.name);
+                let path = if !self.windows {
+                    format!("{}/nasdisk/{file}", root.trim_end_matches('/'))
+                } else if root.eq_ignore_ascii_case(r"C:\") {
+                    format!(r"C:\ProgramData\nasdisk\{file}")
+                } else {
+                    format!(r"{root}nasdisk\{file}")
+                };
+                (path, crate::view::short_place(root))
+            }
+        };
+        let mut steps = vec![];
+        if !mounted {
+            steps.push("Starting the drive, to write everything back".to_string());
+        }
+        steps.push("Writing everything back to the NAS and releasing the volume".into());
+        steps.push(format!("Making a new {} cache on {root}", crate::view::size(change.cache_size)));
+        if mounted {
+            steps.push("Mounting the drive again".into());
+        }
+        for step in &steps {
+            progress(step);
+            self.pause();
+        }
+        let mut s = self.lock();
+        let drive = s.drives.iter_mut().find(|x| x.name == d.name).ok_or("no such drive")?;
+        if let Some(st) = drive.status.as_mut() {
+            st.cache_path = Some(path.clone());
+            st.cache_size = Some(change.cache_size);
+            st.cache_filled = Some(0);
+            st.log_size = Some(change.write_log);
+            st.log_used = Some(0);
+            st.log_unsent = Some(0);
+            st.writeback_rate = mounted.then_some(0);
+        }
+        if let Some(set) = drive.settings.as_mut() {
+            set.cache_path = Some(path);
+            set.cache_size_bytes = Some(change.cache_size);
+            set.log_size_bytes = Some(change.write_log);
+        }
+        Ok(format!(
+            "the cache of {} is now {} on {root}, empty: it fills again as the drive is used",
+            d.name,
+            crate::view::size(change.cache_size)
+        ))
+    }
+
     fn now(&self) -> u64 {
         self.fixed_time.unwrap_or_else(|| SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs()))
     }
@@ -854,6 +944,12 @@ mod tests {
             assert_eq!(system.unmount(&d).unwrap_err(), "there is no drive called no-such-drive", "unmount {how}");
         }
         assert_eq!(system.allow_mount(&d).unwrap_err(), "there is no drive called no-such-drive");
+
+        steps.borrow_mut().clear();
+        let change = CacheChange { cache_root: None, cache_size: 8 * GIB, write_log: GIB };
+        let e = system.resize_cache(&d, &change, &|s| steps.borrow_mut().push(s.to_string())).unwrap_err();
+        assert_eq!(e, "there is no drive called no-such-drive");
+        assert_eq!(steps.borrow().as_slice(), ["Checking the request"]);
     }
 
     #[test]
@@ -944,6 +1040,44 @@ mod tests {
         assert!(steps.borrow().last().unwrap().contains("cache"));
         assert!(demo.drives().unwrap().iter().all(|d| d.name != "media"));
         assert!(demo.remove(&media, true, &|_| {}).unwrap_err().contains("no drive"));
+    }
+
+    #[test]
+    fn a_cache_change_makes_a_request() {
+        let change = CacheChange { cache_root: None, cache_size: 300 * GIB, write_log: 8 * GIB };
+        assert_eq!(
+            resize_request("scratch", &change).unwrap(),
+            "name = scratch\ncache_size = 322122547200\nlog_size = 8589934592\n"
+        );
+        let moved = CacheChange { cache_root: Some(r"C:\".into()), write_log: 0, ..change.clone() };
+        assert!(resize_request("scratch", &moved).unwrap().ends_with("log_size = 0\ncache_dir = C:\\\n"));
+        let sneaky = CacheChange { cache_root: Some("C:\\\nformat = yes".into()), ..change };
+        assert!(resize_request("scratch", &sneaky).unwrap_err().contains("line break"));
+    }
+
+    #[test]
+    fn the_demo_resizes_a_cache_with_steps() {
+        let demo = Demo::at(1_000, true);
+        let steps = std::cell::RefCell::new(Vec::new());
+        let scratch = demo.drives().unwrap().into_iter().find(|d| d.name == "scratch").unwrap();
+        let change = CacheChange { cache_root: Some(r"C:\".into()), cache_size: 300 * GIB, write_log: 0 };
+        let done = demo.resize_cache(&scratch, &change, &|s| steps.borrow_mut().push(s.to_string())).unwrap();
+        assert_eq!(done, "the cache of scratch is now 300 GiB on C:, empty: it fills again as the drive is used");
+        // Unmounted: started to write everything back, and left unmounted.
+        assert_eq!(steps.borrow()[0], "Starting the drive, to write everything back");
+        assert_eq!(steps.borrow().last().unwrap(), "Making a new 300 GiB cache on C:");
+        let st = demo.drives().unwrap().into_iter().find(|d| d.name == "scratch").unwrap().status.unwrap();
+        assert_eq!(st.cache_path.as_deref(), Some(r"C:\ProgramData\nasdisk\scratch-cache.bin"));
+        assert_eq!((st.cache_size, st.cache_filled, st.log_size), (Some(300 * GIB), Some(0), Some(0)));
+        // Mounted: mounted again; staying where it is.
+        let games = demo.drives().unwrap().into_iter().find(|d| d.name == "games").unwrap();
+        steps.borrow_mut().clear();
+        let change = CacheChange { cache_root: None, cache_size: 512 * GIB, write_log: 32 * GIB };
+        assert!(demo
+            .resize_cache(&games, &change, &|s| steps.borrow_mut().push(s.to_string()))
+            .unwrap()
+            .contains("on C:"));
+        assert_eq!(steps.borrow().last().unwrap(), "Mounting the drive again");
     }
 
     #[test]

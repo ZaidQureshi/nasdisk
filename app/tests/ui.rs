@@ -8,7 +8,7 @@
 use eframe::egui::{self, accesskit::Role, Theme};
 use egui_kittest::kittest::{NodeT, Queryable};
 use egui_kittest::{Harness, SnapshotOptions};
-use nasdisk_app::backend::{Backend, Demo, NasAddress, NasVolume, Plan};
+use nasdisk_app::backend::{Backend, CacheChange, Demo, NasAddress, NasVolume, Plan};
 use nasdisk_app::model::{DriveInfo, LocalDisk, Status};
 use nasdisk_app::{theme, App};
 use std::sync::Arc;
@@ -199,6 +199,10 @@ impl Backend for LoginFails {
     fn remove(&self, d: &DriveInfo, delete_cache: bool, progress: &dyn Fn(&str)) -> Result<String, String> {
         self.0.remove(d, delete_cache, progress)
     }
+    fn resize_cache(&self, _: &DriveInfo, _: &CacheChange, progress: &dyn Fn(&str)) -> Result<String, String> {
+        progress("Writing everything back to the NAS and releasing the volume");
+        Err("nasdisk-games refused to detach: game.exe has G:\\save.dat open. Close it and try again.".into())
+    }
     fn windows(&self) -> bool {
         true
     }
@@ -264,6 +268,58 @@ fn a_drive_set_up_by_hand_can_stop_asking_for_permission() {
     h.get_by_label("\u{2190} Drives").click();
     h.run();
     assert!(has(&h, "Manage shows a drive's settings, cache and write log."));
+}
+
+#[test]
+fn resize_a_cache() {
+    let mut h = harness();
+    h.run();
+    // scratch: 200 GiB on D:, with a write log of 8 GiB.
+    h.query_all_by_label("Manage").nth(1).unwrap().click();
+    h.run();
+    h.get_by_label("Resize the cache\u{2026}").click();
+    h.run();
+    assert!(has(&h, "Resize the cache of scratch"));
+    assert!(has(&h, "D: SATA SSD, 201 GiB free, where it is now"));
+    assert!(has(&h, "200 GiB on D:, with a write log of 8 GiB"));
+    // Nothing changes yet.
+    assert!(h.get_by_label("Resize the cache").accesskit_node().is_disabled());
+    h.get_by_role_and_label(Role::Slider, "Cache size").set_value_accesskit(300.0);
+    h.run();
+    assert!(has(&h, "300 GiB on D:, with a write log of 8 GiB"));
+    assert!(has(&h, "Leaves 101 GiB free on D:."));
+    snapshot(&mut h, "manage-resize");
+    // Onto C:, without a write log.
+    h.get_by_label_contains("C: NVMe SSD").click();
+    h.run();
+    h.get_by_label("Safest: every write waits for the NAS").click();
+    h.run();
+    assert!(has(&h, "300 GiB on C:, without a write log"));
+    h.get_by_label("Resize the cache").click();
+    h.run();
+    assert!(has(&h, "Done: the cache of scratch is now 300 GiB on C:, empty: it fills again as the drive is used."));
+    assert!(has(&h, r"C:\ProgramData\nasdisk\scratch-cache.bin"));
+    assert!(h.query_by_label("Resize the cache of scratch").is_none());
+}
+
+#[test]
+fn a_resize_that_fails_says_why() {
+    let mut h = harness_with(Arc::new(LoginFails(Demo::at(NOW, true))), Theme::Light);
+    h.run();
+    h.query_all_by_label("Manage").next().unwrap().click();
+    h.run();
+    h.get_by_label("Resize the cache\u{2026}").click();
+    h.run();
+    // games is mounted: it is unmounted for a moment.
+    assert!(has(&h, "programs must close their files on it first"));
+    h.get_by_role_and_label(Role::Slider, "Cache size").set_value_accesskit(512.0);
+    h.run();
+    h.get_by_label("Resize the cache").click();
+    h.run();
+    assert!(has(&h, "Writing everything back to the NAS and releasing the volume: failed"));
+    assert!(has(&h, "game.exe has G:\\save.dat open"));
+    // Still there, to try again once the program is closed.
+    assert!(!h.get_by_label("Resize the cache").accesskit_node().is_disabled());
 }
 
 /// Goes to the drive step of Add a drive, with the blank volume.
@@ -344,6 +400,9 @@ impl Backend for Broken {
         Err("no".into())
     }
     fn remove(&self, _: &DriveInfo, _: bool, _: &dyn Fn(&str)) -> Result<String, String> {
+        Err("no".into())
+    }
+    fn resize_cache(&self, _: &DriveInfo, _: &CacheChange, _: &dyn Fn(&str)) -> Result<String, String> {
         Err("no".into())
     }
 }
