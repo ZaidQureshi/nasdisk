@@ -1,0 +1,100 @@
+//! `nasdisk-app [--demo]`: the window.
+
+// No console window behind the app on Windows (debug builds keep one, for
+// their messages).
+#![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
+
+use eframe::egui;
+use nasdisk_app::backend::{Backend, Demo, System};
+use nasdisk_app::{theme, App, Window};
+use std::sync::Arc;
+
+const USAGE: &str = "Usage: nasdisk-app [--demo]
+
+The nasdisk app: set up, mount and unmount nasdisk drives.
+
+  --demo        Show made-up drives; nothing on this computer changes
+  -V, --version Print the version
+  -h, --help    Print this help
+
+The app runs the nasdisk program beside it (or NASDISK_BIN, or the one
+nasdisk installs) and asks for administrator permission for each change.
+";
+
+fn main() {
+    let mut demo = false;
+    // Not in the help: CI's check that the window opens and draws, on
+    // machines with no graphics card. Exits 0 once it has drawn.
+    let mut smoke_test = false;
+    for a in std::env::args().skip(1) {
+        match a.as_str() {
+            "--demo" => demo = true,
+            "--smoke-test" => smoke_test = true,
+            "-V" | "--version" => {
+                println!("nasdisk-app {}", env!("CARGO_PKG_VERSION"));
+                return;
+            }
+            "-h" | "--help" => {
+                print!("{USAGE}");
+                return;
+            }
+            other => {
+                fail(&format!("unknown option {other:?}\n\n{USAGE}"));
+                std::process::exit(2);
+            }
+        }
+    }
+    if smoke_test {
+        // A window that never draws fails the check instead of hanging it.
+        std::thread::spawn(|| {
+            std::thread::sleep(std::time::Duration::from_secs(120));
+            eprintln!("nasdisk-app: the window did not draw within 2 minutes");
+            std::process::exit(3);
+        });
+    }
+    let backend: Arc<dyn Backend> = if demo { Arc::new(Demo::new()) } else { Arc::new(System::new()) };
+    let options = eframe::NativeOptions {
+        viewport: egui::ViewportBuilder::default()
+            .with_title(if demo { "nasdisk (demo)" } else { "nasdisk" })
+            .with_app_id("nasdisk")
+            .with_inner_size([900.0, 720.0])
+            .with_min_inner_size([640.0, 480.0]),
+        ..Default::default()
+    };
+    let result = eframe::run_native(
+        "nasdisk",
+        options,
+        Box::new(move |cc| {
+            theme::install(&cc.egui_ctx);
+            Ok(Box::new(Window { app: App::new(backend), smoke_test: smoke_test.then_some(0) }))
+        }),
+    );
+    if let Err(e) = result {
+        let text = format!("The nasdisk window cannot open: {e}");
+        if smoke_test {
+            eprintln!("nasdisk-app: {text}");
+        } else {
+            fail(&text);
+        }
+        std::process::exit(1);
+    }
+}
+
+/// Says what went wrong where the person can see it: a message box on
+/// Windows (where the app has no console), else on standard error.
+fn fail(text: &str) {
+    #[cfg(windows)]
+    {
+        use std::os::windows::ffi::OsStrExt;
+        #[link(name = "user32")]
+        extern "system" {
+            fn MessageBoxW(window: *mut std::ffi::c_void, text: *const u16, caption: *const u16, kind: u32) -> i32;
+        }
+        let wide = |s: &str| std::ffi::OsStr::new(s).encode_wide().chain(Some(0)).collect::<Vec<u16>>();
+        let (t, c) = (wide(text), wide("nasdisk"));
+        const MB_ICONERROR: u32 = 0x10;
+        // SAFETY: NUL-terminated strings; no owner window.
+        unsafe { MessageBoxW(std::ptr::null_mut(), t.as_ptr(), c.as_ptr(), MB_ICONERROR) };
+    }
+    eprintln!("nasdisk-app: {text}");
+}

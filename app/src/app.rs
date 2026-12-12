@@ -1,0 +1,1147 @@
+//! The window: the Drives screen, Add a drive (five steps) and Manage.
+//!
+//! Everything slow (running nasdisk, waiting for the system's permission
+//! prompt) happens on threads of its own; the window keeps drawing, and
+//! picks the answers up as they come.
+
+use crate::backend::{Backend, Contents, NasAddress, NasVolume, Plan};
+use crate::model::{DriveInfo, LocalDisk, Status};
+use crate::theme;
+use crate::view::{self, drive_view, Bar, DriveView, Health};
+use eframe::egui::{
+    self, Align, Button, Color32, ComboBox, Frame, Layout, Margin, Rect, RichText, Sense, Slider, Stroke, TextEdit,
+    Theme, Ui, UiBuilder,
+};
+use std::collections::HashSet;
+use std::sync::mpsc::{channel, Receiver, Sender};
+use std::sync::Arc;
+use std::time::Duration;
+
+const GIB: u64 = 1 << 30;
+/// The widest the content gets; wider windows centre it.
+const COLUMN: f32 = 780.0;
+
+/// Work done off the drawing thread.
+enum Job {
+    Drives,
+    Statuses(Vec<(String, String)>),
+    LocalDisks,
+    Mount(DriveInfo),
+    Unmount(DriveInfo),
+    FindVolumes(NasAddress),
+    SetUp(Box<Plan>),
+}
+
+/// What comes back.
+enum Reply {
+    Drives(Result<Vec<DriveInfo>, String>),
+    Statuses(Vec<(String, Result<Status, String>)>),
+    LocalDisks(Result<Vec<LocalDisk>, String>),
+    Changed { drive: String, result: Result<String, String> },
+    Volumes(Result<Vec<NasVolume>, String>),
+    SetUp(Result<String, String>),
+}
+
+fn run_job(b: &dyn Backend, job: Job) -> Reply {
+    match job {
+        Job::Drives => Reply::Drives(b.drives()),
+        Job::Statuses(list) => Reply::Statuses(list.into_iter().map(|(name, path)| (name, b.status(&path))).collect()),
+        Job::LocalDisks => Reply::LocalDisks(b.local_disks()),
+        Job::Mount(d) => Reply::Changed { result: b.mount(&d), drive: d.name },
+        Job::Unmount(d) => Reply::Changed { result: b.unmount(&d), drive: d.name },
+        Job::FindVolumes(nas) => Reply::Volumes(b.find_volumes(&nas)),
+        Job::SetUp(plan) => Reply::SetUp(b.set_up(&plan)),
+    }
+}
+
+/// Runs jobs on threads of their own, or (for tests) at once.
+struct Worker {
+    backend: Arc<dyn Backend>,
+    tx: Sender<Reply>,
+    rx: Receiver<Reply>,
+    threads: bool,
+    ctx: Option<egui::Context>,
+}
+
+impl Worker {
+    fn send(&self, job: Job) {
+        let (backend, tx, ctx) = (self.backend.clone(), self.tx.clone(), self.ctx.clone());
+        let work = move || {
+            let reply = run_job(&*backend, job);
+            let _ = tx.send(reply);
+            if let Some(c) = ctx {
+                c.request_repaint();
+            }
+        };
+        if self.threads {
+            std::thread::spawn(work);
+        } else {
+            work();
+        }
+    }
+}
+
+/// Which screen is showing.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Screen {
+    Drives,
+    Add,
+    /// Manage the drive of this name.
+    Manage(String),
+}
+
+/// What a button on a card asks for.
+enum Action {
+    Mount(String),
+    Unmount(String),
+    Manage(String),
+}
+
+/// The Add a drive steps' answers.
+struct Wizard {
+    step: usize,
+    host: String,
+    port: String,
+    chap_user: String,
+    chap_secret: String,
+    finding: bool,
+    volumes: Option<Result<Vec<NasVolume>, String>>,
+    volume: Option<usize>,
+    erase_ok: bool,
+    cache_disk: Option<usize>,
+    cache_gib: u64,
+    fast_writes: bool,
+    name: String,
+    mount_at: String,
+    label: String,
+    at_startup: bool,
+    setting_up: bool,
+    error: Option<String>,
+}
+
+impl Default for Wizard {
+    fn default() -> Wizard {
+        Wizard {
+            step: 0,
+            host: String::new(),
+            port: "3260".into(),
+            chap_user: String::new(),
+            chap_secret: String::new(),
+            finding: false,
+            volumes: None,
+            volume: None,
+            erase_ok: false,
+            cache_disk: None,
+            cache_gib: 0,
+            fast_writes: true,
+            name: String::new(),
+            mount_at: String::new(),
+            label: String::new(),
+            at_startup: true,
+            setting_up: false,
+            error: None,
+        }
+    }
+}
+
+const STEPS: [&str; 5] = ["NAS", "Volume", "Cache", "Drive", "Review"];
+
+/// A line under the top bar: what the last change did.
+struct Message {
+    text: String,
+    error: bool,
+}
+
+/// The app.
+pub struct App {
+    worker: Worker,
+    demo: bool,
+    /// Drives get letters (Windows) rather than folders.
+    windows: bool,
+    /// Refresh by itself (off in tests, where time stands still).
+    live: bool,
+    drives: Vec<DriveInfo>,
+    loaded: bool,
+    error: Option<String>,
+    local_disks: Option<Result<Vec<LocalDisk>, String>>,
+    pub screen: Screen,
+    /// Drives with a change on its way.
+    busy: HashSet<String>,
+    message: Option<Message>,
+    drives_pending: bool,
+    statuses_pending: bool,
+    next_drives: f64,
+    next_statuses: f64,
+    wizard: Wizard,
+}
+
+impl App {
+    /// The app as it runs: work on threads, refreshing by itself.
+    pub fn new(backend: Arc<dyn Backend>) -> App {
+        App::build(backend, true)
+    }
+
+    /// The app for tests: every job runs at once, and nothing refreshes by
+    /// itself.
+    pub fn for_tests(backend: Arc<dyn Backend>) -> App {
+        App::build(backend, false)
+    }
+
+    fn build(backend: Arc<dyn Backend>, live: bool) -> App {
+        let (tx, rx) = channel();
+        let (demo, windows) = (backend.is_demo(), backend.windows());
+        App {
+            worker: Worker { backend, tx, rx, threads: live, ctx: None },
+            demo,
+            windows,
+            live,
+            drives: Vec::new(),
+            loaded: false,
+            error: None,
+            local_disks: None,
+            screen: Screen::Drives,
+            busy: HashSet::new(),
+            message: None,
+            drives_pending: false,
+            statuses_pending: false,
+            next_drives: 0.0,
+            next_statuses: 0.0,
+            wizard: Wizard::default(),
+        }
+    }
+
+    fn refresh(&mut self) {
+        if !self.drives_pending {
+            self.drives_pending = true;
+            self.worker.send(Job::Drives);
+        }
+    }
+
+    fn take_replies(&mut self) {
+        while let Ok(reply) = self.worker.rx.try_recv() {
+            match reply {
+                Reply::Drives(r) => {
+                    self.drives_pending = false;
+                    self.loaded = true;
+                    match r {
+                        Ok(d) => {
+                            self.drives = d;
+                            self.error = None;
+                        }
+                        Err(e) => self.error = Some(e),
+                    }
+                }
+                Reply::Statuses(list) => {
+                    self.statuses_pending = false;
+                    for (name, st) in list {
+                        if let (Ok(st), Some(d)) = (st, self.drives.iter_mut().find(|d| d.name == name)) {
+                            d.status = Some(st);
+                        }
+                    }
+                }
+                Reply::LocalDisks(r) => self.local_disks = Some(r),
+                Reply::Changed { drive, result } => {
+                    self.busy.remove(&drive);
+                    self.message = Some(match result {
+                        Ok(t) => Message { text: format!("Done: {t}."), error: false },
+                        Err(e) => Message { text: format!("{drive}: {e}"), error: true },
+                    });
+                    self.drives_pending = false;
+                    self.refresh();
+                }
+                Reply::Volumes(r) => {
+                    let w = &mut self.wizard;
+                    w.finding = false;
+                    match r {
+                        Ok(v) => {
+                            w.error = None;
+                            w.volume = v.iter().position(|x| x.contents == Contents::Blank);
+                            w.volumes = Some(Ok(v));
+                            w.step = 1;
+                        }
+                        Err(e) => w.error = Some(e),
+                    }
+                }
+                Reply::SetUp(r) => {
+                    self.wizard.setting_up = false;
+                    match r {
+                        Ok(t) => {
+                            self.message = Some(Message { text: format!("Done: {t}."), error: false });
+                            self.wizard = Wizard::default();
+                            self.screen = Screen::Drives;
+                            self.drives_pending = false;
+                            self.refresh();
+                        }
+                        Err(e) => self.wizard.error = Some(e),
+                    }
+                }
+            }
+        }
+    }
+
+    /// Asks for what is due: the drive list every 5 s, the status files of
+    /// the drives that are running every second.
+    fn schedule(&mut self, now: f64) {
+        if !self.loaded && !self.drives_pending {
+            self.refresh();
+        }
+        if !self.live {
+            return;
+        }
+        if now >= self.next_drives {
+            self.next_drives = now + 5.0;
+            self.refresh();
+        }
+        if now >= self.next_statuses && !self.statuses_pending {
+            self.next_statuses = now + 1.0;
+            let list: Vec<(String, String)> = self
+                .drives
+                .iter()
+                .filter(|d| d.service_state != "stopped")
+                .filter_map(|d| Some((d.name.clone(), d.status_path.clone()?)))
+                .collect();
+            if !list.is_empty() {
+                self.statuses_pending = true;
+                self.worker.send(Job::Statuses(list));
+            }
+        }
+    }
+
+    /// Draws the window.
+    pub fn show(&mut self, ui: &mut Ui) {
+        if self.worker.ctx.is_none() {
+            self.worker.ctx = Some(ui.ctx().clone());
+        }
+        self.take_replies();
+        self.schedule(ui.input(|i| i.time));
+        self.take_replies();
+        if self.live {
+            ui.ctx().request_repaint_after(Duration::from_millis(1000));
+        }
+        let theme = ui.ctx().theme();
+
+        egui::Panel::top("top")
+            .frame(Frame::side_top_panel(ui.style()).inner_margin(Margin::symmetric(16, 10)))
+            .show(ui, |ui| self.top_bar(ui, theme));
+        egui::CentralPanel::default_margins().show(ui, |ui| {
+            egui::ScrollArea::vertical().auto_shrink(false).show(ui, |ui| {
+                column(ui, |ui| {
+                    ui.add_space(8.0);
+                    self.banners(ui, theme);
+                    match self.screen.clone() {
+                        Screen::Drives => self.drives_screen(ui, theme),
+                        Screen::Add => self.add_screen(ui, theme),
+                        Screen::Manage(name) => self.manage_screen(ui, theme, &name),
+                    }
+                    ui.add_space(16.0);
+                });
+            });
+        });
+    }
+
+    fn top_bar(&mut self, ui: &mut Ui, theme: Theme) {
+        ui.horizontal(|ui| {
+            if self.screen != Screen::Drives {
+                if ui.button("\u{2190} Drives").clicked() {
+                    self.screen = Screen::Drives;
+                }
+                ui.add_space(4.0);
+            }
+            let title = match &self.screen {
+                Screen::Drives => "nasdisk".to_string(),
+                Screen::Add => "Add a drive".to_string(),
+                Screen::Manage(name) => format!("Manage {name}"),
+            };
+            ui.label(RichText::new(title).family(theme::semibold()).size(18.0));
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                if self.screen == Screen::Drives && primary(ui, theme, "Add a drive").clicked() {
+                    self.open_add();
+                }
+            });
+        });
+    }
+
+    fn open_add(&mut self) {
+        self.wizard = Wizard::default();
+        self.screen = Screen::Add;
+        self.local_disks = None;
+        self.worker.send(Job::LocalDisks);
+    }
+
+    fn banners(&mut self, ui: &mut Ui, theme: Theme) {
+        if self.demo {
+            note_frame(ui, theme::accent(theme), |ui| {
+                ui.label("Demo: these drives are made up, and nothing on this computer changes.");
+            });
+        }
+        let mut dismiss = false;
+        if let Some(m) = &self.message {
+            let color = if m.error { theme::danger(theme) } else { theme::health(theme, Health::Good) };
+            note_frame(ui, color, |ui| {
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(&m.text);
+                    dismiss = ui.button("Dismiss").clicked();
+                });
+            });
+        }
+        if dismiss {
+            self.message = None;
+        }
+    }
+
+    // ------------------------------------------------------------ drives --
+
+    fn drives_screen(&mut self, ui: &mut Ui, theme: Theme) {
+        if let Some(e) = self.error.clone() {
+            card(ui, theme, |ui| {
+                ui.label(RichText::new("Cannot list the drives").family(theme::semibold()).size(16.0));
+                ui.label(e);
+                if ui.button("Try again").clicked() {
+                    self.refresh();
+                }
+            });
+            return;
+        }
+        if !self.loaded {
+            ui.horizontal(|ui| {
+                ui.spinner();
+                ui.label("Looking for drives\u{2026}");
+            });
+            return;
+        }
+        if self.drives.is_empty() {
+            card(ui, theme, |ui| {
+                ui.label(RichText::new("No drives yet").family(theme::semibold()).size(17.0));
+                ui.label(
+                    "A drive is a volume on your NAS that this computer uses like a disk of its own, with a \
+                     cache on its SSD that makes it fast.",
+                );
+                ui.add_space(4.0);
+                if primary(ui, theme, "Add a drive").clicked() {
+                    self.open_add();
+                }
+            });
+            return;
+        }
+        let now = self.worker.backend.now();
+        let mut action = None;
+        for d in &self.drives {
+            let v = drive_view(d, now);
+            if let Some(a) = drive_card(ui, theme, &v, &d.name, self.busy.contains(&d.name)) {
+                action = Some(a);
+            }
+            ui.add_space(10.0);
+        }
+        ui.label(
+            RichText::new(
+                "Mount and Unmount ask for administrator permission. Manage shows a drive's settings, cache and \
+                 write log.",
+            )
+            .color(theme::weak(theme))
+            .size(12.5),
+        );
+        match action {
+            Some(Action::Mount(name)) => self.change(&name, true),
+            Some(Action::Unmount(name)) => self.change(&name, false),
+            Some(Action::Manage(name)) => self.screen = Screen::Manage(name),
+            None => {}
+        }
+    }
+
+    fn change(&mut self, name: &str, mount: bool) {
+        let Some(d) = self.drives.iter().find(|d| d.name == name).cloned() else { return };
+        self.busy.insert(name.to_string());
+        self.message = None;
+        self.worker.send(if mount { Job::Mount(d) } else { Job::Unmount(d) });
+    }
+
+    // ------------------------------------------------------------ manage --
+
+    fn manage_screen(&mut self, ui: &mut Ui, theme: Theme, name: &str) {
+        let Some(d) = self.drives.iter().find(|d| d.name == name).cloned() else {
+            ui.label(format!("There is no drive called {name} any more."));
+            return;
+        };
+        let v = drive_view(&d, self.worker.backend.now());
+        let busy = self.busy.contains(name);
+        let mut action = None;
+        card(ui, theme, |ui| {
+            ui.horizontal(|ui| {
+                ui.label(RichText::new(&v.title).family(theme::semibold()).size(18.0));
+                pill(ui, theme, &v.pill, v.health);
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    if busy {
+                        ui.spinner();
+                    } else if v.can_unmount && ui.button("Unmount").clicked() {
+                        action = Some(false);
+                    } else if v.can_mount && primary(ui, theme, "Mount").clicked() {
+                        action = Some(true);
+                    }
+                });
+            });
+            ui.add_space(6.0);
+            let st = d.status.as_ref();
+            let settings = d.settings.as_ref();
+            egui::Grid::new("facts").num_columns(2).spacing([16.0, 6.0]).show(ui, |ui| {
+                let mut row = |k: &str, val: String| {
+                    ui.label(RichText::new(k).color(theme::weak(theme)));
+                    ui.label(val);
+                    ui.end_row();
+                };
+                row(
+                    "Service",
+                    match d.pid {
+                        Some(pid) => format!("{} ({}, process {pid})", d.service, d.service_state),
+                        None => format!("{} ({})", d.service, d.service_state),
+                    },
+                );
+                row(
+                    "Mounts at startup",
+                    match d.start_at_boot {
+                        Some(true) => "Yes".into(),
+                        Some(false) => "No".into(),
+                        None => "Unknown".into(),
+                    },
+                );
+                if let Some(s) = settings {
+                    if let (Some(t), Some(p)) = (&s.nas_target, &s.nas_portal) {
+                        row("NAS volume", format!("{t} at {p}"));
+                    }
+                }
+                if let Some(n) = &v.nas {
+                    row("NAS", n.clone());
+                }
+                if let Some(p) = st.and_then(|s| s.cache_path.clone()).or(settings.and_then(|s| s.cache_path.clone())) {
+                    row("Cache file", p);
+                }
+                if let Some(c) = &v.cache {
+                    row("Cache", c.text.trim_start_matches("Cache on ").to_string());
+                }
+                if let Some(s) = st {
+                    if let Some(size) = s.log_size {
+                        row(
+                            "Write log",
+                            if size == 0 {
+                                "None: writes go straight to the NAS".into()
+                            } else {
+                                format!(
+                                    "{}, {} not yet on the NAS",
+                                    view::size(size),
+                                    view::size(s.log_unsent.unwrap_or(0))
+                                )
+                            },
+                        );
+                    }
+                }
+                for vol in &d.volumes {
+                    let mut t = vol.at.clone();
+                    if let Some(f) = &vol.file_system {
+                        t += &format!(", {f}");
+                    }
+                    if let (Some(size), Some(free)) = (vol.size_bytes, vol.free_bytes) {
+                        t += &format!(", {} free of {}", view::size(free), view::size(size));
+                    }
+                    row("Mounted at", t);
+                }
+                if let Some(c) = &d.config {
+                    row("Configuration", c.clone());
+                }
+                if let Some(p) = st.and_then(|s| s.last_problem.clone()) {
+                    row("Last problem", p);
+                }
+            });
+            for n in &v.notes {
+                ui.label(RichText::new(n).color(theme::weak(theme)));
+            }
+        });
+        ui.add_space(10.0);
+        card(ui, theme, |ui| {
+            ui.label(RichText::new("Changes").family(theme::semibold()).size(16.0));
+            ui.label(
+                RichText::new(
+                    "Resizing the cache, growing the drive, detaching it from this computer and removing it come \
+                     with the next step of the app. Until then, the commands in docs/install.md do them.",
+                )
+                .color(theme::weak(theme)),
+            );
+            ui.horizontal_wrapped(|ui| {
+                for label in ["Resize the cache", "Grow the drive", "Detach", "Remove"] {
+                    ui.add_enabled(false, Button::new(label)).on_disabled_hover_text("Comes with the next step");
+                }
+            });
+        });
+        if let Some(mount) = action {
+            self.change(name, mount);
+        }
+    }
+
+    // --------------------------------------------------------------- add --
+
+    fn add_screen(&mut self, ui: &mut Ui, theme: Theme) {
+        let mut go_to = None;
+        ui.horizontal_top(|ui| {
+            // The steps, down the left.
+            ui.vertical(|ui| {
+                ui.set_width(150.0);
+                for (i, name) in STEPS.iter().enumerate() {
+                    let current = i == self.wizard.step;
+                    let done = i < self.wizard.step;
+                    let text = RichText::new(format!("{}  {name}", i + 1));
+                    let text = if current {
+                        text.family(theme::semibold()).color(theme::accent(theme))
+                    } else if done {
+                        text
+                    } else {
+                        text.color(theme::weak(theme))
+                    };
+                    let r = ui.add(egui::Label::new(text).sense(if done { Sense::click() } else { Sense::hover() }));
+                    if done && r.clicked() {
+                        go_to = Some(i);
+                    }
+                    ui.add_space(4.0);
+                }
+            });
+            ui.vertical(|ui| {
+                card(ui, theme, |ui| match self.wizard.step {
+                    0 => self.step_nas(ui, theme),
+                    1 => self.step_volume(ui, theme),
+                    2 => self.step_cache(ui, theme),
+                    3 => self.step_drive(ui, theme),
+                    _ => self.step_review(ui, theme),
+                });
+            });
+        });
+        if let Some(i) = go_to {
+            self.wizard.step = i;
+        }
+    }
+
+    fn step_heading(ui: &mut Ui, title: &str, text: &str, theme: Theme) {
+        ui.label(RichText::new(title).family(theme::semibold()).size(18.0));
+        ui.label(RichText::new(text).color(theme::weak(theme)));
+        ui.add_space(6.0);
+    }
+
+    fn step_nas(&mut self, ui: &mut Ui, theme: Theme) {
+        Self::step_heading(ui, "Which NAS?", "nasdisk asks the NAS which volumes it offers over iSCSI.", theme);
+        let w = &mut self.wizard;
+        labelled_text(ui, "NAS address (name or IP address)", &mut w.host, false);
+        labelled_text(ui, "Port", &mut w.port, false);
+        ui.add_space(4.0);
+        ui.label(RichText::new("Sign-in, if the NAS asks for one (CHAP)").family(theme::semibold()));
+        labelled_text(ui, "User name", &mut w.chap_user, false);
+        labelled_text(ui, "Secret", &mut w.chap_secret, true);
+        if let Some(e) = &w.error {
+            ui.colored_label(theme::danger(theme), e);
+        }
+        let port = w.port.trim().parse::<u16>().ok().filter(|p| *p > 0);
+        let ready = !w.host.trim().is_empty() && port.is_some() && !w.finding;
+        ui.add_space(6.0);
+        ui.horizontal(|ui| {
+            if ui.add_enabled(ready, primary_button(theme, "Find volumes")).clicked() {
+                w.finding = true;
+                w.error = None;
+                let nas = NasAddress {
+                    host: w.host.trim().to_string(),
+                    port: port.unwrap_or(3260),
+                    chap_user: w.chap_user.trim().to_string(),
+                    chap_secret: w.chap_secret.clone(),
+                };
+                self.worker.send(Job::FindVolumes(nas));
+            }
+            if w.finding {
+                ui.spinner();
+                ui.label("Asking the NAS\u{2026}");
+            }
+        });
+    }
+
+    fn step_volume(&mut self, ui: &mut Ui, theme: Theme) {
+        Self::step_heading(
+            ui,
+            "Which volume?",
+            "The volume becomes the drive. A volume that is already a nasdisk drive keeps what it holds.",
+            theme,
+        );
+        let w = &mut self.wizard;
+        let volumes = match &w.volumes {
+            Some(Ok(v)) => v.clone(),
+            _ => Vec::new(),
+        };
+        if volumes.is_empty() {
+            ui.label("The NAS offers no volumes to this computer. Make one on the NAS (a zvol shared over iSCSI).");
+        }
+        for (i, v) in volumes.iter().enumerate() {
+            let what = match &v.contents {
+                Contents::Blank => "blank".to_string(),
+                Contents::Nasdisk(label) => format!("already a nasdisk drive (\"{label}\")"),
+                Contents::Other => "holds other data, which would be erased".to_string(),
+            };
+            let text = format!("{}: {}, {what}", v.short_name(), view::size(v.size));
+            if ui.radio(w.volume == Some(i), text).clicked() {
+                w.volume = Some(i);
+                w.erase_ok = false;
+            }
+        }
+        let chosen = w.volume.and_then(|i| volumes.get(i));
+        if chosen.is_some_and(|v| v.contents == Contents::Other) {
+            ui.add_space(4.0);
+            ui.checkbox(&mut w.erase_ok, RichText::new("Erase everything on this volume").color(theme::danger(theme)));
+        }
+        let ok = chosen.is_some_and(|v| v.contents != Contents::Other || w.erase_ok);
+        match next_back(ui, theme, ok, true) {
+            Some(true) => {
+                if let Some(v) = chosen {
+                    w.name = v.short_name().to_ascii_lowercase();
+                    w.label = match &v.contents {
+                        Contents::Nasdisk(l) => l.clone(),
+                        _ => capitalized(v.short_name()),
+                    };
+                }
+                w.step = 2;
+            }
+            Some(false) => w.step = 0,
+            None => {}
+        }
+    }
+
+    fn step_cache(&mut self, ui: &mut Ui, theme: Theme) {
+        Self::step_heading(
+            ui,
+            "Where does the cache go?",
+            "The cache keeps what the drive reads and writes on this computer's SSD. Bigger holds more of the drive.",
+            theme,
+        );
+        let w = &mut self.wizard;
+        let disks = match &self.local_disks {
+            None => {
+                ui.horizontal(|ui| {
+                    ui.spinner();
+                    ui.label("Looking at this computer's disks\u{2026}");
+                });
+                return;
+            }
+            Some(Err(e)) => {
+                ui.colored_label(theme::danger(theme), format!("Cannot list this computer's disks: {e}"));
+                return;
+            }
+            Some(Ok(d)) => d.clone(),
+        };
+        if w.cache_disk.is_none() {
+            w.cache_disk = disks.iter().position(|d| d.unsuitable.is_none() && d.kind == "ssd");
+            if let Some(d) = w.cache_disk.and_then(|i| disks.get(i)) {
+                w.cache_gib = default_cache_gib(d);
+            }
+        }
+        ui.label(RichText::new("Where the cache lives").family(theme::semibold()));
+        for (i, d) in disks.iter().enumerate() {
+            let ok = d.unsuitable.is_none();
+            let label = local_disk_label(d);
+            if ui.add_enabled(ok, egui::RadioButton::new(w.cache_disk == Some(i), label)).clicked() {
+                w.cache_disk = Some(i);
+                w.cache_gib = default_cache_gib(d);
+            }
+        }
+        let chosen = w.cache_disk.and_then(|i| disks.get(i)).cloned();
+        if let Some(d) = &chosen {
+            let max = max_cache_gib(d);
+            ui.add_space(8.0);
+            let heading = ui.label(RichText::new("Cache size").family(theme::semibold()));
+            if max >= MIN_CACHE_GIB {
+                w.cache_gib = w.cache_gib.clamp(MIN_CACHE_GIB, max);
+                ui.add(Slider::new(&mut w.cache_gib, MIN_CACHE_GIB..=max).suffix(" GiB").logarithmic(true))
+                    .labelled_by(heading.id);
+                let left = d.free_bytes.saturating_sub(w.cache_gib * GIB);
+                ui.label(
+                    RichText::new(format!("Leaves {} free on {}.", view::size(left), view::short_place(&d.root)))
+                        .color(theme::weak(theme)),
+                );
+            } else {
+                ui.colored_label(theme::danger(theme), "Too little free space here for a cache.");
+            }
+            ui.add_space(8.0);
+            ui.label(RichText::new("Writes").family(theme::semibold()));
+            if ui.radio(w.fast_writes, "Fast: a write is done once the SSD has it (recommended)").clicked() {
+                w.fast_writes = true;
+            }
+            if ui.radio(!w.fast_writes, "Safest: every write waits for the NAS").clicked() {
+                w.fast_writes = false;
+            }
+        }
+        let ok = chosen.is_some_and(|d| max_cache_gib(&d) >= MIN_CACHE_GIB);
+        match next_back(ui, theme, ok, true) {
+            Some(true) => {
+                if w.mount_at.is_empty() {
+                    w.mount_at = default_mount_at(self.windows, &w.name, &disks, &self.drives);
+                }
+                w.step = 3;
+            }
+            Some(false) => w.step = 1,
+            None => {}
+        }
+    }
+
+    fn step_drive(&mut self, ui: &mut Ui, theme: Theme) {
+        Self::step_heading(ui, "The drive", "How the drive appears on this computer.", theme);
+        let w = &mut self.wizard;
+        labelled_text(ui, "Name (letters, digits and dashes)", &mut w.name, false);
+        let taken = self.drives.iter().any(|d| d.name == w.name.trim());
+        let name_ok = valid_name(w.name.trim()) && !taken;
+        if taken {
+            ui.colored_label(theme::danger(theme), "There is already a drive with this name.");
+        } else if !w.name.is_empty() && !name_ok {
+            ui.colored_label(theme::danger(theme), "Use letters, digits and dashes.");
+        }
+        if self.windows {
+            let used = used_letters(self.local_disks.as_ref(), &self.drives);
+            let l = ui.label("Drive letter");
+            ComboBox::from_id_salt("letter")
+                .selected_text(w.mount_at.clone())
+                .show_ui(ui, |ui| {
+                    for c in 'D'..='Z' {
+                        let letter = format!("{c}:");
+                        if !used.contains(&c) {
+                            ui.selectable_value(&mut w.mount_at, letter.clone(), letter);
+                        }
+                    }
+                })
+                .response
+                .labelled_by(l.id);
+        } else {
+            labelled_text(ui, "Mount at (a folder)", &mut w.mount_at, false);
+        }
+        let formats = w.volume.and_then(|i| match &w.volumes {
+            Some(Ok(v)) => v.get(i).map(|v| !matches!(v.contents, Contents::Nasdisk(_))),
+            _ => None,
+        });
+        if formats == Some(true) {
+            labelled_text(ui, "Label", &mut w.label, false);
+        }
+        ui.checkbox(&mut w.at_startup, "Mount when the computer starts");
+        let ok = name_ok && !w.mount_at.trim().is_empty();
+        match next_back(ui, theme, ok, true) {
+            Some(true) => w.step = 4,
+            Some(false) => w.step = 2,
+            None => {}
+        }
+    }
+
+    /// The plan the steps add up to, if they are complete.
+    fn plan(&self) -> Option<Plan> {
+        let w = &self.wizard;
+        let volume = match &w.volumes {
+            Some(Ok(v)) => v.get(w.volume?)?.clone(),
+            _ => return None,
+        };
+        let disk = match &self.local_disks {
+            Some(Ok(d)) => d.get(w.cache_disk?)?.clone(),
+            _ => return None,
+        };
+        let cache_size = w.cache_gib * GIB;
+        Some(Plan {
+            name: w.name.trim().to_string(),
+            nas: NasAddress {
+                host: w.host.trim().to_string(),
+                port: w.port.trim().parse().unwrap_or(3260),
+                chap_user: w.chap_user.trim().to_string(),
+                chap_secret: w.chap_secret.clone(),
+            },
+            format: !matches!(volume.contents, Contents::Nasdisk(_)),
+            volume,
+            cache_root: disk.root,
+            cache_size,
+            write_log: if w.fast_writes { write_log_size(cache_size) } else { 0 },
+            mount_at: w.mount_at.trim().to_string(),
+            label: w.label.trim().to_string(),
+            at_startup: w.at_startup,
+        })
+    }
+
+    fn step_review(&mut self, ui: &mut Ui, theme: Theme) {
+        Self::step_heading(ui, "Review", "Nothing has changed yet. Set up makes the drive.", theme);
+        let Some(plan) = self.plan() else {
+            ui.label("A step is not finished yet.");
+            return;
+        };
+        egui::Grid::new("review").num_columns(2).spacing([16.0, 6.0]).show(ui, |ui| {
+            let mut row = |k: &str, v: String| {
+                ui.label(RichText::new(k).color(theme::weak(theme)));
+                ui.label(v);
+                ui.end_row();
+            };
+            row("NAS", format!("{}:{}", plan.nas.host, plan.nas.port));
+            row("Volume", format!("{}, {}", plan.volume.short_name(), view::size(plan.volume.size)));
+            row("Cache", format!("{} on {}", view::size(plan.cache_size), view::short_place(&plan.cache_root)));
+            row(
+                "Writes",
+                if plan.write_log > 0 {
+                    format!("Fast, with a {} write log in the cache", view::size(plan.write_log))
+                } else {
+                    "Safest: each write waits for the NAS".into()
+                },
+            );
+            row("Drive", format!("{} at {}", plan.name, plan.mount_at));
+            row("Mounts at startup", if plan.at_startup { "Yes".into() } else { "No".into() });
+        });
+        ui.add_space(6.0);
+        if plan.format {
+            ui.colored_label(
+                theme::danger(theme),
+                format!(
+                    "Set up erases the volume {} and makes a new file system on it, labelled \"{}\".",
+                    plan.volume.short_name(),
+                    plan.label
+                ),
+            );
+        } else {
+            ui.label("The volume is already a nasdisk drive: what it holds stays.");
+        }
+        let w = &mut self.wizard;
+        if let Some(e) = &w.error {
+            ui.colored_label(theme::danger(theme), e);
+        }
+        ui.add_space(8.0);
+        let mut set_up = false;
+        ui.horizontal(|ui| {
+            if ui.add_enabled(!w.setting_up, Button::new("Back")).clicked() {
+                w.step = 3;
+            }
+            if ui.add_enabled(!w.setting_up, primary_button(theme, "Set up")).clicked() {
+                set_up = true;
+            }
+            if w.setting_up {
+                ui.spinner();
+                ui.label("Setting up\u{2026}");
+            }
+        });
+        if set_up {
+            w.setting_up = true;
+            w.error = None;
+            self.worker.send(Job::SetUp(Box::new(plan)));
+        }
+    }
+}
+
+/// The smallest cache the steps offer.
+const MIN_CACHE_GIB: u64 = 8;
+
+/// The most cache a file system can take: nine tenths of its free space,
+/// leaving at least 8 GiB.
+fn max_cache_gib(d: &LocalDisk) -> u64 {
+    (d.free_bytes / 10 * 9).min(d.free_bytes.saturating_sub(8 * GIB)) / GIB
+}
+
+/// A first guess at the cache's size: a third of the free space, at most
+/// 1 TiB.
+fn default_cache_gib(d: &LocalDisk) -> u64 {
+    (d.free_bytes / 3 / GIB).clamp(MIN_CACHE_GIB, 1024).min(max_cache_gib(d).max(MIN_CACHE_GIB))
+}
+
+/// The write log for fast writes: a sixteenth of the cache, 1 to 64 GiB.
+pub fn write_log_size(cache: u64) -> u64 {
+    (cache / 16 / GIB).clamp(1, 64) * GIB
+}
+
+/// A place for a cache, as the Cache step lists it: `C: NVMe SSD, 612 GiB
+/// free`.
+fn local_disk_label(d: &LocalDisk) -> String {
+    let place = view::short_place(&d.root);
+    let kind = match d.kind.as_str() {
+        "ssd" => "SSD",
+        "hdd" => "hard disk",
+        _ => "disk",
+    };
+    let on = [d.bus.as_str(), kind].iter().filter(|x| !x.is_empty()).copied().collect::<Vec<_>>().join(" ");
+    let mut text = format!("{place} {on}, {} free", view::size(d.free_bytes));
+    match d.unsuitable.as_deref() {
+        Some(why) if d.kind == "hdd" => text += &format!(" ({})", why.trim_start_matches("a hard disk: ")),
+        Some(why) => text += &format!(" ({why})"),
+        None => {}
+    }
+    text
+}
+
+/// A drive name nasdisk takes: letters, digits, dashes and dots.
+pub fn valid_name(s: &str) -> bool {
+    !s.is_empty() && s.len() <= 32 && s.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '.')
+}
+
+/// Drive letters in use by local disks and by drives.
+fn used_letters(disks: Option<&Result<Vec<LocalDisk>, String>>, drives: &[DriveInfo]) -> HashSet<char> {
+    let mut used: HashSet<char> = ['A', 'B', 'C'].into();
+    if let Some(Ok(d)) = disks {
+        used.extend(d.iter().filter_map(|d| d.root.chars().next()).map(|c| c.to_ascii_uppercase()));
+    }
+    for d in drives {
+        used.extend(d.volumes.iter().filter_map(|v| v.at.chars().next()).map(|c| c.to_ascii_uppercase()));
+    }
+    used
+}
+
+/// Where a new drive goes by default: the free letter the name starts
+/// with, else the first free one from G; or /mnt/NAME.
+fn default_mount_at(windows: bool, name: &str, disks: &[LocalDisk], drives: &[DriveInfo]) -> String {
+    if windows {
+        let used = used_letters(Some(&Ok(disks.to_vec())), drives);
+        let first = name.chars().next().map(|c| c.to_ascii_uppercase()).filter(|c| ('D'..='Z').contains(c));
+        first
+            .into_iter()
+            .chain('G'..='Z')
+            .chain('D'..='F')
+            .find(|c| !used.contains(c))
+            .map(|c| format!("{c}:"))
+            .unwrap_or_default()
+    } else {
+        format!("/mnt/{name}")
+    }
+}
+
+/// Puts the content in a centred column of at most [`COLUMN`] points.
+fn column(ui: &mut Ui, add: impl FnOnce(&mut Ui)) {
+    let r = ui.available_rect_before_wrap();
+    let w = r.width().min(COLUMN);
+    let rect = Rect::from_min_size(egui::pos2(r.center().x - w / 2.0, r.top()), egui::vec2(w, r.height()));
+    ui.scope_builder(UiBuilder::new().max_rect(rect).layout(Layout::top_down(Align::Min)), add);
+}
+
+/// A card: a rounded, bordered box.
+fn card<R>(ui: &mut Ui, theme: Theme, add: impl FnOnce(&mut Ui) -> R) -> R {
+    let (fill, border) = theme::card(theme);
+    Frame::new()
+        .fill(fill)
+        .stroke(Stroke::new(1.0, border))
+        .corner_radius(10)
+        .inner_margin(Margin::same(16))
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            add(ui)
+        })
+        .inner
+}
+
+/// A coloured note across the column.
+fn note_frame(ui: &mut Ui, color: Color32, add: impl FnOnce(&mut Ui)) {
+    Frame::new()
+        .fill(color.gamma_multiply(0.12))
+        .stroke(Stroke::new(1.0, color.gamma_multiply(0.5)))
+        .corner_radius(8)
+        .inner_margin(Margin::symmetric(12, 8))
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            add(ui)
+        });
+    ui.add_space(8.0);
+}
+
+fn primary_button(theme: Theme, text: &str) -> Button<'static> {
+    let fg = if theme == Theme::Dark { Color32::from_rgb(10, 20, 40) } else { Color32::WHITE };
+    Button::new(RichText::new(text.to_string()).color(fg)).fill(theme::accent(theme))
+}
+
+fn primary(ui: &mut Ui, theme: Theme, text: &str) -> egui::Response {
+    ui.add(primary_button(theme, text))
+}
+
+/// A small rounded label in the health's colour.
+fn pill(ui: &mut Ui, theme: Theme, text: &str, h: Health) {
+    let c = theme::health(theme, h);
+    Frame::new().fill(c.gamma_multiply(0.15)).corner_radius(10).inner_margin(Margin::symmetric(8, 2)).show(ui, |ui| {
+        ui.label(RichText::new(text).color(c).size(12.5));
+    });
+}
+
+/// A thin bar filled to `fraction`.
+fn bar(ui: &mut Ui, theme: Theme, b: &Bar, color: Color32) {
+    let (rect, _) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 8.0), Sense::hover());
+    let p = ui.painter();
+    p.rect_filled(rect, 4.0, theme::track(theme));
+    let f = b.fraction.clamp(0.0, 1.0);
+    if f > 0.0 {
+        let w = (rect.width() * f).max(8.0).min(rect.width());
+        p.rect_filled(Rect::from_min_size(rect.min, egui::vec2(w, rect.height())), 4.0, color);
+    }
+}
+
+/// A drive's card on the Drives screen.
+fn drive_card(ui: &mut Ui, theme: Theme, v: &DriveView, name: &str, busy: bool) -> Option<Action> {
+    let mut action = None;
+    card(ui, theme, |ui| {
+        ui.horizontal(|ui| {
+            ui.label(RichText::new(&v.title).family(theme::semibold()).size(17.0));
+            pill(ui, theme, &v.pill, v.health);
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                if ui.button("Manage").clicked() {
+                    action = Some(Action::Manage(name.to_string()));
+                }
+                if busy {
+                    ui.spinner();
+                    ui.label(RichText::new("Waiting for permission\u{2026}").color(theme::weak(theme)));
+                } else if v.can_unmount {
+                    if ui.button("Unmount").clicked() {
+                        action = Some(Action::Unmount(name.to_string()));
+                    }
+                } else if v.can_mount && primary(ui, theme, "Mount").clicked() {
+                    action = Some(Action::Mount(name.to_string()));
+                }
+            });
+        });
+        if let Some(n) = &v.nas {
+            ui.label(RichText::new(n).color(theme::weak(theme)));
+        }
+        if let Some(s) = &v.space {
+            ui.add_space(4.0);
+            ui.horizontal(|ui| {
+                ui.label("Space on the drive");
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    ui.label(RichText::new(&s.text).color(theme::weak(theme)));
+                });
+            });
+            bar(ui, theme, s, theme::accent(theme));
+        }
+        if let Some(c) = &v.cache {
+            ui.add_space(4.0);
+            ui.label(&c.text);
+            bar(ui, theme, c, theme::health(theme, Health::Good));
+        }
+        let mut lines: Vec<&str> = Vec::new();
+        lines.extend(v.reads.as_deref());
+        lines.extend(v.writes.as_deref());
+        lines.extend(v.notes.iter().map(String::as_str));
+        if !lines.is_empty() {
+            ui.add_space(2.0);
+        }
+        for l in lines {
+            ui.label(RichText::new(l).color(theme::weak(theme)));
+        }
+    });
+    action
+}
+
+/// A text field with a label that screen readers announce with it.
+fn labelled_text(ui: &mut Ui, label: &str, value: &mut String, password: bool) {
+    let l = ui.label(label);
+    ui.add(TextEdit::singleline(value).password(password).desired_width(320.0)).labelled_by(l.id);
+}
+
+/// Back and Next; `Some(true)` for Next, `Some(false)` for Back.
+fn next_back(ui: &mut Ui, theme: Theme, next_ok: bool, has_back: bool) -> Option<bool> {
+    let mut out = None;
+    ui.add_space(8.0);
+    ui.horizontal(|ui| {
+        if has_back && ui.button("Back").clicked() {
+            out = Some(false);
+        }
+        if ui.add_enabled(next_ok, primary_button(theme, "Next")).clicked() {
+            out = Some(true);
+        }
+    });
+    out
+}
+
+fn capitalized(s: &str) -> String {
+    let mut c = s.chars();
+    match c.next() {
+        Some(f) => f.to_uppercase().chain(c).collect(),
+        None => String::new(),
+    }
+}

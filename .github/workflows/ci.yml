@@ -91,3 +91,76 @@ jobs:
           arch -x86_64 /usr/bin/true 2> /dev/null || sudo softwareupdate --install-rosetta --agree-to-license
           arch -x86_64 ./nasdisk --version
           cargo test --release --locked -p nasdisk --target x86_64-apple-darwin
+
+  # The command line program and the service use only the standard library:
+  # the root lock file names no crate from crates.io. (The app, in app/, has
+  # a lock file of its own.)
+  no-third-party-code:
+    name: No third-party code in nasdisk
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - name: Only our own crates in Cargo.lock
+        run: |
+          if grep -n '^source = ' Cargo.lock; then
+            echo "::error file=Cargo.lock::nasdisk takes no crates from crates.io (the app's go in app/Cargo.lock)"
+            exit 1
+          fi
+
+  # The app (app/, a workspace of its own). Its tests click through the
+  # window against the demo, draw each screen on the CPU and compare the
+  # screenshots in app/tests/snapshots on Linux; one test runs the nasdisk
+  # built here. Then the real window opens, draws and closes (none of these
+  # runners has a graphics card).
+  app:
+    name: App (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, windows-2025, macos-15]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - name: Rust toolchain
+        shell: bash
+        run: rustup toolchain install stable --profile minimal && rustup default stable
+      - name: Drawing on the CPU, and a screen (Linux)
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update -qq
+          sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends \
+            mesa-vulkan-drivers libegl1 libxkbcommon-x11-0 xvfb > /dev/null
+      - name: Licences of the app's crates
+        if: runner.os == 'Linux'
+        run: python3 scripts/check-licences.py app/Cargo.toml
+      - name: Build nasdisk, for the app to run
+        run: cargo build --locked -p nasdisk
+      - name: Build
+        working-directory: app
+        run: cargo build --locked --all-targets
+      - name: Test
+        working-directory: app
+        shell: bash
+        run: |
+          export NASDISK_BIN="$GITHUB_WORKSPACE/target/debug/nasdisk$( [ "$RUNNER_OS" = Windows ] && echo .exe )"
+          cargo test --locked
+      - name: Screenshots that differ
+        if: failure()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: app-screenshots-${{ matrix.os }}
+          path: app/tests/snapshots/
+          if-no-files-found: ignore
+      - name: The window opens and draws
+        working-directory: app
+        shell: bash
+        run: |
+          if [ "$RUNNER_OS" = Linux ]; then
+            xvfb-run -a target/debug/nasdisk-app --demo --smoke-test
+          else
+            target/debug/nasdisk-app --demo --smoke-test
+          fi

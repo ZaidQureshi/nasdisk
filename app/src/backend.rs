@@ -1,0 +1,564 @@
+//! Where the app's facts come from and where its changes go: the real
+//! `nasdisk` program, or the demo (`--demo`), which makes up drives and
+//! changes nothing on the computer.
+//!
+//! The app never has administrator rights. It reads through commands that
+//! need none (`nasdisk drives --json`, `nasdisk local-disks --json`) and
+//! the drives' status files, which everyone may read. Each change runs
+//! nasdisk once with administrator rights, which the system asks the person
+//! for (UAC on Windows, polkit on Linux, the password dialog on macOS).
+
+use crate::model::{DriveInfo, DriveList, LocalDisk, LocalDiskList, Status};
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::sync::Mutex;
+use std::time::{SystemTime, UNIX_EPOCH};
+
+/// The NAS to look for volumes on.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct NasAddress {
+    /// Host name or address.
+    pub host: String,
+    pub port: u16,
+    /// CHAP sign-in, if the NAS asks for one.
+    pub chap_user: String,
+    pub chap_secret: String,
+}
+
+/// What a NAS volume holds.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Contents {
+    /// Nothing yet: zeros.
+    Blank,
+    /// A nasdisk drive already, with its label.
+    Nasdisk(String),
+    /// Something else, which setting it up would erase.
+    Other,
+}
+
+/// A volume (an iSCSI target's disk) on the NAS.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct NasVolume {
+    /// The iSCSI target's name.
+    pub target: String,
+    pub size: u64,
+    pub contents: Contents,
+}
+
+impl NasVolume {
+    /// The short name a NAS gives its targets: the IQN's last part.
+    pub fn short_name(&self) -> &str {
+        self.target.rsplit([':', '.']).next().unwrap_or(&self.target)
+    }
+}
+
+/// A new drive, as the Add a drive steps describe it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Plan {
+    pub name: String,
+    pub nas: NasAddress,
+    pub volume: NasVolume,
+    /// The file system the cache goes on (`C:\`, `/`).
+    pub cache_root: String,
+    pub cache_size: u64,
+    /// Fast writes (a write log on the SSD); without, writes go straight to
+    /// the NAS.
+    pub write_log: u64,
+    /// Windows: the drive letter; elsewhere the folder to mount it at.
+    pub mount_at: String,
+    pub label: String,
+    pub at_startup: bool,
+    /// Erase the volume and make a new file system on it.
+    pub format: bool,
+}
+
+/// Where facts come from and changes go.
+pub trait Backend: Send + Sync {
+    /// The drives installed on this computer.
+    fn drives(&self) -> Result<Vec<DriveInfo>, String>;
+    /// A drive's status file, read again.
+    fn status(&self, path: &str) -> Result<Status, String>;
+    /// Where a cache could go.
+    fn local_disks(&self) -> Result<Vec<LocalDisk>, String>;
+    /// Starts the drive's service: the drive comes back.
+    fn mount(&self, d: &DriveInfo) -> Result<String, String>;
+    /// Stops the drive's service, refused while a program uses the drive.
+    fn unmount(&self, d: &DriveInfo) -> Result<String, String>;
+    /// The volumes a NAS offers.
+    fn find_volumes(&self, nas: &NasAddress) -> Result<Vec<NasVolume>, String>;
+    /// Sets up a new drive.
+    fn set_up(&self, plan: &Plan) -> Result<String, String>;
+    /// The time, in Unix seconds.
+    fn now(&self) -> u64 {
+        SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs())
+    }
+    /// Whether nothing real changes (the demo).
+    fn is_demo(&self) -> bool {
+        false
+    }
+    /// Whether drives get letters (Windows) rather than folders.
+    fn windows(&self) -> bool {
+        cfg!(windows)
+    }
+}
+
+// ---------------------------------------------------------------- system --
+
+/// The real thing: the `nasdisk` program on this computer.
+pub struct System {
+    nasdisk: PathBuf,
+}
+
+impl System {
+    pub fn new() -> System {
+        System { nasdisk: find_nasdisk() }
+    }
+
+    /// The program the app runs.
+    pub fn program(&self) -> &Path {
+        &self.nasdisk
+    }
+
+    /// Runs nasdisk (without administrator rights) and returns what it
+    /// printed.
+    fn run(&self, args: &[&str]) -> Result<String, String> {
+        let mut cmd = Command::new(&self.nasdisk);
+        cmd.args(args);
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            // No console window flashing up behind the app.
+            const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+            cmd.creation_flags(CREATE_NO_WINDOW);
+        }
+        let out = cmd.output().map_err(|e| format!("cannot run {}: {e}", self.nasdisk.display()))?;
+        if out.status.success() {
+            Ok(String::from_utf8_lossy(&out.stdout).into_owned())
+        } else {
+            let err = String::from_utf8_lossy(&out.stderr);
+            Err(err.trim().trim_start_matches("nasdisk: ").to_string())
+        }
+    }
+
+    fn config(d: &DriveInfo) -> Result<&str, String> {
+        d.config.as_deref().ok_or_else(|| format!("the service {} names no configuration file", d.service))
+    }
+}
+
+impl Default for System {
+    fn default() -> System {
+        System::new()
+    }
+}
+
+/// The nasdisk program: `NASDISK_BIN`, else beside the app, else where
+/// nasdisk installs itself, else on the PATH.
+pub fn find_nasdisk() -> PathBuf {
+    if let Some(p) = std::env::var_os("NASDISK_BIN") {
+        return PathBuf::from(p);
+    }
+    let exe = if cfg!(windows) { "nasdisk.exe" } else { "nasdisk" };
+    if let Some(beside) = std::env::current_exe().ok().and_then(|p| p.parent().map(|d| d.join(exe))) {
+        if beside.is_file() {
+            return beside;
+        }
+    }
+    let installed = if cfg!(windows) {
+        PathBuf::from(std::env::var_os("ProgramFiles").unwrap_or_else(|| r"C:\Program Files".into()))
+            .join("nasdisk")
+            .join(exe)
+    } else {
+        PathBuf::from("/usr/local/bin/nasdisk")
+    };
+    if installed.is_file() {
+        installed
+    } else {
+        PathBuf::from(exe)
+    }
+}
+
+impl Backend for System {
+    fn drives(&self) -> Result<Vec<DriveInfo>, String> {
+        let text = self.run(&["drives", "--json"])?;
+        let list: DriveList =
+            serde_json::from_str(&text).map_err(|e| format!("cannot read what nasdisk drives printed: {e}"))?;
+        Ok(list.drives)
+    }
+
+    fn status(&self, path: &str) -> Result<Status, String> {
+        std::fs::read_to_string(path).map(|t| Status::parse(&t)).map_err(|e| format!("cannot read {path}: {e}"))
+    }
+
+    fn local_disks(&self) -> Result<Vec<LocalDisk>, String> {
+        let text = self.run(&["local-disks", "--json"])?;
+        let list: LocalDiskList =
+            serde_json::from_str(&text).map_err(|e| format!("cannot read what nasdisk local-disks printed: {e}"))?;
+        Ok(list.disks)
+    }
+
+    fn mount(&self, d: &DriveInfo) -> Result<String, String> {
+        let conf = System::config(d)?;
+        crate::elevate::run(&self.nasdisk, &["service", "start", "-c", conf])?;
+        Ok(format!("{} is mounted", d.name))
+    }
+
+    fn unmount(&self, d: &DriveInfo) -> Result<String, String> {
+        let conf = System::config(d)?;
+        crate::elevate::run(&self.nasdisk, &["stop", "-c", conf])?;
+        Ok(format!("{} is unmounted", d.name))
+    }
+
+    fn find_volumes(&self, _nas: &NasAddress) -> Result<Vec<NasVolume>, String> {
+        Err(NOT_YET.into())
+    }
+
+    fn set_up(&self, _plan: &Plan) -> Result<String, String> {
+        Err(NOT_YET.into())
+    }
+}
+
+const NOT_YET: &str = "Setting up a drive from the app comes with the next nasdisk: for now, set it up with the \
+                       steps in docs/install.md (try these steps with nasdisk-app --demo).";
+
+// ------------------------------------------------------------------ demo --
+
+const GIB: u64 = 1 << 30;
+const TIB: u64 = 1 << 40;
+
+/// Made-up drives and disks, for trying the app: nothing on this computer
+/// changes. The time can stand still (for tests and screenshots).
+pub struct Demo {
+    state: Mutex<DemoState>,
+    fixed_time: Option<u64>,
+    windows: bool,
+}
+
+struct DemoState {
+    drives: Vec<DriveInfo>,
+    /// When the numbers last moved on.
+    last: u64,
+}
+
+impl Demo {
+    /// Demo drives whose numbers move on with the clock, as this system
+    /// shows them.
+    pub fn new() -> Demo {
+        let now = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs());
+        Demo::make(now, None, cfg!(windows))
+    }
+
+    /// Demo drives at a time that stands still, as Windows shows them
+    /// (`windows`: drive letters) or as Linux does (folders).
+    pub fn at(now: u64, windows: bool) -> Demo {
+        Demo::make(now, Some(now), windows)
+    }
+
+    fn make(now: u64, fixed_time: Option<u64>, windows: bool) -> Demo {
+        Demo { state: Mutex::new(DemoState { drives: demo_drives(now, windows), last: now }), fixed_time, windows }
+    }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, DemoState> {
+        self.state.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Moves the numbers on: write-back drains the log, status files are
+    /// rewritten.
+    fn tick(&self) {
+        let now = self.now();
+        let mut s = self.lock();
+        let dt = now.saturating_sub(s.last);
+        s.last = now;
+        for d in &mut s.drives {
+            let running = d.service_state == "running";
+            if let Some(st) = d.status.as_mut() {
+                if running {
+                    st.updated_unix = Some(now);
+                    if let (Some(unsent), Some(rate)) = (st.log_unsent, st.writeback_rate) {
+                        let left = unsent.saturating_sub(rate.saturating_mul(dt));
+                        st.log_unsent = Some(left);
+                        st.log_used = Some(left);
+                        if left == 0 {
+                            st.writeback_rate = Some(0);
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+impl Default for Demo {
+    fn default() -> Demo {
+        Demo::new()
+    }
+}
+
+fn demo_drives(now: u64, windows: bool) -> Vec<DriveInfo> {
+    use crate::model::Volume;
+    let (conf_dir, games_at, games_cache, scratch_cache) = if windows {
+        (r"C:\ProgramData\nasdisk\", r"G:\", r"C:\ProgramData\nasdisk\games-cache.bin", r"D:\nasdisk\scratch-cache.bin")
+    } else {
+        ("/etc/nasdisk/", "/mnt/games", "/var/lib/nasdisk/games-cache.bin", "/srv/fast/scratch-cache.bin")
+    };
+    let games = DriveInfo {
+        name: "games".into(),
+        service: "nasdisk-games".into(),
+        service_state: "running".into(),
+        pid: Some(4242),
+        start_at_boot: Some(true),
+        config: Some(format!("{conf_dir}games.conf")),
+        status_path: Some(format!("{conf_dir}games.status")),
+        status: Some(Status {
+            state: "serving".into(),
+            nas: Some("up".into()),
+            drive: Some("logged in, disk 5".into()),
+            cache_path: Some(games_cache.into()),
+            cache_size: Some(TIB),
+            cache_filled: Some(TIB * 88 / 100),
+            log_size: Some(32 * GIB),
+            log_used: Some(1_288_490_188),
+            log_unsent: Some(1_288_490_188),
+            writeback_rate: Some(310 << 20),
+            reads: Some(48 * GIB),
+            reads_from_ssd: Some(48 * GIB * 96 / 100),
+            updated_unix: Some(now),
+            ..Status::default()
+        }),
+        volumes: vec![Volume {
+            at: games_at.into(),
+            label: Some("Games".into()),
+            file_system: Some(if windows { "NTFS" } else { "ext4" }.into()),
+            size_bytes: Some(8 * TIB),
+            free_bytes: Some(8 * TIB - TIB * 11 / 10),
+        }],
+        ..DriveInfo::default()
+    };
+    let scratch = DriveInfo {
+        name: "scratch".into(),
+        service: "nasdisk-scratch".into(),
+        service_state: "stopped".into(),
+        start_at_boot: Some(false),
+        config: Some(format!("{conf_dir}scratch.conf")),
+        status_path: Some(format!("{conf_dir}scratch.status")),
+        status: Some(Status {
+            state: "stopped".into(),
+            cache_path: Some(scratch_cache.into()),
+            cache_size: Some(200 * GIB),
+            cache_filled: Some(37 * GIB),
+            log_size: Some(8 * GIB),
+            log_used: Some(0),
+            log_unsent: Some(0),
+            updated_unix: Some(now.saturating_sub(86_400)),
+            ..Status::default()
+        }),
+        ..DriveInfo::default()
+    };
+    vec![games, scratch]
+}
+
+impl Backend for Demo {
+    fn drives(&self) -> Result<Vec<DriveInfo>, String> {
+        self.tick();
+        Ok(self.lock().drives.clone())
+    }
+
+    fn status(&self, path: &str) -> Result<Status, String> {
+        self.tick();
+        let s = self.lock();
+        s.drives
+            .iter()
+            .find(|d| d.status_path.as_deref() == Some(path))
+            .and_then(|d| d.status.clone())
+            .ok_or_else(|| format!("no status file at {path}"))
+    }
+
+    fn local_disks(&self) -> Result<Vec<LocalDisk>, String> {
+        let disk = |root: &str, label: &str, size: u64, free: u64, model: &str, bus: &str, kind: &str| LocalDisk {
+            root: root.into(),
+            label: label.into(),
+            file_system: if self.windows { "NTFS" } else { "ext4" }.into(),
+            size_bytes: size,
+            free_bytes: free,
+            device: String::new(),
+            model: model.into(),
+            bus: bus.into(),
+            kind: kind.into(),
+            unsuitable: (kind == "hdd").then(|| "a hard disk: too slow for a cache".to_string()),
+        };
+        let (c, d, e, system) =
+            if self.windows { (r"C:\", r"D:\", r"E:\", "Windows") } else { ("/", "/srv/fast", "/srv/archive", "") };
+        Ok(vec![
+            disk(c, system, 2 * TIB, 612 * GIB, "Samsung SSD 990 PRO 2TB", "NVMe", "ssd"),
+            disk(d, "Fast", TIB, 201 * GIB, "Crucial MX500 1TB", "SATA", "ssd"),
+            disk(e, "Archive", 8 * TIB, TIB * 24 / 10, "WDC WD80EFZZ", "SATA", "hdd"),
+        ])
+    }
+
+    fn mount(&self, d: &DriveInfo) -> Result<String, String> {
+        let now = self.now();
+        let mut s = self.lock();
+        let drive = s.drives.iter_mut().find(|x| x.name == d.name).ok_or("no such drive")?;
+        drive.service_state = "running".into();
+        drive.pid = Some(5150);
+        if let Some(st) = drive.status.as_mut() {
+            st.state = "serving".into();
+            st.nas = Some("up".into());
+            st.reads = Some(0);
+            st.reads_from_ssd = Some(0);
+            st.writeback_rate = Some(0);
+            st.updated_unix = Some(now);
+        }
+        if drive.volumes.is_empty() {
+            drive.volumes.push(crate::model::Volume {
+                at: if self.windows { r"S:\" } else { "/mnt/scratch" }.into(),
+                label: Some("Scratch".into()),
+                file_system: Some(if self.windows { "NTFS" } else { "ext4" }.into()),
+                size_bytes: Some(2 * TIB),
+                free_bytes: Some(2 * TIB - 310 * GIB),
+            });
+        }
+        Ok(format!("{} is mounted", d.name))
+    }
+
+    fn unmount(&self, d: &DriveInfo) -> Result<String, String> {
+        let mut s = self.lock();
+        let drive = s.drives.iter_mut().find(|x| x.name == d.name).ok_or("no such drive")?;
+        // As nasdisk does, writes not yet sent stay in the write log and go
+        // to the NAS when the drive is mounted again.
+        drive.service_state = "stopped".into();
+        drive.pid = None;
+        drive.volumes.clear();
+        if let Some(st) = drive.status.as_mut() {
+            st.state = "stopped".into();
+            st.nas = None;
+            st.writeback_rate = None;
+        }
+        Ok(format!("{} is unmounted", d.name))
+    }
+
+    fn find_volumes(&self, nas: &NasAddress) -> Result<Vec<NasVolume>, String> {
+        if nas.host.trim().is_empty() {
+            return Err("enter the NAS's address".into());
+        }
+        let iqn = |n: &str| format!("iqn.2005-10.org.freenas.ctl:{n}");
+        Ok(vec![
+            NasVolume { target: iqn("media"), size: 4 * TIB, contents: Contents::Blank },
+            NasVolume { target: iqn("games"), size: 8 * TIB, contents: Contents::Nasdisk("Games".into()) },
+            NasVolume { target: iqn("backup"), size: 2 * TIB, contents: Contents::Other },
+        ])
+    }
+
+    fn set_up(&self, plan: &Plan) -> Result<String, String> {
+        let now = self.now();
+        let mut s = self.lock();
+        if s.drives.iter().any(|d| d.name == plan.name) {
+            return Err(format!("there is already a drive called {}", plan.name));
+        }
+        let conf_dir = if self.windows { r"C:\ProgramData\nasdisk\" } else { "/etc/nasdisk/" };
+        let cache_path = if self.windows {
+            format!("{}nasdisk\\{}-cache.bin", plan.cache_root, plan.name)
+        } else {
+            format!("{}/nasdisk/{}-cache.bin", plan.cache_root.trim_end_matches('/'), plan.name)
+        };
+        s.drives.push(DriveInfo {
+            name: plan.name.clone(),
+            service: format!("nasdisk-{}", plan.name),
+            service_state: "running".into(),
+            pid: Some(6000),
+            start_at_boot: Some(plan.at_startup),
+            config: Some(format!("{conf_dir}{}.conf", plan.name)),
+            status_path: Some(format!("{conf_dir}{}.status", plan.name)),
+            status: Some(Status {
+                state: "serving".into(),
+                nas: Some("up".into()),
+                cache_path: Some(cache_path),
+                cache_size: Some(plan.cache_size),
+                cache_filled: Some(0),
+                log_size: Some(plan.write_log),
+                log_used: Some(0),
+                log_unsent: Some(0),
+                writeback_rate: Some(0),
+                reads: Some(0),
+                reads_from_ssd: Some(0),
+                updated_unix: Some(now),
+                ..Status::default()
+            }),
+            volumes: vec![crate::model::Volume {
+                at: plan.mount_at.clone(),
+                label: Some(plan.label.clone()),
+                file_system: Some(if self.windows { "NTFS" } else { "ext4" }.into()),
+                size_bytes: Some(plan.volume.size),
+                free_bytes: Some(plan.volume.size - plan.volume.size / 100),
+            }],
+            ..DriveInfo::default()
+        });
+        Ok(format!("{} is set up and mounted", plan.name))
+    }
+
+    fn now(&self) -> u64 {
+        self.fixed_time.unwrap_or_else(|| SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs()))
+    }
+
+    fn is_demo(&self) -> bool {
+        true
+    }
+
+    fn windows(&self) -> bool {
+        self.windows
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The app reads what the real nasdisk prints. CI builds nasdisk and
+    /// names it in NASDISK_BIN; without it there is nothing to run.
+    #[test]
+    fn the_real_nasdisk_answers() {
+        if std::env::var_os("NASDISK_BIN").is_none() {
+            eprintln!("NASDISK_BIN is not set: no nasdisk to run");
+            return;
+        }
+        let system = System::new();
+        // No drives on a test machine, but the list must read.
+        system.drives().unwrap();
+        let disks = system.local_disks().unwrap();
+        assert!(!disks.is_empty(), "no local disk for a cache");
+        for d in &disks {
+            assert!(!d.root.is_empty() && d.size_bytes > 0, "{d:?}");
+        }
+    }
+
+    #[test]
+    fn the_demo_mounts_and_unmounts() {
+        let demo = Demo::at(1_000, true);
+        let drives = demo.drives().unwrap();
+        assert_eq!(drives.len(), 2);
+        let scratch = drives.iter().find(|d| d.name == "scratch").unwrap().clone();
+        assert_eq!(scratch.service_state, "stopped");
+        demo.mount(&scratch).unwrap();
+        let st = demo.status(scratch.status_path.as_deref().unwrap()).unwrap();
+        assert_eq!(st.state, "serving");
+        demo.unmount(&scratch).unwrap();
+        assert_eq!(demo.drives().unwrap()[1].service_state, "stopped");
+    }
+
+    #[test]
+    fn the_demo_sends_writes_back_as_time_passes() {
+        let demo = Demo::new();
+        {
+            let mut s = demo.lock();
+            s.last -= 10;
+        }
+        let games = demo.drives().unwrap().remove(0);
+        let st = games.status.unwrap();
+        assert!(st.log_unsent.unwrap() < 1_288_490_188, "{st:?}");
+    }
+
+    #[test]
+    fn volumes_have_short_names() {
+        let v = NasVolume { target: "iqn.2005-10.org.freenas.ctl:games".into(), size: 1, contents: Contents::Blank };
+        assert_eq!(v.short_name(), "games");
+    }
+}

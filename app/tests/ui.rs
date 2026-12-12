@@ -1,0 +1,249 @@
+//! The window, clicked through: the Drives screen, Mount and Unmount,
+//! Manage, and the five steps of Add a drive, against the demo (whose
+//! clock stands still). Screenshots of each screen are compared with
+//! tests/snapshots on Linux, where they were made (`UPDATE_SNAPSHOTS=1
+//! cargo test` makes them again); other systems draw text slightly
+//! differently.
+
+use eframe::egui::{self, accesskit::Role, Theme};
+use egui_kittest::kittest::{NodeT, Queryable};
+use egui_kittest::{Harness, SnapshotOptions};
+use nasdisk_app::backend::{Backend, Demo, NasAddress, NasVolume, Plan};
+use nasdisk_app::model::{DriveInfo, LocalDisk, Status};
+use nasdisk_app::{theme, App};
+use std::sync::Arc;
+
+/// 2026-12-12 14:00 UTC.
+const NOW: u64 = 1_797_084_000;
+
+fn harness_with(backend: Arc<dyn Backend>, theme_: Theme) -> Harness<'static, App> {
+    Harness::builder()
+        .with_size(egui::vec2(900.0, 720.0))
+        .with_theme(theme_)
+        .with_render_cursor(false)
+        .with_context_setup(theme::install)
+        .build_ui_state(|ui, app: &mut App| app.show(ui), App::for_tests(backend))
+}
+
+/// The demo as it looks on Windows (drive letters), the system the
+/// screenshots show.
+fn harness() -> Harness<'static, App> {
+    harness_with(Arc::new(Demo::at(NOW, true)), Theme::Light)
+}
+
+/// Compares with the snapshot on Linux; elsewhere only draws it.
+fn snapshot(h: &mut Harness<'_, App>, name: &str) {
+    if cfg!(target_os = "linux") {
+        h.snapshot_options(name, &SnapshotOptions::new().threshold(1.0).max_failed_pixels(40));
+    } else {
+        let _ = h.render();
+    }
+}
+
+fn has(h: &Harness<'_, App>, text: &str) -> bool {
+    h.query_all_by_label_contains(text).next().is_some()
+}
+
+#[test]
+fn the_drives_screen_shows_each_drive() {
+    let mut h = harness();
+    h.run();
+    for text in [
+        "Mounted",
+        "Unmounted",
+        "NAS connected",
+        "Space on the drive",
+        "1.1 TiB used of 8 TiB",
+        "Cache on",
+        "96% of reads came from the SSD in the last minute",
+        "Not yet on the NAS: 1.2 GiB, being sent at 310 MiB/s",
+        "Everything is on the NAS",
+        "Mount at startup is off",
+        "Demo: these drives are made up",
+    ] {
+        assert!(has(&h, text), "{text:?} is missing");
+    }
+    snapshot(&mut h, "drives");
+}
+
+#[test]
+fn the_drives_screen_in_dark() {
+    let mut h = harness_with(Arc::new(Demo::at(NOW, true)), Theme::Dark);
+    h.run();
+    assert!(has(&h, "NAS connected"));
+    snapshot(&mut h, "drives-dark");
+}
+
+#[test]
+fn unmount_and_mount_change_the_cards() {
+    let mut h = harness();
+    h.run();
+    h.get_by_label("Unmount").click();
+    h.run();
+    assert_eq!(h.query_all_by_label("Unmounted").count(), 2);
+    assert!(has(&h, "Done: games is unmounted."));
+    // The first card's Mount now: games.
+    h.query_all_by_label("Mount").next().unwrap().click();
+    h.run();
+    assert!(has(&h, "Done: games is mounted."));
+    assert_eq!(h.query_all_by_label("Unmounted").count(), 1);
+    h.get_by_label("Dismiss").click();
+    h.run();
+    assert!(!has(&h, "Done:"));
+}
+
+#[test]
+fn manage_shows_what_the_drive_is_made_of() {
+    let mut h = harness();
+    h.run();
+    h.query_all_by_label("Manage").next().unwrap().click();
+    h.run();
+    for text in ["Manage games", "Cache file", "games-cache.bin", "Write log", "32 GiB, 1.2 GiB not yet on the NAS"] {
+        assert!(has(&h, text), "{text:?} is missing");
+    }
+    snapshot(&mut h, "manage");
+    h.get_by_label_contains("Drives").click();
+    h.run();
+    assert!(has(&h, "Add a drive"));
+}
+
+#[test]
+fn add_a_drive_in_five_steps() {
+    let mut h = harness();
+    h.run();
+    h.get_by_label("Add a drive").click();
+    h.run();
+    assert!(has(&h, "Which NAS?"));
+    // Find volumes waits for an address.
+    assert!(h.get_by_label("Find volumes").accesskit_node().is_disabled());
+    let address = "NAS address (name or IP address)";
+    h.get_by_role_and_label(Role::TextInput, address).focus();
+    h.run();
+    h.get_by_role_and_label(Role::TextInput, address).type_text("nas.local");
+    h.run();
+    h.get_by_label("Find volumes").click();
+    h.run();
+
+    assert!(has(&h, "Which volume?"));
+    assert!(has(&h, "games: 8 TiB, already a nasdisk drive"));
+    // A volume that holds other data needs the erase box ticked.
+    h.get_by_label_contains("backup: 2 TiB").click();
+    h.run();
+    assert!(h.get_by_label("Next").accesskit_node().is_disabled());
+    h.get_by_label("Erase everything on this volume").click();
+    h.run();
+    assert!(!h.get_by_label("Next").accesskit_node().is_disabled());
+    h.get_by_label_contains("media: 4 TiB, blank").click();
+    h.run();
+    h.get_by_label("Next").click();
+    h.run();
+
+    assert!(has(&h, "Where does the cache go?"));
+    assert!(has(&h, "too slow for a cache"));
+    snapshot(&mut h, "add-cache");
+    h.get_by_label("Next").click();
+    h.run();
+
+    assert!(has(&h, "The drive"));
+    // Windows: a drive letter, the name's own letter when it is free.
+    let letter = h.get_by_role_and_label(Role::ComboBox, "Drive letter");
+    assert_eq!(letter.accesskit_node().value().as_deref(), Some("M:"));
+    h.get_by_label("Next").click();
+    h.run();
+
+    assert!(has(&h, "Review"));
+    assert!(has(&h, "Set up erases the volume media"));
+    assert!(has(&h, "media at M:"));
+    snapshot(&mut h, "add-review");
+    h.get_by_label("Set up").click();
+    h.run();
+    assert!(has(&h, "Done: media is set up and mounted."));
+    assert_eq!(h.query_all_by_label("Mounted").count(), 2);
+}
+
+/// Goes to the drive step of Add a drive, with the blank volume.
+fn to_the_drive_step(h: &mut Harness<'_, App>) {
+    h.run();
+    h.get_by_label("Add a drive").click();
+    h.run();
+    let address = "NAS address (name or IP address)";
+    h.get_by_role_and_label(Role::TextInput, address).focus();
+    h.run();
+    h.get_by_role_and_label(Role::TextInput, address).type_text("nas.local");
+    h.run();
+    h.get_by_label("Find volumes").click();
+    h.run();
+    h.get_by_label_contains("media: 4 TiB, blank").click();
+    h.run();
+    h.get_by_label("Next").click();
+    h.run();
+    h.get_by_label("Next").click();
+    h.run();
+    assert!(has(h, "The drive"));
+}
+
+#[test]
+fn linux_and_macos_mount_at_a_folder() {
+    let mut h = harness_with(Arc::new(Demo::at(NOW, false)), Theme::Light);
+    to_the_drive_step(&mut h);
+    assert!(h.query_by_label("Drive letter").is_none());
+    let folder = h.get_by_role_and_label(Role::TextInput, "Mount at (a folder)");
+    assert_eq!(folder.accesskit_node().value().as_deref(), Some("/mnt/media"));
+    h.get_by_label("Next").click();
+    h.run();
+    assert!(has(&h, "media at /mnt/media"));
+}
+
+#[test]
+fn a_name_in_use_is_refused() {
+    let mut h = harness();
+    to_the_drive_step(&mut h);
+    let name = "Name (letters, digits and dashes)";
+    h.get_by_role_and_label(Role::TextInput, name).focus();
+    h.run();
+    // Select the suggested name and type over it.
+    h.key_press_modifiers(egui::Modifiers::COMMAND, egui::Key::A);
+    h.run();
+    h.get_by_role_and_label(Role::TextInput, name).type_text("games");
+    h.run();
+    assert!(has(&h, "There is already a drive with this name."));
+    assert!(h.get_by_label("Next").accesskit_node().is_disabled());
+}
+
+/// A backend that cannot list anything.
+struct Broken;
+
+impl Backend for Broken {
+    fn drives(&self) -> Result<Vec<DriveInfo>, String> {
+        Err("cannot run nasdisk: not found".into())
+    }
+    fn status(&self, _: &str) -> Result<Status, String> {
+        Err("no".into())
+    }
+    fn local_disks(&self) -> Result<Vec<LocalDisk>, String> {
+        Err("no".into())
+    }
+    fn mount(&self, _: &DriveInfo) -> Result<String, String> {
+        Err("no".into())
+    }
+    fn unmount(&self, _: &DriveInfo) -> Result<String, String> {
+        Err("no".into())
+    }
+    fn find_volumes(&self, _: &NasAddress) -> Result<Vec<NasVolume>, String> {
+        Err("no".into())
+    }
+    fn set_up(&self, _: &Plan) -> Result<String, String> {
+        Err("no".into())
+    }
+}
+
+#[test]
+fn an_error_says_what_went_wrong() {
+    let mut h = harness_with(Arc::new(Broken), Theme::Light);
+    h.run();
+    assert!(has(&h, "Cannot list the drives"));
+    assert!(has(&h, "cannot run nasdisk: not found"));
+    h.get_by_label("Try again").click();
+    h.run();
+    assert!(has(&h, "Cannot list the drives"));
+}
