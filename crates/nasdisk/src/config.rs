@@ -12,14 +12,17 @@
 //!
 //! The service can also log in to the NAS itself when Windows has no
 //! session to it (`nas_target`, `nas_portal`, `nas_chap_user`,
-//! `nas_chap_secret_file`).
+//! `nas_chap_secret_file`). On Linux and macOS nasdisk always logs in to the
+//! NAS itself, with these settings and `nas_initiator_name`.
 
 use crate::parse_size;
 use nasdisk_engine::IoMode;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 
-/// How the service logs in to the NAS when Windows has no session to it.
+/// How nasdisk logs in to the NAS: on Windows the login the service makes
+/// when Windows has no session to it; elsewhere the login of nasdisk's own
+/// initiator.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct NasLogin {
     /// The NAS target's IQN.
@@ -32,10 +35,32 @@ pub struct NasLogin {
     pub chap: Option<(String, PathBuf)>,
 }
 
+/// How the served disk reaches this computer's programs.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Frontend {
+    /// An iSCSI target on the loopback address, which the operating
+    /// system's initiator logs in to (Windows).
+    Iscsi,
+    /// /dev/nbdN through the kernel's NBD driver (Linux).
+    Nbd,
+}
+
+impl Frontend {
+    /// The frontend of this operating system.
+    pub fn native() -> Frontend {
+        if cfg!(target_os = "linux") {
+            Frontend::Nbd
+        } else {
+            Frontend::Iscsi
+        }
+    }
+}
+
 /// Where the NAS volume is.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum NasSource {
-    /// The disk whose SCSI unit serial number is this (Windows).
+    /// The iSCSI disk whose SCSI unit serial number is this: a disk Windows
+    /// sees, or elsewhere the LUN nasdisk logs in to (`nas_login`).
     Serial(String),
     /// A file or device path, with its sector size.
     Path { path: PathBuf, sector: u32 },
@@ -46,6 +71,8 @@ pub struct Config {
     pub file: PathBuf,
     pub nas: NasSource,
     pub cache_path: PathBuf,
+    /// How the served disk reaches this computer's programs.
+    pub frontend: Frontend,
     /// Size for `cache-create`.
     pub cache_size: Option<u64>,
     /// Write log size for `cache-create`: 0 makes a write-through cache.
@@ -82,9 +109,14 @@ pub struct Config {
     pub nas_wait: u64,
     /// After this many seconds without the NAS, such requests fail at once.
     pub nas_fail_fast: u64,
-    /// The NAS login the service makes when Windows has none (optional).
-    #[cfg_attr(not(windows), allow(dead_code))]
+    /// The NAS login: on Windows the one the service makes when Windows has
+    /// none (optional); elsewhere the one nasdisk makes (needed with
+    /// `nas_serial`).
     pub nas_login: Option<NasLogin>,
+    /// The iSCSI name nasdisk logs in to the NAS with (Linux and macOS);
+    /// `None`: one made from the host name.
+    #[cfg_attr(windows, allow(dead_code))]
+    pub nas_initiator_name: Option<String>,
     /// The status file `serve` and the service rewrite every second.
     pub status_path: PathBuf,
     /// The service's log file.
@@ -138,6 +170,8 @@ impl Config {
         let mut nas_portal = None;
         let mut nas_chap_user = None;
         let mut nas_chap_secret_file = None;
+        let mut nas_initiator_name = None;
+        let mut frontend = Frontend::native();
         let mut status_path = None;
         let mut log_path = None;
 
@@ -219,6 +253,15 @@ impl Config {
                 "nas_portal" => nas_portal = Some(portal(v).map_err(at)?),
                 "nas_chap_user" => nas_chap_user = Some(v.to_string()),
                 "nas_chap_secret_file" => nas_chap_secret_file = Some(PathBuf::from(v)),
+                "nas_initiator_name" => nas_initiator_name = Some(iscsi_name(v).map_err(at)?),
+                "frontend" => {
+                    frontend = match v.to_ascii_lowercase().as_str() {
+                        "iscsi" => Frontend::Iscsi,
+                        "nbd" if cfg!(target_os = "linux") => Frontend::Nbd,
+                        "nbd" => return Err(at("frontend nbd works on Linux only".into())),
+                        _ => return Err(at("frontend must be iscsi or nbd".into())),
+                    }
+                }
                 "status_path" => status_path = Some(PathBuf::from(v)),
                 "log_path" => log_path = Some(PathBuf::from(v)),
                 _ => return Err(at(format!("unknown setting {k:?}"))),
@@ -277,6 +320,7 @@ impl Config {
             file: file.to_path_buf(),
             nas,
             cache_path: cache_path.ok_or("set cache_path")?,
+            frontend,
             cache_size,
             log_size,
             listen,
@@ -295,6 +339,7 @@ impl Config {
             nas_wait,
             nas_fail_fast,
             nas_login,
+            nas_initiator_name,
             status_path,
             log_path,
         })
@@ -326,6 +371,22 @@ fn portal(v: &str) -> Result<(String, u16), String> {
         return Err(bad());
     }
     Ok((host.to_string(), port))
+}
+
+/// An iSCSI name (RFC 3720, 3.2.6): `iqn.`, `eui.` or `naa.` and then
+/// letters, digits, `-`, `.` and `:`. Names are compared without regard to
+/// case, so it is kept in lower case.
+fn iscsi_name(v: &str) -> Result<String, String> {
+    let n = v.to_ascii_lowercase();
+    let ok_prefix = ["iqn.", "eui.", "naa."].iter().any(|p| n.starts_with(p) && n.len() > p.len());
+    let ok_chars = n.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '.' | ':'));
+    if !ok_prefix || !ok_chars || n.len() > 223 {
+        return Err(format!(
+            "{v:?} is not an iSCSI name (such as iqn.2026-12.local.nasdisk.client:mybox: letters, digits, '-', \
+             '.' and ':')"
+        ));
+    }
+    Ok(n)
 }
 
 /// Reads a CHAP secret: the file's text without surrounding whitespace,
@@ -363,6 +424,15 @@ mod tests {
         assert_eq!(c.fetch_unit, 128 << 10);
         assert!(!c.warm_start && c.cache_writes);
         assert_eq!(c.listen.to_string(), "127.0.0.1:3260");
+        assert_eq!(c.frontend, Frontend::native());
+        assert_eq!(parse("nas_serial = a\ncache_path = x\nfrontend = iSCSI").unwrap().frontend, Frontend::Iscsi);
+        assert!(parse("nas_serial = a\ncache_path = x\nfrontend = nfs").unwrap_err().contains("iscsi or nbd"));
+        let nbd = parse("nas_serial = a\ncache_path = x\nfrontend = nbd");
+        if cfg!(target_os = "linux") {
+            assert_eq!(nbd.unwrap().frontend, Frontend::Nbd);
+        } else {
+            assert!(nbd.unwrap_err().contains("Linux only"));
+        }
         assert!(!parse("nas_serial = a\ncache_path = x\ncache_writes = no").unwrap().cache_writes);
     }
 
@@ -434,5 +504,11 @@ mod tests {
         assert!(parse(&format!("{base}nas_target = t\nnas_portal = 192.0.2.10\nnas_chap_user = b")).is_err());
         assert!(parse(&format!("{base}nas_target = t\nnas_portal = 192.0.2.10:0")).is_err());
         assert!(parse(&format!("{base}nas_target = t\nnas_portal = 192.0.2.10:x")).is_err());
+        assert_eq!(parse(base).unwrap().nas_initiator_name, None);
+        let c = parse(&format!("{base}nas_initiator_name = IQN.2026-12.local.nasdisk.client:MyBox")).unwrap();
+        assert_eq!(c.nas_initiator_name.as_deref(), Some("iqn.2026-12.local.nasdisk.client:mybox"));
+        assert!(parse(&format!("{base}nas_initiator_name = mybox")).unwrap_err().contains("iSCSI name"));
+        assert!(parse(&format!("{base}nas_initiator_name = iqn.x y")).is_err());
+        assert!(parse(&format!("{base}nas_initiator_name = iqn.")).is_err());
     }
 }

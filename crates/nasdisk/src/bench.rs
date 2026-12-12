@@ -204,6 +204,87 @@ fn run(s: Arc<nasdisk_engine::FileStorage>, o: &Opts, span: u64) -> Report {
     Report { reads: lat.len() as u64, secs, block: o.block, errors, lat }
 }
 
+/// `nasdisk bench-nas`: sequential reads straight from the NAS volume, the
+/// way serve logs in to it, so that serve's own cold reads can be compared
+/// with what the NAS and the network give. It only reads, and refuses while
+/// serve uses the volume.
+pub fn bench_nas(args: &[String]) -> Result<(), String> {
+    let (mut threads, mut block, mut seconds, mut span) = (4usize, 1u64 << 20, 10u64, None);
+    let cfg = crate::admin::parse_args(args, |a, it| {
+        let number = |v: &str| v.parse::<u64>().map_err(|_| format!("{a} needs a number"));
+        match a {
+            "--threads" => threads = number(value(it, a)?)? as usize,
+            "--block" => block = parse_size(value(it, a)?)?,
+            "--seconds" => seconds = number(value(it, a)?)?,
+            "--span" => span = Some(parse_size(value(it, a)?)?),
+            _ => return Ok(false),
+        }
+        Ok(true)
+    })?;
+    if !(1..=64).contains(&threads) {
+        return Err("--threads must be between 1 and 64".into());
+    }
+    if block == 0 || block % 4096 != 0 || block > 8 << 20 {
+        return Err("--block must be a multiple of 4K, at most 8M".into());
+    }
+    if !(1..=3600).contains(&seconds) {
+        return Err("--seconds must be between 1 and 3600".into());
+    }
+    let _lock = crate::lock::lock_nas(&cfg)?;
+    let (nas, desc) = crate::admin::open_nas(&cfg, false)?;
+    // The virtual disk starts 1 MiB in.
+    let end = span.map_or(nas.size(), |s| (s + (1 << 20)).min(nas.size())) / block * block;
+    if end < (1 << 20) + block * threads as u64 {
+        return Err(format!("the volume is too small for {threads} streams of {}", fmt_size(block)));
+    }
+    println!(
+        "bench-nas: {desc}\n  {threads} stream{} of sequential {} reads over {}, {seconds} s",
+        if threads == 1 { "" } else { "s" },
+        fmt_size(block),
+        fmt_size(end - (1 << 20))
+    );
+    let stop = Arc::new(AtomicBool::new(false));
+    let per = (end - (1 << 20)) / threads as u64 / block * block;
+    let workers: Vec<_> = (0..threads as u64)
+        .map(|i| {
+            let (nas, stop) = (nas.clone(), stop.clone());
+            std::thread::spawn(move || -> Result<(u64, Duration), String> {
+                let mut buf = AlignedBuf::zeroed(block as usize);
+                let start = (1 << 20) + i * per;
+                let (mut at, mut n, mut busy) = (start, 0u64, Duration::ZERO);
+                while !stop.load(Ordering::Relaxed) {
+                    let t = Instant::now();
+                    nas.read_at(at, &mut buf).map_err(|e| format!("a read at {at} failed: {e}"))?;
+                    busy += t.elapsed();
+                    n += 1;
+                    at += block;
+                    if at + block > start + per {
+                        at = start;
+                    }
+                }
+                Ok((n, busy))
+            })
+        })
+        .collect();
+    let t = Instant::now();
+    std::thread::sleep(Duration::from_secs(seconds));
+    stop.store(true, Ordering::Relaxed);
+    let (mut reads, mut busy) = (0u64, Duration::ZERO);
+    for w in workers {
+        let (n, b) = w.join().map_err(|_| "a reading thread panicked".to_string())??;
+        reads += n;
+        busy += b;
+    }
+    let secs = t.elapsed().as_secs_f64();
+    println!(
+        "  {:.0} MiB/s, {:.0} reads/s, {:.2} ms per read",
+        (reads * block) as f64 / secs / (1 << 20) as f64,
+        reads as f64 / secs,
+        if reads == 0 { 0.0 } else { busy.as_secs_f64() * 1e3 / reads as f64 }
+    );
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

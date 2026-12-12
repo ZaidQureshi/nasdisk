@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["crates/iscsi-target", "crates/nasdisk-engine", "crates/nasdisk"]
+members = ["crates/iscsi-target", "crates/iscsi-initiator", "crates/nasdisk-engine", "crates/nasdisk"]
 
 [workspace.package]
 version = "0.1.0"

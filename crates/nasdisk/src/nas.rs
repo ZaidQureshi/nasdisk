@@ -8,8 +8,10 @@ use nasdisk_engine::{FixedNas, NasDevice};
 use std::sync::Arc;
 
 /// The NAS volume the configuration names, opened once, and a description
-/// of it for the log.
-pub(crate) fn nas_device(cfg: &Config) -> Result<(Arc<dyn NasDevice>, String), String> {
+/// of it for the log. `isid_seed` is the cache's ID: on Linux and macOS
+/// every login of this cache uses the ISID made from it (see
+/// [`crate::nas_iscsi`]).
+pub(crate) fn nas_device(cfg: &Config, isid_seed: Option<&[u8]>) -> Result<(Arc<dyn NasDevice>, String), String> {
     match &cfg.nas {
         NasSource::Path { .. } => {
             let (nas, desc) = open_nas(cfg, false)?;
@@ -17,12 +19,17 @@ pub(crate) fn nas_device(cfg: &Config) -> Result<(Arc<dyn NasDevice>, String), S
         }
         #[cfg(windows)]
         NasSource::Serial(serial) => {
+            let _ = isid_seed;
             let dev = windows::SerialDisk::new(serial.clone(), cfg.io);
             let desc = dev.open_first()?;
             Ok((Arc::new(dev), desc))
         }
         #[cfg(not(windows))]
-        NasSource::Serial(_) => Err("nas_serial works on Windows only; use nas_path here".into()),
+        NasSource::Serial(serial) => {
+            let dev = crate::nas_iscsi::IscsiNas::new(cfg, serial, isid_seed)?;
+            let desc = dev.open_first()?;
+            Ok((Arc::new(dev), desc))
+        }
     }
 }
 

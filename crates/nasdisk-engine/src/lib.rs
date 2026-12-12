@@ -20,6 +20,8 @@ pub mod log;
 #[cfg(test)]
 mod sim;
 pub mod storage;
+#[cfg(unix)]
+pub mod unix;
 #[cfg(windows)]
 pub mod win;
 
