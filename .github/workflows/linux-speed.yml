@@ -1,0 +1,49 @@
+# A short run of the Linux read speed test (scripts/speed-linux.sh) in a
+# privileged container, through scripts/speed-linux-docker.sh, with a RAM
+# disk iSCSI target standing in for the NAS. It checks that the test
+# works; the speeds of a runner mean nothing.
+name: Linux read speed test (short run)
+
+on:
+  pull_request:
+    paths:
+      - 'scripts/speed-linux.sh'
+      - 'scripts/speed-linux-docker.sh'
+      - '.github/workflows/linux-speed.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  speed:
+    name: Read speed test, short run in a container (ubuntu-24.04-arm)
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - name: Short run in a container
+        env:
+          SPAN: 512M
+          CACHE_SIZE: 1G
+          LOG_SIZE: 128M
+          ROUNDS: 2
+          RUNTIME: 3
+          RAMP: 1
+          VARIANTS: 'base:; w2:workers = 2'
+        run: |
+          scripts/speed-linux-docker.sh "$RUNNER_TEMP/speed" | tee "$RUNNER_TEMP/speed.log"
+          tail -n 1 "$RUNNER_TEMP/speed.log" | grep -q 'exit code 0$'
+          # Every test ran on the file and on both variants, in every round.
+          test "$(tail -n +2 "$RUNNER_TEMP/speed/results.csv" | wc -l)" = 24
+          grep -q '^| 4K random QD4 | .* IOPS (.*x) | .* IOPS (.*x) | .* IOPS |$' "$RUNNER_TEMP/speed/summary.md"
+          test ! -e "$RUNNER_TEMP/speed/cache.bin" && test ! -e "$RUNNER_TEMP/speed/local.bin"
+      - name: Summary and logs
+        if: always()
+        run: |
+          cat "$RUNNER_TEMP/speed/summary.md" >> "$GITHUB_STEP_SUMMARY" || true
+          cat "$RUNNER_TEMP/speed/results.csv" || true
+          for f in "$RUNNER_TEMP"/speed/serve-*.log; do echo "== $f"; grep -vE 'INFO  last [0-9]+ s:' "$f" | tail -n 15; done || true
+          sudo dmesg | grep -iE 'nbd|I/O error' | tail -n 40 || true
