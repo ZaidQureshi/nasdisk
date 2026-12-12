@@ -141,9 +141,14 @@ pub(crate) fn open_cache(cfg: &Config) -> Result<Arc<dyn Storage>, String> {
     let p = &cfg.cache_path;
     #[cfg(windows)]
     let f = nasdisk_engine::win::open_cache_file(p, cfg.io);
-    #[cfg(not(windows))]
-    let f = FileStorage::open(p, 4096);
-    Ok(Arc::new(f.map_err(|e| format!("cannot open the cache file {}: {e}", p.display()))?))
+    #[cfg(unix)]
+    let f = nasdisk_engine::unix::open_cache_file(p).map(|(f, io)| {
+        if let nasdisk_engine::unix::CacheIo::Buffered(why) = io {
+            iscsi_target::warn!("the cache {} goes through the page cache ({why})", p.display());
+        }
+        f
+    });
+    Ok(Arc::new(f.map_err(|e| format!("cannot open the cache {}: {e}", p.display()))?))
 }
 
 pub fn list_disks(args: &[String]) -> Result<(), String> {
@@ -273,7 +278,25 @@ pub fn cache_create(args: &[String]) -> Result<(), String> {
         }
         Ok(true)
     })?;
-    let size = size.or(cfg.cache_size).ok_or("set cache_size in the configuration or pass --size")?;
+    let path = &cfg.cache_path;
+    // A disk or partition is used whole.
+    #[cfg(unix)]
+    let device_size = if nasdisk_engine::unix::is_block_device(path) {
+        // A running serve holds it: say so rather than "busy".
+        drop(lock::lock_cache(&cfg)?);
+        let (f, _) =
+            nasdisk_engine::unix::open_cache_file(path).map_err(|e| format!("cannot open {}: {e}", path.display()))?;
+        let n = f.size();
+        if size.or(cfg.cache_size).is_some_and(|s| s.abs_diff(n) >= 1 << 20) {
+            println!("{} is a disk or partition: the cache takes all of it ({}).", path.display(), fmt_size(n));
+        }
+        Some(n)
+    } else {
+        None
+    };
+    #[cfg(not(unix))]
+    let device_size: Option<u64> = None;
+    let size = device_size.or(size).or(cfg.cache_size).ok_or("set cache_size in the configuration or pass --size")?;
     let size = size / (1 << 20) * (1 << 20);
     if size < 64 << 20 {
         return Err("the cache must be at least 64 MiB".into());
@@ -291,8 +314,13 @@ pub fn cache_create(args: &[String]) -> Result<(), String> {
             ));
         }
     }
-    let path = &cfg.cache_path;
     if path.exists() {
+        if !replace && device_size.is_some() {
+            return Err(format!(
+                "{} is a disk or partition, and cache-create overwrites all of it; add --replace to confirm",
+                path.display()
+            ));
+        }
         if !replace {
             return Err(format!(
                 "{} exists; add --replace to create it again (its cached data is lost)",
@@ -334,10 +362,12 @@ pub fn cache_create(args: &[String]) -> Result<(), String> {
             }
         }
         drop(lock);
-        std::fs::remove_file(path).map_err(|e| format!("cannot remove {}: {e}", path.display()))?;
+        if device_size.is_none() {
+            std::fs::remove_file(path).map_err(|e| format!("cannot remove {}: {e}", path.display()))?;
+        }
     }
     if let Some(dir) = path.parent() {
-        if !dir.as_os_str().is_empty() {
+        if !dir.as_os_str().is_empty() && device_size.is_none() {
             std::fs::create_dir_all(dir).map_err(|e| format!("cannot create {}: {e}", dir.display()))?;
         }
     }
@@ -356,10 +386,19 @@ pub fn cache_create(args: &[String]) -> Result<(), String> {
         }
         println!("Created {} ({}, {:?}).", path.display(), fmt_size(size), alloc);
     }
-    #[cfg(not(windows))]
-    {
-        drop(FileStorage::create(path, size, 4096).map_err(|e| format!("cannot create {}: {e}", path.display()))?);
-        println!("Created {} ({}).", path.display(), fmt_size(size));
+    #[cfg(unix)]
+    if device_size.is_none() {
+        let alloc = nasdisk_engine::unix::create_cache_file(path, size)
+            .map_err(|e| format!("cannot create {}: {e}", path.display()))?;
+        println!(
+            "Created {} ({}, {}).",
+            path.display(),
+            fmt_size(size),
+            match alloc {
+                nasdisk_engine::unix::Allocation::Preallocated => "space reserved",
+                nasdisk_engine::unix::Allocation::Sparse => "sparse: this file system cannot reserve space",
+            }
+        );
     }
     let ssd = open_cache(&cfg)?;
     let sb = create_cache_with_log(&*ssd, random_uuid()?, log_size)
