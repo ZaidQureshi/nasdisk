@@ -30,7 +30,15 @@
        say where the loopback connection's time went.
     4. PUTS EVERYTHING BACK, also when a step failed: stops the service,
        restores <Name>.conf, and the saved nasdisk.exe's service install
-       copies it back to Program Files and starts the service.
+       copies it back to Program Files and starts the service. With
+       -KeepTestBuild, and only if every step passed, the test build stays
+       installed and just <Name>.conf goes back (with a restart).
+
+    With -CacheBench, -Exe's bench-read also reads the cache file itself
+    (random 4K reads, 1 and then 8 threads, 5 s each): while the installed
+    build serves, while the service is stopped, and after each start. It
+    only reads, and works beside the running service. If 8 threads are no
+    faster than 1, Windows is running the file's reads one at a time.
 
     Results: log.txt, summary.txt and results.csv, and for each test the
     DiskSpd output and the service's log lines, in -OutDir.
@@ -55,7 +63,11 @@ param(
     # How often the service logs its statistics while the tests run.
     [int]$StatsInterval = 10,
     [string]$ConfigDir = "$env:ProgramData\nasdisk",
-    [string]$OutDir
+    [string]$OutDir,
+    # Also read the cache file itself with -Exe's bench-read.
+    [switch]$CacheBench,
+    # Keep the test build installed at the end, if every step passed.
+    [switch]$KeepTestBuild
 )
 
 Set-StrictMode -Version Latest
@@ -99,6 +111,7 @@ $script:SavedExe = $null
 $script:SavedHash = $null
 $script:Changed = $false
 $script:LogPath = $null
+$script:CachePath = $null
 
 function Write-Log([string]$Msg) {
     $line = '{0}  {1}' -f (Get-Date -Format 'HH:mm:ss'), $Msg
@@ -363,6 +376,46 @@ function Restore-Drive {
         $(if (Test-Path -LiteralPath $TestFile) { 'can be read' } else { 'is NOT back' }))
 }
 
+# Reads the cache file with -Exe's bench-read, with 1 and then 8 threads,
+# and records the results.
+function Invoke-CacheBench([string]$When) {
+    foreach ($threads in 1, 8) {
+        $label = "cache file, $When, $threads thread$(if ($threads -gt 1) { 's' })"
+        $r = Invoke-Exe $Exe @('bench-read', $script:CachePath, '--threads', "$threads", '--mode', 'overlapped',
+            '--span', '4G', '--seconds', '5')
+        $line = "$(@($r.Output | Where-Object { $_ -match ' IOPS, ' }) | Select-Object -First 1)".Trim()
+        $m = [regex]::Match($line, '([\d.]+) IOPS, ([\d.]+) MiB/s; latency avg ([\d.]+) ms, p50 ([\d.]+) ms, p99 ([\d.]+) ms, max ([\d.]+) ms')
+        if ($r.ExitCode -ne 0 -or -not $m.Success) { throw "${label}: bench-read failed (exit $($r.ExitCode)): $($r.Output -join ' ')" }
+        $results.Add([pscustomobject]@{
+                Test        = $label
+                'MiB/s'     = [double]$m.Groups[2].Value
+                IOPS        = [double]$m.Groups[1].Value
+                AvgMs       = [double]$m.Groups[3].Value
+                P50Ms       = [double]$m.Groups[4].Value
+                P90Ms       = $null
+                P99Ms       = [double]$m.Groups[5].Value
+                P999Ms      = $null
+                MaxMs       = [double]$m.Groups[6].Value
+                TimerMs     = ''
+                'Timer1ms%' = $null
+                Retransmits = $null
+            })
+        Add-Note "${label}: $line"
+    }
+}
+
+# Keeps the test build: stops the service, puts the saved configuration
+# back, and starts the service again.
+function Restore-Conf {
+    Add-Note 'Keeping the test build; putting the saved configuration back'
+    Stop-Drive
+    Copy-Item -LiteralPath $script:ConfBackup -Destination $ConfPath -Force
+    Start-Drive
+    Add-Note ('{0} is the test build (SHA256 {1}, signature: {2}); service {3}' -f $Installed,
+        (Get-FileHash -LiteralPath $Installed -Algorithm SHA256).Hash, (Get-AuthenticodeSignature -LiteralPath $Installed).Status,
+        (Get-Service -Name $ServiceName).Status)
+}
+
 function Write-Summary {
     $lines = @("nasdisk speed variants for '$Name' $(Get-Date -Format s)", '') + @($notes)
     if ($results.Count -gt 0) {
@@ -395,6 +448,12 @@ try {
     $script:LogPath = if (-not $logSetting) { Join-Path $ConfigDir "$Name.log" }
     elseif ([IO.Path]::IsPathRooted($logSetting)) { $logSetting }
     else { Join-Path $ConfigDir $logSetting }
+    if ($CacheBench) {
+        $cacheSetting = Get-ConfValue $script:OrigConf 'cache_path'
+        if (-not $cacheSetting) { throw "$ConfPath sets no cache_path" }
+        $script:CachePath = if ([IO.Path]::IsPathRooted($cacheSetting)) { $cacheSetting } else { Join-Path $ConfigDir $cacheSetting }
+        if (-not (Test-Path -LiteralPath $script:CachePath -PathType Leaf)) { throw "Not found: $($script:CachePath)" }
+    }
     Add-Note ('Test file {0}: {1:N2} GiB; tests of {2} s after {3} s of warm-up; variants: {4}' -f $TestFile,
         ((Get-Item -LiteralPath $TestFile).Length / 1GB), $Duration, $Warmup, ($Variants -join ', '))
     Add-Note ('Timer resolution now: {0} ms' -f (Get-TimerMs))
@@ -411,6 +470,7 @@ try {
         $script:SavedExe, $script:ConfBackup)
     Add-Note ('Test build: {0} ({1}, SHA256 {2})' -f $Exe, ((Invoke-Exe $Exe @('--version')).Output -join ' '),
         (Get-FileHash -LiteralPath $Exe -Algorithm SHA256).Hash)
+    if ($CacheBench) { Invoke-CacheBench 'installed build serving' }
 
     # 2 and 3. Each variant.
     $first = $true
@@ -422,6 +482,7 @@ try {
         Stop-Drive
         # From here on, the finally block puts things back.
         $script:Changed = $true
+        if ($CacheBench -and $first) { Invoke-CacheBench 'service stopped' }
         Write-VariantConf $v
         $offset = Get-LogLength
         if ($first) {
@@ -436,6 +497,7 @@ try {
                 Add-Note "  service: $(($l -replace '^\S+ \S+\s+', '').Trim())"
             }
         }
+        if ($CacheBench) { Invoke-CacheBench "$label serving" }
         foreach ($t in $Tests) { Invoke-Test "$label, $($t.Name)" $t }
     }
     Add-Note 'All variants done'
@@ -446,7 +508,7 @@ try {
 } finally {
     if ($script:Changed) {
         try {
-            Restore-Drive
+            if ($KeepTestBuild -and $failures.Count -eq 0) { Restore-Conf } else { Restore-Drive }
         } catch {
             $failures.Add("Putting things back failed: $($_.Exception.Message)")
             Write-Log "FAILED to put things back: $($_.Exception.Message)"

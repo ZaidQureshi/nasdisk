@@ -112,13 +112,24 @@ mod ffi {
 /// Locks one byte far beyond the end of the file. Windows byte-range locks
 /// are mandatory, but nothing reads or writes there, so only another
 /// process taking the same lock is stopped.
+///
+/// The handle is opened unbuffered, like the one that does the I/O. While
+/// any buffered handle on a file has been read through (by anyone, such as
+/// an antivirus scan at open), NTFS runs every unbuffered read of that file
+/// one at a time: on a cache file that capped reads at about 12,500 a second
+/// whatever the queue depth.
 #[cfg(windows)]
 fn lock_file(path: &Path) -> io::Result<Lock> {
     use std::os::windows::fs::OpenOptionsExt;
     use std::os::windows::io::AsRawHandle;
     const FILE_SHARE_READ: u32 = 1;
     const FILE_SHARE_WRITE: u32 = 2;
-    let f = std::fs::OpenOptions::new().read(true).share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE).open(path)?;
+    const FILE_FLAG_NO_BUFFERING: u32 = 0x2000_0000;
+    let f = std::fs::OpenOptions::new()
+        .read(true)
+        .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE)
+        .custom_flags(FILE_FLAG_NO_BUFFERING)
+        .open(path)?;
     let mut ov = ffi::Overlapped {
         internal: 0,
         internal_high: 0,
@@ -173,18 +184,62 @@ fn lock_name(serial: &str) -> Result<Lock, String> {
     Ok(Lock { _inner: Inner::Mutex(owned) })
 }
 
-#[cfg(all(test, unix))]
+#[cfg(test)]
 mod tests {
     use super::*;
 
+    fn temp_file(tag: &str) -> std::path::PathBuf {
+        let p = std::env::temp_dir().join(format!("nasdisk-lock-test-{tag}-{}", std::process::id()));
+        std::fs::write(&p, b"x").unwrap();
+        p
+    }
+
     #[test]
     fn a_second_lock_on_the_same_file_fails() {
-        let p = std::env::temp_dir().join(format!("nasdisk-lock-test-{}", std::process::id()));
-        std::fs::write(&p, b"x").unwrap();
+        let p = temp_file("twice");
         let first = lock_file(&p).unwrap();
         assert_eq!(lock_file(&p).err().map(|e| e.kind()), Some(io::ErrorKind::WouldBlock));
         drop(first);
         drop(lock_file(&p).unwrap());
+        std::fs::remove_file(&p).unwrap();
+    }
+
+    /// A buffered handle on the cache file makes NTFS serialize the
+    /// unbuffered reads of it, so the lock's handle must be unbuffered too.
+    #[cfg(windows)]
+    #[test]
+    fn the_lock_handle_is_unbuffered() {
+        use std::os::windows::io::AsRawHandle;
+        #[repr(C)]
+        struct IoStatusBlock {
+            status: usize,
+            information: usize,
+        }
+        #[link(name = "ntdll")]
+        extern "system" {
+            fn NtQueryInformationFile(
+                file: *mut std::ffi::c_void,
+                io: *mut IoStatusBlock,
+                info: *mut std::ffi::c_void,
+                len: u32,
+                class: u32,
+            ) -> i32;
+        }
+        const FILE_MODE_INFORMATION: u32 = 16;
+        const FILE_NO_INTERMEDIATE_BUFFERING: u32 = 8;
+
+        let p = temp_file("unbuffered");
+        let lock = lock_file(&p).unwrap();
+        let Inner::File(f) = &lock._inner else { panic!("a file lock holds a file") };
+        let mut io = IoStatusBlock { status: 0, information: 0 };
+        let mut mode = 0u32;
+        // SAFETY: a valid handle, and buffers of the sizes passed.
+        let status = unsafe {
+            NtQueryInformationFile(f.as_raw_handle(), &mut io, (&mut mode as *mut u32).cast(), 4, FILE_MODE_INFORMATION)
+        };
+        assert_eq!(status, 0, "NtQueryInformationFile failed: {status:#x}");
+        assert_ne!(mode & FILE_NO_INTERMEDIATE_BUFFERING, 0, "the lock handle is buffered (mode {mode:#x})");
+        drop(lock);
         std::fs::remove_file(&p).unwrap();
     }
 }
