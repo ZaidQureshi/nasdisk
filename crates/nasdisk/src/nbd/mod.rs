@@ -110,6 +110,21 @@ impl Nbd {
         // Serving starts first: the kernel may read the partition table as
         // soon as the device exists.
         let server = Server::start(engine, ours, workers).map_err(|e| format!("cannot start the NBD threads: {e}"))?;
+        let connect = || {
+            netlink::connect(&netlink::Connect {
+                size,
+                block: LOGICAL_BLOCK,
+                timeout: 0,
+                dead_timeout: DEAD_CONN_TIMEOUT,
+                server_flags: server::FLAG_HAS_FLAGS
+                    | server::FLAG_SEND_FLUSH
+                    | server::FLAG_SEND_FUA
+                    | server::FLAG_SEND_TRIM,
+                backend: &backend,
+                fd: kernel.as_raw_fd(),
+            })
+        };
+        let mut took_back = false;
         let attached = match find_backend(&backend) {
             Some(index) => {
                 let sectors: u64 = fs::read_to_string(format!("{}/size", sys(index)))
@@ -123,24 +138,22 @@ impl Nbd {
                         sectors * 512
                     )))
                 } else {
-                    netlink::reconfigure(index, &backend, kernel.as_raw_fd()).map(|()| {
-                        info!("took back /dev/nbd{index}, which an earlier serve left attached");
-                        index
-                    })
+                    match netlink::reconfigure(index, &backend, kernel.as_raw_fd()) {
+                        Ok(()) => {
+                            took_back = true;
+                            Ok(index)
+                        }
+                        Err(e) if e.kind() == io::ErrorKind::PermissionDenied => Err(e),
+                        // Being torn down, or no longer configured: the
+                        // kernel kept nothing, so a new device it is.
+                        Err(e) => {
+                            warn!("cannot take back /dev/nbd{index} ({e}); attaching a new device");
+                            connect()
+                        }
+                    }
                 }
             }
-            None => netlink::connect(&netlink::Connect {
-                size,
-                block: LOGICAL_BLOCK,
-                timeout: 0,
-                dead_timeout: DEAD_CONN_TIMEOUT,
-                server_flags: server::FLAG_HAS_FLAGS
-                    | server::FLAG_SEND_FLUSH
-                    | server::FLAG_SEND_FUA
-                    | server::FLAG_SEND_TRIM,
-                backend: &backend,
-                fd: kernel.as_raw_fd(),
-            }),
+            None => connect(),
         };
         // The kernel holds its own reference to its end now, if it kept it:
         // once ours is closed, a socket it did not keep is closed too.
@@ -163,6 +176,9 @@ impl Nbd {
                 return Err(e.to_string());
             }
         };
+        if took_back {
+            info!("took back /dev/nbd{index}, which an earlier serve left attached");
+        }
         set_queue(index, "io_timeout", IO_TIMEOUT_MS);
         set_queue(index, "max_sectors_kb", MAX_SECTORS_KB);
         Ok(Nbd { index, backend, server: Some(server), released: false })

@@ -64,7 +64,7 @@ Commands:
   chap-create    Write a new random CHAP secret for the loopback login
   list-disks     List the disks Windows sees, with their serial numbers
   ram-target     Serve a RAM disk over iSCSI (to benchmark the loopback
-                 path; no authentication)
+                 path, or to stand in for the NAS in tests)
   probe-flush    Show a raw disk's cache settings, then time writes with and
                  without flushes (Windows only; DESTROYS DATA in the range
                  it writes)
@@ -161,6 +161,11 @@ ram-target options:
                         the other disk commands (default 8; 0 runs them on
                         the connection's reading thread)
   --prefault            Allocate all RAM disk memory at start (for benchmarks)
+  --block-size N        Logical block size, 512 or 4096 (default 512)
+  --serial TEXT         The disk's serial number (default NASDISKRAM0001)
+  --chap-user NAME      With --chap-secret-file: logins need CHAP (by
+                        default they need no authentication)
+  --chap-secret-file F  The CHAP secret, as chap-create writes it
   -v, --verbose         More logging (repeat for protocol traces)
   -q, --quiet           Warnings and errors only
 
@@ -282,6 +287,10 @@ fn ram_target(args: &[String]) -> Result<(), String> {
     let mut workers: usize = 8;
     let mut prefault = false;
     let mut level = logging::INFO;
+    let mut block: u32 = 512;
+    let mut serial = "NASDISKRAM0001".to_string();
+    let mut chap_user = None;
+    let mut chap_secret_file = None;
 
     let mut it = args.iter();
     while let Some(a) = it.next() {
@@ -305,6 +314,15 @@ fn ram_target(args: &[String]) -> Result<(), String> {
                 }
             }
             "--prefault" => prefault = true,
+            "--block-size" => {
+                block = value(&mut it, a)?.parse().map_err(|_| "--block-size needs a number".to_string())?;
+                if block != 512 && block != 4096 {
+                    return Err("--block-size must be 512 or 4096".into());
+                }
+            }
+            "--serial" => serial = value(&mut it, a)?.to_string(),
+            "--chap-user" => chap_user = Some(value(&mut it, a)?.to_string()),
+            "--chap-secret-file" => chap_secret_file = Some(value(&mut it, a)?.to_string()),
             "-v" | "--verbose" => level = (level + 1).min(logging::TRACE),
             "-vv" => level = logging::TRACE,
             "-q" | "--quiet" => level = logging::WARN,
@@ -314,15 +332,25 @@ fn ram_target(args: &[String]) -> Result<(), String> {
     if size < 1 << 20 {
         return Err("--size must be at least 1M".into());
     }
+    let chap = match (chap_user, chap_secret_file) {
+        (Some(user), Some(f)) => {
+            Some(iscsi_target::chap::ChapCredentials { user, secret: config::read_chap_secret(f.as_ref())? })
+        }
+        (None, None) => None,
+        _ => return Err("--chap-user and --chap-secret-file go together".into()),
+    };
     logging::set_level(level);
 
-    let dev = Arc::new(RamDisk::new(size, 512, 3));
+    // 4 KiB physical blocks behind 512-byte ones, 64 KiB behind 4 KiB ones
+    // (as a TrueNAS zvol with its default block size).
+    let dev = Arc::new(RamDisk::new(size, block, if block == 512 { 3 } else { 4 }));
     if prefault {
         let t = std::time::Instant::now();
         dev.prefault();
         info!("allocated {} MiB of RAM disk memory in {:.1} s", size >> 20, t.elapsed().as_secs_f64());
     }
-    let mut cfg = TargetConfig::new(iqn, "NASDISKRAM0001");
+    let mut cfg = TargetConfig::new(iqn, serial);
+    cfg.chap = chap;
     cfg.alias = Some("nasdisk ramdisk".into());
     cfg.product = "nasdisk ramdisk".into();
     cfg.prefs = prefs;
@@ -332,11 +360,14 @@ fn ram_target(args: &[String]) -> Result<(), String> {
 
     let listener = TcpListener::bind(&listen).map_err(|e| format!("cannot listen on {listen}: {e}"))?;
     info!(
-        "nasdisk {} RAM disk target {} serving a {} MiB RAM disk on {}",
+        "nasdisk {} RAM disk target {} serving a {} MiB RAM disk ({}-byte blocks, serial {}) on {}{}",
         env!("CARGO_PKG_VERSION"),
         target.config.iqn,
         size >> 20,
-        listen
+        block,
+        target.config.serial,
+        listen,
+        if target.config.chap.is_some() { " with CHAP" } else { "" }
     );
     iscsi_target::serve(listener, target).map_err(|e| e.to_string())
 }
