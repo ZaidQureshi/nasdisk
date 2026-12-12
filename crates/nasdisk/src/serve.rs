@@ -266,7 +266,7 @@ fn open_nas_volume(
 
 fn attach_and_serve(cfg: &Config, host: &mut dyn Host, status: &mut StatusFile) -> Result<(), String> {
     let chap = match (&cfg.chap_secret_file, cfg.frontend) {
-        (_, Frontend::Nbd) => None,
+        (_, Frontend::Nbd | Frontend::Nfs) => None,
         (Some(p), Frontend::Iscsi) => {
             Some(ChapCredentials { user: cfg.chap_user.clone(), secret: read_chap_secret(p)? })
         }
@@ -389,6 +389,9 @@ enum Served {
     /// /dev/nbdN.
     #[cfg(target_os = "linux")]
     Nbd(crate::nbd::Nbd),
+    /// /dev/diskN, a disk image on serve's NFS export.
+    #[cfg(target_os = "macos")]
+    Nfs(crate::nfs::Nfs),
 }
 
 impl Served {
@@ -433,6 +436,14 @@ impl Served {
             }
             #[cfg(not(target_os = "linux"))]
             Frontend::Nbd => Err("frontend nbd works on Linux only".into()),
+            #[cfg(target_os = "macos")]
+            Frontend::Nfs => {
+                let nfs = crate::nfs::Nfs::attach(engine.clone(), cfg)?;
+                info!("serving the disk as {}", nfs.device());
+                Ok(Served::Nfs(nfs))
+            }
+            #[cfg(not(target_os = "macos"))]
+            Frontend::Nfs => Err("frontend nfs works on macOS only".into()),
         }
     }
 
@@ -441,6 +452,8 @@ impl Served {
             Served::Iscsi { target, .. } => target.stats(),
             #[cfg(target_os = "linux")]
             Served::Nbd(n) => n.stats(),
+            #[cfg(target_os = "macos")]
+            Served::Nfs(n) => n.stats(),
         }
     }
 
@@ -451,6 +464,8 @@ impl Served {
             Served::Iscsi { server, .. } => server.is_finished().then(|| "the listener stopped".to_string()),
             #[cfg(target_os = "linux")]
             Served::Nbd(n) => n.lost().map(|why| format!("{} went away: {why}", n.device())),
+            #[cfg(target_os = "macos")]
+            Served::Nfs(n) => n.lost(),
         }
     }
 
@@ -462,6 +477,8 @@ impl Served {
             Served::Iscsi { .. } => Ok(()),
             #[cfg(target_os = "linux")]
             Served::Nbd(n) => n.release(),
+            #[cfg(target_os = "macos")]
+            Served::Nfs(n) => n.release(),
         }
     }
 
@@ -473,6 +490,8 @@ impl Served {
             Served::Iscsi { .. } => {}
             #[cfg(target_os = "linux")]
             Served::Nbd(n) => n.shutdown(),
+            #[cfg(target_os = "macos")]
+            Served::Nfs(n) => n.shutdown(),
         }
     }
 
@@ -483,6 +502,8 @@ impl Served {
             Served::Iscsi { .. } => None,
             #[cfg(target_os = "linux")]
             Served::Nbd(n) => Some(n.describe()),
+            #[cfg(target_os = "macos")]
+            Served::Nfs(n) => Some(n.describe()),
         }
     }
 
@@ -524,6 +545,11 @@ impl Served {
             }
             #[cfg(target_os = "linux")]
             Served::Nbd(n) => {
+                info!("stopping");
+                Ok(n.stop())
+            }
+            #[cfg(target_os = "macos")]
+            Served::Nfs(n) => {
                 info!("stopping");
                 Ok(n.stop())
             }
@@ -786,8 +812,8 @@ fn activity(d: &Stats, evictions: u64, t: &TargetStats, secs: f64) -> String {
     }
     if d.log.size > 0 {
         s += &format!(
-            "; log {} of {} used ({} unsent, {} unverified, {} dirty), {} records, cache flushes {}, waits for \
-             space {}, for order {}; written back {} in {} writes ({} batches, {} trims, {} partial-sector reads), \
+            "; log {} of {} used ({} unsent, {} unverified, {} dirty), {} records, cache flushes {} (avg {}), waits \
+             for space {}, for order {}; written back {} in {} writes ({} batches, {} trims, {} partial-sector reads), \
              NAS flushes {} ({} for overlaps)",
             mib(d.log.used),
             mib(d.log.size),
@@ -796,6 +822,7 @@ fn activity(d: &Stats, evictions: u64, t: &TargetStats, secs: f64) -> String {
             mib(d.log.dirty_bytes),
             d.log_records,
             d.log_flushes,
+            ms_each(d.log_flush_ns, d.log_flushes),
             d.log_waits,
             d.log_order_waits,
             mib(d.wb_bytes),

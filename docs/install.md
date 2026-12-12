@@ -1,8 +1,9 @@
-# Installing nasdisk
+# Installing nasdisk on Windows
 
 This guide sets up one nasdisk drive: a volume on a TrueNAS server that
 Windows sees as a local disk, with a cache on a local SSD in front of it.
-It takes about half an hour.
+It takes about half an hour. For Linux see [linux.md](linux.md), for macOS
+[macos.md](macos.md); both use step 1 below for the NAS.
 
 > nasdisk is young software written for one home setup and tested there.
 > Keep a backup of anything on the drive that you cannot download again.

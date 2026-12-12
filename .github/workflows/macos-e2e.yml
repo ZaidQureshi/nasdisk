@@ -1,0 +1,101 @@
+# nasdisk end to end on macOS: serve's own NFS server and the disk image
+# macOS attaches from it, with a RAM disk iSCSI target standing in for the
+# NAS (scripts/e2e-macos-nfs.sh), and the LaunchDaemon that runs serve
+# (scripts/e2e-macos-service.sh), on GitHub's macOS 15, 26 and 27 machines.
+name: macOS end to end (NFS)
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - 'crates/**'
+      - 'Cargo.lock'
+      - 'scripts/e2e-macos-*.sh'
+      - '.github/workflows/macos-e2e.yml'
+  pull_request:
+    paths:
+      - 'crates/**'
+      - 'Cargo.lock'
+      - 'scripts/e2e-macos-*.sh'
+      - '.github/workflows/macos-e2e.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  nfs:
+    name: NFS end to end (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-15, macos-26, xcode-27]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - name: Rust toolchain
+        run: |
+          if ! command -v rustup > /dev/null; then
+            curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal
+            echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+            export PATH="$HOME/.cargo/bin:$PATH"
+          fi
+          rustup toolchain install stable --profile minimal && rustup default stable
+      - name: Build
+        run: cargo build --release --locked -p nasdisk
+      - name: Unit tests of the NFS frontend
+        timeout-minutes: 10
+        run: "cargo test --release --locked -p nasdisk -- nfs::"
+      - name: End to end
+        timeout-minutes: 32
+        run: sudo scripts/e2e-macos-nfs.sh target/release/nasdisk "$RUNNER_TEMP/nfs-e2e"
+      - name: Results
+        if: always()
+        run: |
+          cd "$RUNNER_TEMP/nfs-e2e" 2> /dev/null || exit 0
+          cat summary.md
+          cat summary.md >> "$GITHUB_STEP_SUMMARY"
+          for f in log.txt serve-*.log ram-target.log kernel.txt failed-*.txt watchdog.txt burst-*.blocked.txt \
+            burst-*-serve.sample.txt; do
+            [ -f "$f" ] && { echo "===== $f"; cat "$f"; }
+          done
+          exit 0
+
+  service:
+    name: launchd service end to end (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-15, macos-26, xcode-27]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - name: Rust toolchain
+        run: |
+          if ! command -v rustup > /dev/null; then
+            curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal
+            echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+            export PATH="$HOME/.cargo/bin:$PATH"
+          fi
+          rustup toolchain install stable --profile minimal && rustup default stable
+      - name: Build
+        run: cargo build --release --locked -p nasdisk
+      - name: Service end to end
+        timeout-minutes: 30
+        run: sudo scripts/e2e-macos-service.sh target/release/nasdisk "$RUNNER_TEMP/svc-e2e"
+      - name: Results
+        if: always()
+        run: |
+          cd "$RUNNER_TEMP/svc-e2e" 2> /dev/null || exit 0
+          cat summary.md
+          cat summary.md >> "$GITHUB_STEP_SUMMARY"
+          for f in log.txt e2esvc.log e2esvc.log.stderr e2esvc.status ram-target.log failed-*.txt watchdog.txt; do
+            [ -f "$f" ] && { echo "===== $f"; cat "$f"; }
+          done
+          exit 0

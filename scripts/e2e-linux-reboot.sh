@@ -159,6 +159,8 @@ remove_all() {
     systemctl reset-failed "$UNIT" "$MOUNT_UNIT" 2> /dev/null
   fi
   rm -rf "$STATE" "$OUT/src" /usr/local/bin/nasdisk "/etc/nasdisk/$NAME".* "$SECRET"
+  # A copy the writer began in the bare mount point (see check).
+  [ -d "$MNT" ] && ! mountpoint -q "$MNT" && rm -rf "${MNT:?}"/during-*
   rmdir "$MNT" /etc/nasdisk 2> /dev/null
   # The nbd module, if the service loaded it (at install, or at boot) and
   # no device is attached.
@@ -385,6 +387,13 @@ check_after() {
   fi
 
   systemctl stop "$MOUNT_UNIT"
+  # The writer is not ordered against the drive's mount, so at the restart
+  # it may have begun one more copy just after the unmount took the drive
+  # away: that copy went to the bare mount point, on the system disk.
+  stray=$(cd "$MNT" 2> /dev/null && ls -d during-* 2> /dev/null | tr '\n' ' ')
+  if [ -n "$stray" ] && ! mountpoint -q "$MNT"; then
+    result INFO "stray copy" "the writer began ${stray% } in the bare mount point after the drive was unmounted at the restart"
+  fi
   timeout -k 5 600 fsck.ext4 -fn "$DEV" >> "$LOG" 2>&1
   rc=$?
   if [ $rc = 0 ]; then result PASS fsck "the file system is clean"; else result FAIL fsck "fsck -fn exit $rc"; fi
@@ -408,6 +417,7 @@ check_after() {
     "/etc/systemd/system/$DEV_UNIT.d" "/etc/udev/rules.d/61-nasdisk-$NAME.rules" "$STATE" "$MNT" /etc/nasdisk/"$NAME".*; do
     [ -e "$i" ] && left="$left $i"
   done
+  [ -d "$MNT" ] && left="$left (which holds: $(ls -A "$MNT" | head -n 5 | tr '\n' ' '))"
   if [ "$(get nbd_before)" = not-loaded ] && [ -d /sys/module/nbd ]; then left="$left (the nbd module)"; fi
   if [ -z "$left" ]; then
     result PASS "nothing left" "the service, units, rule, program, configuration, cache and mount point are gone"

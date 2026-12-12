@@ -16,15 +16,22 @@ mod device;
 #[cfg(windows)]
 mod drive;
 mod events;
+#[cfg(target_os = "macos")]
+mod launchd;
 mod lock;
 mod nas;
 #[cfg_attr(windows, allow(dead_code))]
 mod nas_iscsi;
 #[cfg(target_os = "linux")]
 mod nbd;
+#[cfg(unix)]
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+mod nfs;
 mod probe;
 mod ramdisk;
 mod readtree;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+mod rootfiles;
 mod serve;
 #[cfg(windows)]
 mod service;
@@ -45,15 +52,17 @@ Usage: nasdisk <command> [options]
 
 Commands:
   serve          Serve the cached disk until stopped (Ctrl+C, or nasdisk
-                 stop): over iSCSI on the loopback address, or on Linux
-                 as /dev/nbdN (see frontend)
+                 stop): over iSCSI on the loopback address, on Linux as
+                 /dev/nbdN, on macOS as a disk image (see frontend)
   service        install, uninstall or start the service that serves the
                  disk from boot: on Windows a Windows service (also
-                 test-alert), on Linux a systemd unit (also restart: a new
-                 program takes the drive over without an unmount)
+                 test-alert), on Linux a systemd unit, on macOS a
+                 LaunchDaemon (on both also restart: a new program takes
+                 the drive over without an unmount)
   stop           Stop the service, or a running serve, and wait until it
                  has stopped; refused while a program has the drive open
-                 (on Linux: while /dev/nbdN is mounted or open)
+                 (on Linux: while /dev/nbdN is mounted or open; on macOS:
+                 while a program has a file open on it)
   detach         Have the service (Windows) or a running serve take the
                  drive away, write everything back to the NAS, release
                  the volume and stop; refused like stop
@@ -86,7 +95,7 @@ read-tree need --config FILE (or -c FILE), the configuration file. Example:
   cache_path = C:\\ProgramData\\nasdisk\\cache.bin
   cache_size = 48G
   name = steam
-  chap_secret_file = C:\\ProgramData\\nasdisk\\loopback-chap.txt
+  chap_secret_file = C:\\ProgramData\\nasdisk\\loopback-chap.txt  # Windows only
 
 Other settings: nas_path and nas_sector (a file instead of a disk, for
 tests), listen (default 127.0.0.1:3260), iqn, chap_user (default nasdisk),
@@ -109,8 +118,10 @@ when Windows has no session to the NAS. On Linux and macOS nasdisk logs
 in to the NAS itself with these, as nas_initiator_name (default
 iqn.2026-12.local.nasdisk.client:HOSTNAME; the NAS target must allow it).
 frontend: how this computer gets the disk: nbd (Linux, the default
-there: /dev/nbdN, needs root) or iscsi (the iSCSI target on listen; the
-default elsewhere). Relative paths are relative to the configuration
+there: /dev/nbdN, needs root), nfs (macOS, the default there: a disk
+image /dev/diskN that macOS attaches from serve's own NFS server on a
+Unix socket, needs root) or iscsi (the iSCSI target on listen; the
+default on Windows). Relative paths are relative to the configuration
 file's folder.
 
 serve options:
@@ -235,8 +246,12 @@ fn main() -> ExitCode {
         Some("service") => systemd::command(&args[1..]),
         #[cfg(target_os = "linux")]
         Some("service-run") => systemd::run(&args[1..]),
-        #[cfg(not(any(windows, target_os = "linux")))]
-        Some("service" | "service-run") => Err("the service works on Windows and Linux only (for now)".into()),
+        #[cfg(target_os = "macos")]
+        Some("service") => launchd::command(&args[1..]),
+        #[cfg(target_os = "macos")]
+        Some("service-run") => launchd::run(&args[1..]),
+        #[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
+        Some("service" | "service-run") => Err("the service works on Windows, Linux and macOS only".into()),
         Some("cache-create") => admin::cache_create(&args[1..]),
         Some("cache-info") => admin::cache_info(&args[1..]),
         Some("cache-discard") => admin::cache_discard(&args[1..]),

@@ -1,6 +1,7 @@
 # Builds nasdisk.exe, signs it with Azure Artifact Signing, builds the Linux
-# programs (x86_64, arm64), and puts them all in a DRAFT GitHub release for
-# a pushed tag vX.Y.Z. A maintainer reviews the draft and publishes it.
+# programs (x86_64, arm64) and the macOS one (Apple silicon and Intel in one
+# file), and puts them all in a DRAFT GitHub release for a pushed tag
+# vX.Y.Z. A maintainer reviews the draft and publishes it.
 # Setup: docs/releasing.md.
 name: Release
 
@@ -184,8 +185,69 @@ jobs:
           path: dist/
           if-no-files-found: error
 
+  macos:
+    name: build (macos-universal)
+    runs-on: macos-15
+    permissions:
+      contents: read
+      id-token: write      # build provenance
+      attestations: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+
+      - name: Check the tag matches the version
+        run: |
+          version=$(sed -n 's/^version = "\(.*\)"$/\1/p' Cargo.toml | head -n 1)
+          if [ "v$version" != "$GITHUB_REF_NAME" ]; then
+            echo "Tag $GITHUB_REF_NAME does not match Cargo.toml version $version"
+            exit 1
+          fi
+
+      - name: Rust toolchain
+        run: |
+          rustup toolchain install stable --profile minimal && rustup default stable
+          rustup target add aarch64-apple-darwin x86_64-apple-darwin
+
+      - name: Test
+        run: cargo test --release --locked
+
+      # One program for Apple silicon and Intel Macs. It is not signed with
+      # an Apple Developer ID: INSTALL.md says how to install it without a
+      # browser's quarantine flag.
+      - name: Build
+        run: |
+          cargo build --release --locked -p nasdisk --target aarch64-apple-darwin --target x86_64-apple-darwin
+          mkdir -p target/universal
+          lipo -create -output target/universal/nasdisk \
+            target/aarch64-apple-darwin/release/nasdisk target/x86_64-apple-darwin/release/nasdisk
+          lipo -info target/universal/nasdisk
+          codesign --force --sign - target/universal/nasdisk
+          target/universal/nasdisk --version
+
+      - name: Package
+        run: |
+          name="nasdisk-$GITHUB_REF_NAME-macos-universal"
+          mkdir -p "dist/$name"
+          cp target/universal/nasdisk README.md LICENSE-MIT LICENSE-APACHE CHANGELOG.md "dist/$name/"
+          cp docs/macos.md "dist/$name/INSTALL.md"
+          tar -C dist -czf "dist/$name.tar.gz" "$name"
+          rm -r "dist/$name"
+
+      - name: Attest build provenance
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4
+        with:
+          subject-path: dist/*.tar.gz
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: dist-macos-universal
+          path: dist/
+          if-no-files-found: error
+
   draft-release:
-    needs: [build, linux]
+    needs: [build, linux, macos]
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -210,4 +272,4 @@ jobs:
             --draft \
             --verify-tag \
             --title "nasdisk $TAG" \
-            --notes "nasdisk $TAG: a signed Windows x64 build, and Linux builds for x86_64 and arm64 (experimental; they need glibc 2.34 or newer). See CHANGELOG.md for what changed and INSTALL.md (in each archive) to set it up. Check a download with SHA256SUMS.txt, or with: gh attestation verify FILE --repo $GITHUB_REPOSITORY"
+            --notes "nasdisk $TAG: a signed Windows x64 build, Linux builds for x86_64 and arm64 (experimental; they need glibc 2.34 or newer), and a macOS build for Apple silicon and Intel (experimental; macOS 15 or newer, not signed by Apple). See CHANGELOG.md for what changed and INSTALL.md (in each archive) to set it up. Check a download with SHA256SUMS.txt, or with: gh attestation verify FILE --repo $GITHUB_REPOSITORY"

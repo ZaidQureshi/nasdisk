@@ -15,7 +15,7 @@ pub enum Reason {
     /// Stop serving, but leave the device attached for the next serve to
     /// take back: the Linux service restarts in place this way, so that a
     /// new binary takes over without an unmount.
-    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    #[cfg_attr(not(any(target_os = "linux", target_os = "macos")), allow(dead_code))]
     Restart = 2,
     Stop = 3,
     /// The system is shutting down: stop now, whatever holds the drive.
@@ -28,7 +28,7 @@ pub enum Reason {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Mode {
     Console,
-    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    #[cfg_attr(not(any(target_os = "linux", target_os = "macos")), allow(dead_code))]
     Service,
 }
 
@@ -162,6 +162,20 @@ pub fn signal_serve(cfg: &crate::config::Config, r: Reason) -> Result<bool, Stri
             return Err(format!(
                 "process {pid}, which the status file names, is not a nasdisk serve; the cache is held by another \
                  nasdisk command"
+            ));
+        }
+    }
+    #[cfg(target_os = "macos")]
+    {
+        extern "C" {
+            fn proc_pidpath(pid: i32, buf: *mut std::ffi::c_void, size: u32) -> i32;
+        }
+        let mut path = [0u8; 4096];
+        // SAFETY: a buffer of the size passed (PROC_PIDPATHINFO_MAXSIZE).
+        let n = unsafe { proc_pidpath(pid, path.as_mut_ptr().cast(), path.len() as u32) };
+        if n > 0 && !path[..n as usize].ends_with(b"/nasdisk") {
+            return Err(format!(
+                "process {pid}, which the status file names, is not nasdisk; the cache is held by another program"
             ));
         }
     }
