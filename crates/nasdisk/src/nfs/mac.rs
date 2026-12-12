@@ -53,7 +53,6 @@ const SHUTDOWN_COMMAND_WAIT: Duration = Duration::from_secs(8);
 
 /// How often the disk is checked for, and its mounts looked up.
 const WATCH_INTERVAL: Duration = Duration::from_secs(1);
-const DESCRIBE_INTERVAL: Duration = Duration::from_secs(10);
 
 /// The served disk as an attached disk image.
 pub(crate) struct Nfs {
@@ -386,7 +385,7 @@ fn log_counts(s: &Server) {
 
 impl Watch {
     fn run(&self) {
-        let mut last = Instant::now();
+        let mut seen = disk_mounts(&mounts());
         while !self.stop.load(Relaxed) {
             thread::sleep(WATCH_INTERVAL);
             if self.stop.load(Relaxed) {
@@ -400,15 +399,25 @@ impl Watch {
                 *lock(&self.describe) = format!("{} ejected", self.disk);
                 continue;
             }
-            if last.elapsed() >= DESCRIBE_INTERVAL {
-                last = Instant::now();
-                self.refresh();
+            // The disks behind the drive change only as disks come and go,
+            // which the mounts show: diskutil runs only then.
+            let all = mounts();
+            let now = disk_mounts(&all);
+            if now != seen {
+                self.find_disks();
+                seen = now;
             }
+            self.describe_mounts(&all);
         }
     }
 
     /// Looks up the disks that make up the drive and where they are mounted.
     fn refresh(&self) {
+        self.find_disks();
+        self.describe_mounts(&mounts());
+    }
+
+    fn find_disks(&self) {
         let me = disk_id(&self.disk).to_string();
         let mut disks = vec![me.clone()];
         if let Ok(out) = run("/usr/sbin/diskutil", &["apfs", "list", "-plist"], COMMAND_WAIT) {
@@ -416,14 +425,23 @@ impl Watch {
                 disks.extend(apfs_containers_on(&v, &me));
             }
         }
-        let mounted: Vec<String> = mounts().into_iter().filter(|m| on_disks(&m.from, &disks)).map(|m| m.on).collect();
+        *lock(&self.disks) = disks;
+    }
+
+    fn describe_mounts(&self, all: &[Mount]) {
+        let disks = lock(&self.disks).clone();
+        let mounted: Vec<&str> = all.iter().filter(|m| on_disks(&m.from, &disks)).map(|m| m.on.as_str()).collect();
         *lock(&self.describe) = if mounted.is_empty() {
             format!("{} (not mounted)", self.disk)
         } else {
             format!("{} mounted at {}", self.disk, mounted.join(", "))
         };
-        *lock(&self.disks) = disks;
     }
+}
+
+/// The disks mounted anywhere: when they change, disks came or went.
+fn disk_mounts(all: &[Mount]) -> Vec<String> {
+    all.iter().filter(|m| m.from.starts_with("/dev/disk")).map(|m| m.from.clone()).collect()
 }
 
 fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
@@ -644,10 +662,10 @@ fn mounts() -> Vec<Mount> {
     Vec::new()
 }
 
-/// The file system mounted exactly at `p`, if one is.
+/// The file system mounted exactly at `p` (a path without links), if one
+/// is. Nothing is asked of the file system there.
 fn mount_at(p: &Path) -> Option<Mount> {
-    let want = fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
-    mounts().into_iter().rev().find(|m| Path::new(&m.on) == want)
+    mounts().into_iter().rev().find(|m| Path::new(&m.on) == p)
 }
 
 fn c_path(p: &Path) -> Result<CString, io::Error> {
