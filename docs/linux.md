@@ -111,3 +111,20 @@ Then mount it as any disk: `sudo mount /dev/nbd0 /mnt/data`.
   it has room, and reads the cache cannot answer wait for the NAS. After
   `nas_fail_fast` seconds (default 120) they fail with an I/O error.
 - Do not put swap on the drive.
+
+## Testing on a Linux machine
+
+`scripts/e2e-linux-nbd.sh` runs nasdisk end to end through the kernel's
+NBD driver: kill serve during a copy, stop while mounted, warm start, NAS
+outages, detach and a cold start, with every file checked by hash and the
+speeds reported. By default `nasdisk ram-target` stands in for the NAS;
+with `NAS_SETTINGS` (a file of `nas_*` lines) and `WIPE_NAS_VOLUME=yes` it
+uses a real NAS volume, and refuses one that holds anything but a blank
+disk or an earlier run of the test. The script's header lists its
+settings.
+
+`scripts/e2e-linux-docker.sh` runs the same test in a throwaway
+privileged Docker container that builds nasdisk itself, for a machine on
+which nothing should be installed; the machine needs Docker and an nbd
+module for its kernel. The container has its own network, so the NAS
+outage it causes never touches the machine's firewall.
