@@ -97,10 +97,12 @@ PASSED=0
 FAILED=0
 
 log() { echo "[$(date +%T)] $*" | tee -a "$LOG"; }
-result() { # result PASS|FAIL|INFO step detail
-  echo "| $2 | $1 | $3 |" >> "$SUMMARY"
-  log "$1: $2: $3"
-  case "$1" in
+result() { # result PASS|FAIL|INFO step detail...
+  local r=$1 step=$2
+  shift 2
+  echo "| $step | $r | $* |" >> "$SUMMARY"
+  log "$r: $step: $*"
+  case "$r" in
     PASS) PASSED=$((PASSED + 1)) ;;
     FAIL) FAILED=$((FAILED + 1)) ;;
   esac
@@ -273,7 +275,7 @@ EOF
     exit 1
   fi
 
-  echo "reboot_at=$(($(date +%s) + REBOOT_DELAY))" >> "$OUT/state"
+  echo "asked_at=$(date +%s)" >> "$OUT/state"
   if systemd-run --unit="$REBOOTER" --quiet --on-active="${REBOOT_DELAY}s" --timer-property=AccuracySec=1s \
     systemctl reboot; then
     SCHEDULED=yes
@@ -290,7 +292,7 @@ check_after() {
     echo "$OUT holds no restart test (no state file): run prepare first" >&2
     exit 2
   fi
-  local bin=/usr/local/bin/nasdisk j t_stop t_done t_reboot t_end served mounted n ok i rc out how
+  local bin=/usr/local/bin/nasdisk since j t_stop t_done t_reboot t_end served mounted n ok i rc out how
   {
     echo
     echo "## After the restart"
@@ -305,15 +307,18 @@ check_after() {
   fi
   result PASS "new boot" "the machine restarted; up $(awk '{ printf "%d", $1 }' /proc/uptime) s"
 
-  # The shutdown, from the journal of the boot before this one.
-  journalctl -b -1 -u "$UNIT" -u "$MOUNT_UNIT" -u "$WRITER" -u "$HOLDER" -u "$REBOOTER.service" \
+  # The shutdown, from the journal of the boot before this one, from the
+  # moment prepare asked for the restart (that boot may hold earlier runs).
+  since="@$(get asked_at)"
+  journalctl -b -1 --since "$since" -u "$UNIT" -u "$MOUNT_UNIT" -u "$WRITER" -u "$HOLDER" -u "$REBOOTER.service" \
     -o short-precise --no-pager > "$OUT/shutdown-journal.txt" 2>&1
-  journalctl -b -1 -k -o short-precise --no-pager 2> /dev/null |
+  journalctl -b -1 --since "$since" -k -o short-precise --no-pager 2> /dev/null |
     grep -E 'nbd|EXT4-fs|I/O error|blocked for more' > "$OUT/shutdown-kernel.txt"
-  j=$(journalctl -b -1 -u "$UNIT" -o short-unix --no-pager 2> /dev/null)
+  j=$(journalctl -b -1 --since "$since" -u "$UNIT" -o short-unix --no-pager 2> /dev/null)
   t_stop=$(echo "$j" | grep -m 1 "Stopping $UNIT" | awk '{ print $1 }')
   t_done=$(echo "$j" | grep -E "Stopped $UNIT|$UNIT: Deactivated successfully" | tail -n 1 | awk '{ print $1 }')
-  t_reboot=$(journalctl -b -1 -u "$REBOOTER.service" -o short-unix --no-pager 2> /dev/null | grep -m 1 Started | awk '{ print $1 }')
+  t_reboot=$(journalctl -b -1 --since "$since" -u "$REBOOTER.service" -o short-unix --no-pager 2> /dev/null |
+    grep -m 1 Started | awk '{ print $1 }')
   t_end=$(journalctl -b -1 -n 1 -o short-unix --no-pager 2> /dev/null | tail -n 1 | awk '{ print $1 }')
   if [ -z "$j" ] || [ -z "$t_stop" ]; then
     result FAIL shutdown "no journal of the shutdown (journalctl -b -1 shows nothing for $UNIT)"
