@@ -23,7 +23,8 @@
 #   D  detach, empty the cache, cold start: the APFS check is clean, every
 #      file verifies (read from the NAS), and again from the SSD cache
 #   H  speeds: reads through serve from the NAS and from the SSD cache, a
-#      burst of writes
+#      burst of writes until on stable storage (F_FULLFSYNC of that file;
+#      sync(1) would wait for every disk of the machine)
 #
 # Every check reads the files back with VERIFY_THREADS readers at once,
 # after the disk was unmounted and mounted again, so nothing comes from the
@@ -84,6 +85,10 @@ WATCHDOG=
 
 log() { echo "[$(date +%T)] $*" | tee -a "$LOG"; }
 now() { perl -MTime::HiRes=time -e 'printf "%.3f\n", time'; }
+# fullsync FILE: F_FULLFSYNC (51) on FILE, down to stable storage.
+fullsync() {
+  tmo 900 perl -e 'open(my $f, ">>", $ARGV[0]) or die "$ARGV[0]: $!\n"; fcntl($f, 51, 0) or die "F_FULLFSYNC: $!\n"' "$1"
+}
 secs() { awk -v a="$1" -v b="$2" 'BEGIN { printf "%.1f", b - a }'; }
 mibps() { awk -v m="$1" -v a="$2" -v b="$3" 'BEGIN { if (b > a) printf "%.0f MiB/s", m / 1048576 / (b - a); else print "?" }'; }
 result() { # result PASS|FAIL step detail
@@ -264,10 +269,11 @@ verify_timed() {
 log_mark() { date '+%Y-%m-%d %H:%M:%S'; }
 # kernel_since MARK: what the kernel said about NFS, I/O errors and APFS
 # errors since MARK. Not what log itself logs: it notes its own arguments,
-# and those hold the words searched for.
+# and those hold the words searched for. APFS notes from the kernel only:
+# daemons log "GetAPFSVolumeRole error" for any disk image, harmlessly.
 kernel_since() {
   tmo 120 log show --style compact --start "$1" \
-    --predicate 'process != "log" AND (eventMessage CONTAINS[c] "nfs server" OR eventMessage CONTAINS[c] "I/O error" OR (eventMessage CONTAINS[c] "apfs" AND eventMessage CONTAINS[c] "error"))' \
+    --predicate 'process != "log" AND (eventMessage CONTAINS[c] "nfs server" OR eventMessage CONTAINS[c] "I/O error" OR (process == "kernel" AND eventMessage CONTAINS[c] "apfs" AND eventMessage CONTAINS[c] "error"))' \
     2> /dev/null | grep -vE '^(Timestamp|Filtering)' || true
 }
 kernel_note() { # kernel_note STEP MARK: a PASS row, or FAIL when I/O errors were logged
@@ -495,8 +501,13 @@ serve_log | grep -E "NAS|logged in|try later" | tail -n 8 >> "$LOG"
 
 # H: a burst of writes, which the write log takes first.
 t0=$(now)
-tmo 900 dd if=/dev/zero of="$VOL/burst" bs=4m count=$((BURST_MIB / 4)) 2>> "$LOG" && tmo 900 sync
-burst=$(mibps $((BURST_MIB << 20)) "$t0" "$(now)")
+if tmo 900 dd if=/dev/zero of="$VOL/burst" bs=4m count=$((BURST_MIB / 4)) 2>> "$LOG" \
+  && fullsync "$VOL/burst" 2>> "$LOG"; then
+  burst=$(mibps $((BURST_MIB << 20)) "$t0" "$(now)")
+else
+  burst="?"
+  result FAIL "H burst" "writing $BURST_MIB MiB and F_FULLFSYNC failed: $(tail -n 2 "$LOG" | tr '\n' ' ')"
+fi
 rm -f "$VOL/burst"
 
 # E: the disk ejected outside serve.
