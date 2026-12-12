@@ -219,7 +219,16 @@ leftovers() {
 # The served disk, from the status file: "/dev/disk5 mounted at ...".
 status_dev() { st drive | grep -o '^/dev/disk[0-9]*'; }
 # serving_pid_other_than PID: a serve other than PID is serving the drive.
-serving_other_than() { [ "$(st state)" = serving ] && [ -n "$(serve_pid)" ] && [ "$(serve_pid)" != "$1" ]; }
+# serving_other_than PID: a serve other than PID is serving. The status
+# file is read once: a new serve rewrites it at any moment, and reading
+# the state from the old one and the pid from the new one would pass.
+serving_other_than() {
+  local s state pid
+  s=$(cat "$STATUS" 2> /dev/null)
+  state=$(printf '%s\n' "$s" | sed -n 's/^state = //p' | head -1)
+  pid=$(printf '%s\n' "$s" | sed -n 's/^pid = //p' | head -1)
+  [ "$state" = serving ] && [ -n "$pid" ] && [ "$pid" != "$1" ]
+}
 
 nas_start() {
   "$BIN" ram-target --listen "127.0.0.1:$NAS_PORT" --size "$NAS_SIZE" --block-size 4096 \
