@@ -145,12 +145,14 @@ function Get-TimerMs {
 }
 
 # The system's count of retransmitted TCP segments (IPv4), or $null.
+# (Not netstat -s -p tcp: it also lists the connections, looking up each
+# address's name, which can take a minute.)
 function Get-TcpRetransmits {
-    foreach ($l in @(netstat -s -p tcp 2>$null)) {
-        $m = [regex]::Match([string]$l, 'Segments Retransmitted\s*=\s*(\d+)')
-        if ($m.Success) { return [long]$m.Groups[1].Value }
+    try {
+        return [long][System.Net.NetworkInformation.IPGlobalProperties]::GetIPGlobalProperties().GetTcpIPv4Statistics().SegmentsResent
+    } catch {
+        return $null
     }
-    return $null
 }
 
 # Task Manager holds every disk open, so the service would refuse to stop:
