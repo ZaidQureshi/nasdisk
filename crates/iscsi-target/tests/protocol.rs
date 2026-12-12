@@ -630,7 +630,17 @@ fn wire_stats_time_each_command_and_the_pauses_between_them() {
         // command arrives, and not as part of that command.
         std::thread::sleep(Duration::from_millis(100));
         assert_eq!(ini.test_unit_ready(), 0);
-        let d = target.wire_stats().since(&before);
+        // The writer records a response's times just after sending it, so
+        // the last ones can land a moment after the initiator has it.
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let d = loop {
+            let d = target.wire_stats().since(&before);
+            let done = [d.turnaround.count(), d.writer_wait.count(), d.send.count()].iter().all(|&n| n >= 6);
+            if done || Instant::now() > deadline {
+                break d;
+            }
+            std::thread::sleep(Duration::from_millis(1));
+        };
         assert_eq!(d.scsi_pdus, 6, "workers {workers}");
         assert_eq!(d.turnaround.count(), 6, "every response is timed once");
         assert_eq!(d.writer_wait.count(), 6);
