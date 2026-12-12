@@ -1884,12 +1884,13 @@ fn pill(ui: &mut Ui, theme: Theme, text: &str, h: Health) {
     });
 }
 
-/// A thin bar filled to `fraction`.
+/// A thin bar filled to `fraction`; nothing when that is not known.
 fn bar(ui: &mut Ui, theme: Theme, b: &Bar, color: Color32) {
+    let Some(f) = b.fraction else { return };
     let (rect, _) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 8.0), Sense::hover());
     let p = ui.painter();
     p.rect_filled(rect, 4.0, theme::track(theme));
-    let f = b.fraction.clamp(0.0, 1.0);
+    let f = f.clamp(0.0, 1.0);
     if f > 0.0 {
         let w = (rect.width() * f).max(8.0).min(rect.width());
         p.rect_filled(Rect::from_min_size(rect.min, egui::vec2(w, rect.height())), 4.0, color);

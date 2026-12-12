@@ -51,7 +51,8 @@ pub enum Health {
 /// A bar: how full, and what it says.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Bar {
-    pub fraction: f32,
+    /// None when it is not known (no bar is drawn, only the text).
+    pub fraction: Option<f32>,
     pub text: String,
 }
 
@@ -148,7 +149,7 @@ pub fn drive_view(d: &DriveInfo, now: u64) -> DriveView {
         let (size, free) = (v.size_bytes?, v.free_bytes?);
         let used = size.saturating_sub(free);
         Some(Bar {
-            fraction: if size > 0 { used as f32 / size as f32 } else { 0.0 },
+            fraction: Some(if size > 0 { used as f32 / size as f32 } else { 0.0 }),
             text: format!("{} used of {}", self::size(used), self::size(size)),
         })
     });
@@ -157,15 +158,15 @@ pub fn drive_view(d: &DriveInfo, now: u64) -> DriveView {
     let cache_path = st.and_then(|s| s.cache_path.clone()).or(d.settings.as_ref().and_then(|s| s.cache_path.clone()));
     let cache = match (cache_size, cache_path) {
         (Some(size), Some(path)) if size > 0 => {
-            let filled = st.and_then(|s| s.cache_filled).unwrap_or(0);
-            Some(Bar {
-                fraction: filled as f32 / size as f32,
-                text: format!(
-                    "Cache on {}, {}: {}% filled",
-                    cache_place(&path),
-                    self::size(size),
-                    percent(filled, size)
-                ),
+            let place = format!("Cache on {}, {}", cache_place(&path), self::size(size));
+            // A drive still running an older nasdisk (until it restarts
+            // after an upgrade) does not say how full its cache is.
+            Some(match st.and_then(|s| s.cache_filled) {
+                Some(filled) => Bar {
+                    fraction: Some(filled as f32 / size as f32),
+                    text: format!("{place}: {}% filled", percent(filled, size)),
+                },
+                None => Bar { fraction: None, text: place },
             })
         }
         _ => None,
@@ -242,7 +243,7 @@ pub fn drive_view(d: &DriveInfo, now: u64) -> DriveView {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::model::Volume;
+    use crate::model::{Settings, Volume};
 
     #[test]
     fn sizes() {
@@ -294,7 +295,10 @@ mod tests {
         assert_eq!((v.pill.as_str(), v.health), ("Mounted", Health::Good));
         assert_eq!(v.nas.as_deref(), Some("NAS connected"));
         assert_eq!(v.space.unwrap().text, "1.1 TiB used of 8 TiB");
-        assert_eq!(v.cache.unwrap().text, "Cache on C:, 1 TiB: 88% filled");
+        assert_eq!(
+            v.cache.unwrap(),
+            Bar { fraction: Some(900.0 / 1024.0), text: "Cache on C:, 1 TiB: 88% filled".into() }
+        );
         assert_eq!(v.reads.as_deref(), Some("96% of reads came from the SSD in the last minute"));
         assert_eq!(v.writes.as_deref(), Some("Not yet on the NAS: 1.2 GiB, being sent at 310 MiB/s"));
         assert!(v.notes.is_empty(), "{:?}", v.notes);
@@ -308,6 +312,20 @@ mod tests {
         assert_eq!(v.nas, None);
         assert_eq!(v.reads, None);
         assert!(v.notes[0].contains("has not reported"));
+    }
+
+    #[test]
+    fn a_drive_on_an_older_nasdisk_shows_no_cache_fill() {
+        // Before an upgrade's restart, the running nasdisk writes no
+        // cache_filled_bytes: the size comes from the settings, and the
+        // card says nothing about how full the cache is.
+        let mut d = serving(100);
+        let st = d.status.as_mut().unwrap();
+        st.cache_filled = None;
+        st.cache_size = None;
+        d.settings = Some(Settings { cache_size_bytes: Some(1 << 40), ..Settings::default() });
+        let v = drive_view(&d, 101);
+        assert_eq!(v.cache, Some(Bar { fraction: None, text: "Cache on C:, 1 TiB".into() }));
     }
 
     #[test]

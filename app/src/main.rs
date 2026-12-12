@@ -64,6 +64,7 @@ fn main() {
             .with_app_id("nasdisk")
             .with_inner_size([900.0, 720.0])
             .with_min_inner_size([640.0, 480.0]),
+        wgpu_options: light_graphics(),
         ..Default::default()
     };
     let result = eframe::run_native(
@@ -86,6 +87,25 @@ fn main() {
             fail(&text);
         }
         std::process::exit(1);
+    }
+}
+
+/// The graphics settings of a window with little to draw: small blocks of
+/// graphics memory (wgpu's default reserves blocks of 64 to 256 MiB, made
+/// for games) and one frame queued at a time.
+fn light_graphics() -> eframe::egui_wgpu::WgpuConfiguration {
+    use eframe::egui_wgpu::{SurfaceConfig, WgpuConfiguration, WgpuSetup, WgpuSetupCreateNew};
+    use eframe::wgpu;
+    let mut setup = WgpuSetupCreateNew::without_display_handle();
+    let usual = setup.device_descriptor.clone();
+    setup.device_descriptor = Arc::new(move |adapter| wgpu::DeviceDescriptor {
+        memory_hints: wgpu::MemoryHints::MemoryUsage,
+        ..usual(adapter)
+    });
+    WgpuConfiguration {
+        surface: SurfaceConfig::LOW_LATENCY,
+        wgpu_setup: WgpuSetup::CreateNew(setup),
+        ..Default::default()
     }
 }
 
