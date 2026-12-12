@@ -138,7 +138,9 @@ each response to the initiator on its own, not the ready ones together),
 tcp_idle_ping_us (0: never; 50 to 1000000: ping the initiator once a
 pause between commands lasts that many microseconds, and log the times),
 tcp_send_gap_us (0; up to 10000: leave that long between sends),
-tcp_in_order (no: send responses in the order their commands were run),
+tcp_send_chunk (256K; 4K to 64M: the most one send call carries, in
+whole PDUs), tcp_in_order (no: send responses in the order their
+commands were run),
 timer_resolution (0: Windows' own; 1 to 15 milliseconds to ask for while
 serving) and priority (normal, above_normal or high).
 

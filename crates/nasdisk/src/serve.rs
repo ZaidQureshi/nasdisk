@@ -418,6 +418,7 @@ impl Served {
                 tc.coalesce = (cfg.tcp_coalesce_us > 0).then(|| Duration::from_micros(cfg.tcp_coalesce_us.into()));
                 tc.send_gap = (cfg.tcp_send_gap_us > 0).then(|| Duration::from_micros(cfg.tcp_send_gap_us.into()));
                 tc.in_order = cfg.tcp_in_order;
+                tc.send_chunk = cfg.tcp_send_chunk;
                 let target = Target::new(tc, Arc::new(EngineDevice(engine.clone())));
                 let listener = bind(cfg.listen)?;
                 info!(

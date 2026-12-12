@@ -174,6 +174,8 @@ pub struct Config {
     pub tcp_coalesce_us: u32,
     /// Leave at least this many microseconds between sends; 0: no gap.
     pub tcp_send_gap_us: u32,
+    /// The most one send call to the initiator carries (whole PDUs).
+    pub tcp_send_chunk: usize,
     /// Send responses in the order their commands were run.
     pub tcp_in_order: bool,
     /// The timer resolution to ask Windows for while serving, in
@@ -239,6 +241,7 @@ impl Config {
         let mut tcp_idle_ping_us = 0u32;
         let mut tcp_coalesce_us = if cfg!(windows) { DEFAULT_COALESCE_US } else { 0 };
         let mut tcp_send_gap_us = 0u32;
+        let mut tcp_send_chunk = 256usize << 10;
         let mut tcp_in_order = false;
         let mut timer_resolution = 0u32;
         let mut priority = Priority::Normal;
@@ -349,6 +352,13 @@ impl Config {
                     }
                 }
                 "tcp_in_order" => tcp_in_order = yes_no(k, v).map_err(at)?,
+                "tcp_send_chunk" => {
+                    let b = parse_size(v).map_err(at)?;
+                    if !(4 << 10..=64 << 20).contains(&b) {
+                        return Err(at("tcp_send_chunk must be 4K to 64M".into()));
+                    }
+                    tcp_send_chunk = b as usize;
+                }
                 "tcp_idle_ping_us" => {
                     tcp_idle_ping_us = number(k, v).map_err(at)?;
                     if tcp_idle_ping_us != 0 && !(50..=1_000_000).contains(&tcp_idle_ping_us) {
@@ -464,6 +474,7 @@ impl Config {
             tcp_idle_ping_us,
             tcp_coalesce_us,
             tcp_send_gap_us,
+            tcp_send_chunk,
             tcp_in_order,
             timer_resolution,
             priority,
@@ -605,7 +616,9 @@ mod tests {
         assert_eq!((c.tcp_coalesce_us, c.tcp_send_gap_us), (coalesce, 0));
         assert_eq!((c.tcp_send_buffer, c.timer_resolution, c.priority), (buffer, 0, Priority::Normal));
         let c = parse(&format!("{base}tcp_coalesce_us = 0\ntcp_send_buffer = auto")).unwrap();
-        assert_eq!((c.tcp_coalesce_us, c.tcp_send_buffer), (0, None));
+        assert_eq!((c.tcp_coalesce_us, c.tcp_send_buffer, c.tcp_send_chunk), (0, None, 256 << 10));
+        assert_eq!(parse(&format!("{base}tcp_send_chunk = 1M")).unwrap().tcp_send_chunk, 1 << 20);
+        assert!(parse(&format!("{base}tcp_send_chunk = 1K")).unwrap_err().contains("4K"));
         let c = parse(&format!(
             "{base}tcp_quick_ack = yes\ntcp_send_buffer = 8M\ntimer_resolution = 1\npriority = above_normal\ntcp_send_each = yes\ntcp_idle_ping_us = 1000\ntcp_coalesce_us = 100\ntcp_send_gap_us = 25\ntcp_in_order = yes"
         ))

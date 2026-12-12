@@ -343,7 +343,7 @@ pub fn run(stream: TcpStream, target: Arc<Target>) -> io::Result<()> {
     let flow = Arc::new(Mutex::new(Flow::default()));
     let (tx, rx) = mpsc::channel::<Out>();
     let writer = Writer {
-        w: SendQueue::new(stream.try_clone()?),
+        w: SendQueue::new(stream.try_clone()?, target.config.send_chunk),
         stat_sn: login.stat_sn,
         seq: seq.clone(),
         mrdsl: login.params.initiator_mrdsl as usize,

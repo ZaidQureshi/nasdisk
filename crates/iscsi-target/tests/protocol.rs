@@ -269,10 +269,15 @@ fn wire_since(
 }
 
 fn start_target_on(dev: Arc<dyn BlockDevice>) -> SocketAddr {
+    start_target_on_with(dev, |_| {})
+}
+
+fn start_target_on_with(dev: Arc<dyn BlockDevice>, setup: impl FnOnce(&mut TargetConfig)) -> SocketAddr {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let addr = listener.local_addr().unwrap();
     let mut cfg = TargetConfig::new(IQN, "TESTSERIAL0001");
     cfg.workers = 8;
+    setup(&mut cfg);
     let target = Target::new(cfg, dev);
     std::thread::spawn(move || iscsi_target::serve(listener, target));
     addr
@@ -586,13 +591,25 @@ fn write_with_immediate_data_then_read_back() {
 #[test]
 fn large_reads_in_flight_together_arrive_whole_in_data_in_pdus() {
     // Reads this large go out from the buffers the disk filled (no copy);
-    // the PDUs must still follow the initiator's limits and sequence rules.
+    // the PDUs must still follow the initiator's limits and sequence rules,
+    // also when each send call may carry only one PDU.
+    for chunk in [None, Some(10_000)] {
+        large_reads_arrive_whole(chunk);
+    }
+}
+
+fn large_reads_arrive_whole(chunk: Option<usize>) {
     const MRDSL: usize = 8192;
     const BURST: usize = 32768;
-    const BLOCKS: usize = 512; // 256 KiB per read
-                               // No repeats: every piece of the disk differs from every other.
+    // 256 KiB per read.
+    const BLOCKS: usize = 512;
+    // No repeats: every piece of the disk differs from every other.
     let disk: Vec<u8> = (0..8u64 << 20).map(|i| (i.wrapping_mul(0x9e37_79b9_7f4a_7c15) >> 56) as u8).collect();
-    let addr = start_target_on(Arc::new(MemDisk(Mutex::new(disk.clone()))));
+    let addr = start_target_on_with(Arc::new(MemDisk(Mutex::new(disk.clone()))), |c| {
+        if let Some(n) = chunk {
+            c.send_chunk = n;
+        }
+    });
     let mut ini = Initiator::login(
         addr,
         &[("MaxRecvDataSegmentLength", &MRDSL.to_string()), ("MaxBurstLength", &BURST.to_string())],

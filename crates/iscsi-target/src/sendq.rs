@@ -1,7 +1,8 @@
-//! The writer's send queue. PDUs are queued and then go out in one vectored
-//! send call. Headers, small data segments and padding are copied into one
-//! buffer; large data segments are sent straight from the buffers they were
-//! read into, which saves copying every byte of a large read once more.
+//! The writer's send queue. PDUs are queued and then go out in vectored
+//! send calls of whole PDUs, up to a size per call. Headers, small data
+//! segments and padding are copied into one buffer; large data segments are
+//! sent straight from the buffers they were read into, which saves copying
+//! every byte of a large read once more.
 
 use crate::pdu::{self, Bhs};
 use aligned_buf::AlignedBuf;
@@ -23,6 +24,11 @@ pub(crate) struct SendQueue<W> {
     bufs: Vec<AlignedBuf>,
     /// Bytes queued from `bufs`.
     kept_len: usize,
+    /// Where each queued PDU ends, counted in bytes from the start of the
+    /// queue.
+    ends: Vec<usize>,
+    /// The most a send call carries (whole PDUs; a longer one goes alone).
+    max_send: usize,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -38,7 +44,7 @@ enum Part {
 pub(crate) struct Kept(usize);
 
 impl<W: Write> SendQueue<W> {
-    pub(crate) fn new(out: W) -> Self {
+    pub(crate) fn new(out: W, max_send: usize) -> Self {
         SendQueue {
             out,
             bytes: Vec::with_capacity(64 * 1024),
@@ -46,6 +52,8 @@ impl<W: Write> SendQueue<W> {
             run: 0,
             bufs: Vec::new(),
             kept_len: 0,
+            ends: Vec::new(),
+            max_send: max_send.max(1),
         }
     }
 
@@ -59,6 +67,7 @@ impl<W: Write> SendQueue<W> {
         self.bytes.extend_from_slice(&bhs.0);
         self.bytes.extend_from_slice(data);
         self.pad(data.len());
+        self.ends.push(self.len());
     }
 
     /// Keeps a data buffer until the next send, so that PDUs can send
@@ -79,6 +88,7 @@ impl<W: Write> SendQueue<W> {
             self.kept_len += end - start;
         }
         self.pad(end - start);
+        self.ends.push(self.len());
     }
 
     fn pad(&mut self, len: usize) {
@@ -104,31 +114,65 @@ impl<W: Write> SendQueue<W> {
         self.bytes.len() + self.kept_len
     }
 
-    /// Sends everything queued in one vectored call (more if the socket
-    /// takes it in pieces), then hands the kept buffers to `done`, also
-    /// when the send failed.
+    /// Sends everything queued: one vectored call per run of whole PDUs of
+    /// up to `max_send` bytes (more calls if the socket takes one in
+    /// pieces). Then hands the kept buffers to `done`, also when a send
+    /// failed.
     pub(crate) fn send(&mut self, mut done: impl FnMut(AlignedBuf)) -> io::Result<()> {
         self.end_run();
         let r = {
-            let mut slices: Vec<IoSlice<'_>> = self
+            let pieces: Vec<&[u8]> = self
                 .parts
                 .iter()
                 .map(|p| match *p {
-                    Part::Bytes(start, end) => IoSlice::new(&self.bytes[start..end]),
-                    Part::Data { buf, start, end } => IoSlice::new(&self.bufs[buf][start..end]),
+                    Part::Bytes(start, end) => &self.bytes[start..end],
+                    Part::Data { buf, start, end } => &self.bufs[buf][start..end],
                 })
                 .collect();
-            pdu::write_all_vectored(&mut self.out, &mut slices)
+            send_chunks(&mut self.out, &pieces, &self.ends, self.max_send)
         };
         self.bytes.clear();
         self.parts.clear();
         self.run = 0;
         self.kept_len = 0;
+        self.ends.clear();
         for b in self.bufs.drain(..) {
             done(b);
         }
         r
     }
+}
+
+/// Writes `pieces`, whose PDUs end at the offsets `ends`, in calls of whole
+/// PDUs of up to `max` bytes (a longer PDU goes alone).
+fn send_chunks<W: Write>(out: &mut W, pieces: &[&[u8]], ends: &[usize], max: usize) -> io::Result<()> {
+    let (mut piece, mut at) = (0usize, 0usize); // the next byte to send
+    let (mut sent, mut next) = (0usize, 0usize); // bytes sent; index into ends
+    while next < ends.len() {
+        let mut end = ends[next];
+        next += 1;
+        while next < ends.len() && ends[next] - sent <= max {
+            end = ends[next];
+            next += 1;
+        }
+        let mut need = end - sent;
+        let mut call = Vec::new();
+        while need > 0 {
+            let p = &pieces[piece][at..];
+            let n = p.len().min(need);
+            call.push(IoSlice::new(&p[..n]));
+            need -= n;
+            if n == p.len() {
+                piece += 1;
+                at = 0;
+            } else {
+                at += n;
+            }
+        }
+        pdu::write_all_vectored(out, &mut call)?;
+        sent = end;
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -178,7 +222,7 @@ mod tests {
 
     #[test]
     fn small_pdus_go_out_in_one_piece() {
-        let mut q = SendQueue::new(Calls::default());
+        let mut q = SendQueue::new(Calls::default(), usize::MAX);
         q.pdu(&header(5, 1), &[9; 5]);
         q.pdu(&header(0, 2), &[]);
         assert!(!q.is_empty());
@@ -195,7 +239,7 @@ mod tests {
 
     #[test]
     fn kept_buffers_are_sent_without_copies_and_handed_back() {
-        let mut q = SendQueue::new(Calls::default());
+        let mut q = SendQueue::new(Calls::default(), usize::MAX);
         let mut buf = AlignedBuf::zeroed(3 * DIRECT_MIN);
         for (i, b) in buf.iter_mut().enumerate() {
             *b = i as u8;
@@ -236,7 +280,7 @@ mod tests {
 
     #[test]
     fn partial_writes_resume_where_they_stopped() {
-        let mut q = SendQueue::new(Calls { max: 1000, ..Calls::default() });
+        let mut q = SendQueue::new(Calls { max: 1000, ..Calls::default() }, usize::MAX);
         let buf = AlignedBuf::zeroed(DIRECT_MIN);
         let copy = buf.to_vec();
         let k = q.keep(buf);
@@ -254,6 +298,42 @@ mod tests {
     }
 
     #[test]
+    fn each_call_carries_whole_pdus_up_to_the_limit() {
+        // PDUs of 48 + 52 = 100 bytes, a kept one of 48 + 3 * DIRECT_MIN,
+        // and two more small ones; at most 250 bytes per call.
+        let mut q = SendQueue::new(Calls::default(), 250);
+        for tag in 1..=3 {
+            q.pdu(&header(52, tag), &[tag; 52]);
+        }
+        let buf = AlignedBuf::zeroed(3 * DIRECT_MIN);
+        let copy = buf.to_vec();
+        let k = q.keep(buf);
+        q.pdu_kept(&header(3 * DIRECT_MIN, 4), k, 0, 3 * DIRECT_MIN);
+        q.pdu(&header(52, 5), &[5; 52]);
+        q.pdu(&header(52, 6), &[6; 52]);
+        let mut back = 0;
+        q.send(|_| back += 1).unwrap();
+        assert_eq!(back, 1);
+        let calls: Vec<usize> = q.out.calls.iter().map(|c| c.iter().map(Vec::len).sum()).collect();
+        // Two PDUs, one, the long one alone, then the last two.
+        assert_eq!(calls, [200, 100, 48 + 3 * DIRECT_MIN, 200]);
+        let mut want = Vec::new();
+        for tag in 1..=3u8 {
+            want.extend_from_slice(&header(52, tag).0);
+            want.extend_from_slice(&[tag; 52]);
+        }
+        want.extend_from_slice(&header(3 * DIRECT_MIN, 4).0);
+        want.extend_from_slice(&copy);
+        for tag in 5..=6u8 {
+            want.extend_from_slice(&header(52, tag).0);
+            want.extend_from_slice(&[tag; 52]);
+        }
+        assert_eq!(sent(&q), want);
+        // The data still comes straight from the kept buffer.
+        assert!(q.out.calls[2].iter().any(|s| s.len() == 3 * DIRECT_MIN));
+    }
+
+    #[test]
     fn a_failed_send_still_hands_back_the_buffers() {
         struct Broken;
         impl Write for Broken {
@@ -264,7 +344,7 @@ mod tests {
                 Ok(())
             }
         }
-        let mut q = SendQueue::new(Broken);
+        let mut q = SendQueue::new(Broken, usize::MAX);
         let k = q.keep(AlignedBuf::zeroed(DIRECT_MIN));
         q.pdu_kept(&header(DIRECT_MIN, 1), k, 0, DIRECT_MIN);
         let mut n = 0;

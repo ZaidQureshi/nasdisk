@@ -3,9 +3,9 @@
     Measures a nasdisk drive's cached reads under each of the speed-test
     switches (tcp_quick_ack, tcp_send_buffer, tcp_send_each,
     tcp_idle_ping_us, tcp_coalesce_us, tcp_send_gap_us, tcp_in_order,
-    priority, timer_resolution, workers): a test build of nasdisk serves
-    the drive with one set of switches at a time while DiskSpd reads a
-    file on the drive that the cache holds.
+    tcp_send_chunk, priority, timer_resolution, workers): a test build of
+    nasdisk serves the drive with one set of switches at a time while
+    DiskSpd reads a file on the drive that the cache holds.
 
 .DESCRIPTION
     Must run elevated. Written for Windows PowerShell 5.1. The drive is only
@@ -121,6 +121,9 @@ $AllVariants = [ordered]@{
     coalesce50  = [ordered]@{ tcp_send_buffer = '8M'; tcp_coalesce_us = '50' }
     coalesce200 = [ordered]@{ tcp_send_buffer = '8M'; tcp_coalesce_us = '200' }
     no_coalesce = [ordered]@{ tcp_coalesce_us = '0' }
+    chunk64k    = [ordered]@{ tcp_send_chunk = '64K' }
+    chunk1m     = [ordered]@{ tcp_send_chunk = '1M' }
+    chunk16m    = [ordered]@{ tcp_send_chunk = '16M' }
 }
 # The tests each variant runs: reads only.
 $Tests = @(

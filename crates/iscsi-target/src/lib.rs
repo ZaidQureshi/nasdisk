@@ -69,6 +69,11 @@ pub struct TargetConfig {
     pub quick_ack: bool,
     /// The sockets' send buffer size; `None` leaves it to the system.
     pub send_buffer: Option<usize>,
+    /// The most a send call carries: whole PDUs up to this many bytes (a
+    /// longer PDU goes alone). Windows' initiator slows down a lot when one
+    /// send call hands it megabytes of large reads; 256 KiB is about what
+    /// a 256 KiB buffered writer sends at a time.
+    pub send_chunk: usize,
     /// Send each response on its own, with one send call apiece, instead
     /// of sending the responses that are ready together.
     pub send_each: bool,
@@ -109,6 +114,7 @@ impl TargetConfig {
             allowed_peer_services: Vec::new(),
             quick_ack: false,
             send_buffer: None,
+            send_chunk: 256 * 1024,
             send_each: false,
             idle_ping: None,
             coalesce: None,
