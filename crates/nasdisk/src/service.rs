@@ -470,7 +470,7 @@ fn start_service(cfg: &Config, wait: Duration) -> Result<(), String> {
                 said = now;
             }
             if m.get("state").map(String::as_str) == Some("serving")
-                && m.get("drive").is_some_and(|d| d.starts_with("logged in, disk"))
+                && m.get("drive").is_some_and(|d| crate::drive::is_ready(d))
             {
                 println!("{name} is serving the drive.");
                 return Ok(());

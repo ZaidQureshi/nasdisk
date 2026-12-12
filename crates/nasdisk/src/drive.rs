@@ -63,16 +63,7 @@ impl Drive {
     }
 
     pub(crate) fn describe(&self) -> String {
-        let conns = match self.connections {
-            1 => String::new(),
-            n => format!(" ({} of {n} connections)", self.have),
-        };
-        match (self.session, self.disk) {
-            (Some(_), Some(d)) => format!("logged in{conns}, disk {d}"),
-            (Some(_), None) => format!("logged in{conns}, waiting for its disk"),
-            (None, _) if !self.last_error.is_empty() => format!("not logged in ({})", self.last_error),
-            (None, _) => "not logged in".into(),
-        }
+        describe(self.session.is_some(), self.disk, &self.last_error, self.have, self.connections)
     }
 
     /// Our target's sessions (any state; one that is reconnecting is
@@ -434,9 +425,47 @@ impl NasLoginState {
     }
 }
 
+/// The drive's state for the status file: "logged in, disk 5", followed
+/// by ", 2 of 4 connections" when the session should have several;
+/// "logged in, waiting for its disk"; "not logged in (why)". Scripts and
+/// [`is_ready`] look for the "logged in, disk " at its start.
+fn describe(logged_in: bool, disk: Option<u32>, last_error: &str, have: u32, connections: u32) -> String {
+    let conns = match connections {
+        1 => String::new(),
+        n => format!(", {have} of {n} connections"),
+    };
+    match (logged_in, disk) {
+        (true, Some(d)) => format!("logged in, disk {d}{conns}"),
+        (true, None) => format!("logged in, waiting for its disk{conns}"),
+        (false, _) if !last_error.is_empty() => format!("not logged in ({last_error})"),
+        (false, _) => "not logged in".into(),
+    }
+}
+
+/// Whether a drive state from [`Drive::describe`] says the drive is
+/// logged in and has its disk.
+pub(crate) fn is_ready(drive: &str) -> bool {
+    drive.starts_with("logged in, disk ")
+}
+
 #[cfg(test)]
 mod tests {
-    use super::parse_veto;
+    use super::{describe, is_ready, parse_veto};
+
+    #[test]
+    fn drive_states_and_readiness() {
+        let ready = describe(true, Some(4), "", 0, 1);
+        assert_eq!(ready, "logged in, disk 4");
+        assert!(is_ready(&ready));
+        let several = describe(true, Some(4), "", 2, 2);
+        assert_eq!(several, "logged in, disk 4, 2 of 2 connections");
+        assert!(is_ready(&several), "more connections must not hide that the drive is ready");
+        let waiting = describe(true, None, "", 1, 2);
+        assert_eq!(waiting, "logged in, waiting for its disk, 1 of 2 connections");
+        assert!(!is_ready(&waiting));
+        assert_eq!(describe(false, None, "refused", 0, 2), "not logged in (refused)");
+        assert!(!is_ready(&describe(false, None, "", 0, 1)));
+    }
 
     #[test]
     fn veto_events() {
