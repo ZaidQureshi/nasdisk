@@ -6,11 +6,12 @@ settings, and walks through adding a drive in five steps (the NAS, the
 volume, where the cache goes and how big, the drive letter or folder, and a
 review before anything changes).
 
-**Work in progress.** Today the app lists drives, mounts, unmounts and shows
-a drive's settings. Setting up a drive, resizing its cache, growing it and
-removing it come with the next step, `nasdisk admin`; until then the app
-says so, and [docs/install.md](../docs/install.md) has the commands. Try
-every screen with `--demo`, which shows made-up drives and changes nothing.
+**Work in progress.** Today the app lists drives, mounts, unmounts, shows a
+drive's settings, and finds the volumes a NAS offers (Add a drive's first
+two steps). Setting up a drive, resizing its cache, growing it and
+removing it come next; until then the app says so, and
+[docs/install.md](../docs/install.md) has the commands. Try every screen
+with `--demo`, which shows made-up drives and changes nothing.
 
 ```
 cargo run --release -- --demo
@@ -19,8 +20,9 @@ cargo run --release -- --demo
 ## How it works
 
 The app never has administrator rights. It reads through nasdisk commands
-that need none (`nasdisk drives --json`, `nasdisk local-disks --json`) and
-the status file each drive's service rewrites every second. Each change
+that need none (`nasdisk drives --json`, `nasdisk local-disks --json`,
+`nasdisk nas-find --json`, which gets the CHAP secret on its standard
+input) and the status file each drive's service rewrites every second. Each change
 runs nasdisk once with administrator rights, which the system asks for:
 User Account Control on Windows, polkit (`pkexec`) on Linux, the password
 dialog on macOS.
@@ -58,4 +60,5 @@ them before committing. On Linux the tests need a Vulkan driver, which
 `mesa-vulkan-drivers` provides on the CPU.
 
 With `NASDISK_BIN` naming a built nasdisk, one test also checks that the
-app reads what the real `nasdisk drives` and `nasdisk local-disks` print.
+app reads what the real `nasdisk drives`, `nasdisk local-disks` and
+`nasdisk nas-find` print (against `nasdisk ram-target` as the NAS).

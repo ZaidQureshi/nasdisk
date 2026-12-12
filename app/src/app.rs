@@ -253,9 +253,17 @@ impl App {
                     let w = &mut self.wizard;
                     w.finding = false;
                     match r {
-                        Ok(v) => {
+                        Ok(mut v) => {
+                            // Volumes a drive here already uses.
+                            for x in v.iter_mut().filter(|x| !x.serial.is_empty()) {
+                                x.in_use_by = self
+                                    .drives
+                                    .iter()
+                                    .find(|d| d.nas_serial().is_some_and(|s| s.eq_ignore_ascii_case(&x.serial)))
+                                    .map(|d| d.name.clone());
+                            }
                             w.error = None;
-                            w.volume = v.iter().position(|x| x.contents == Contents::Blank);
+                            w.volume = v.iter().position(|x| x.usable() && x.contents == Contents::Blank);
                             w.volumes = Some(Ok(v));
                             w.step = 1;
                         }
@@ -672,23 +680,28 @@ impl App {
             ui.label("The NAS offers no volumes to this computer. Make one on the NAS (a zvol shared over iSCSI).");
         }
         for (i, v) in volumes.iter().enumerate() {
-            let what = match &v.contents {
-                Contents::Blank => "blank".to_string(),
-                Contents::Nasdisk(label) => format!("already a nasdisk drive (\"{label}\")"),
-                Contents::Other => "holds other data, which would be erased".to_string(),
+            let what = match (&v.in_use_by, &v.contents) {
+                (Some(d), _) => format!("used by the drive {d} on this computer"),
+                (None, Contents::Blank) => "blank".to_string(),
+                (None, Contents::Nasdisk(label)) if label.is_empty() => "already a nasdisk drive".to_string(),
+                (None, Contents::Nasdisk(label)) => format!("already a nasdisk drive (\"{label}\")"),
+                (None, Contents::Other(x)) => format!("holds other data ({x}), which would be erased"),
+                (None, Contents::Unknown(why)) => format!("cannot be used: {why}"),
             };
-            let text = format!("{}: {}, {what}", v.short_name(), view::size(v.size));
-            if ui.radio(w.volume == Some(i), text).clicked() {
+            let size = if v.size > 0 { format!("{}, ", view::size(v.size)) } else { String::new() };
+            let text = format!("{}: {size}{what}", v.short_name());
+            if ui.add_enabled(v.usable(), egui::RadioButton::new(w.volume == Some(i), text)).clicked() {
                 w.volume = Some(i);
                 w.erase_ok = false;
             }
         }
-        let chosen = w.volume.and_then(|i| volumes.get(i));
-        if chosen.is_some_and(|v| v.contents == Contents::Other) {
+        let chosen = w.volume.and_then(|i| volumes.get(i)).filter(|v| v.usable());
+        let erases = chosen.is_some_and(|v| matches!(v.contents, Contents::Other(_)));
+        if erases {
             ui.add_space(4.0);
             ui.checkbox(&mut w.erase_ok, RichText::new("Erase everything on this volume").color(theme::danger(theme)));
         }
-        let ok = chosen.is_some_and(|v| v.contents != Contents::Other || w.erase_ok);
+        let ok = chosen.is_some() && (!erases || w.erase_ok);
         match next_back(ui, theme, ok, true) {
             Some(true) => {
                 if let Some(v) = chosen {

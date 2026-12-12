@@ -126,7 +126,9 @@ fn add_a_drive_in_five_steps() {
     h.run();
 
     assert!(has(&h, "Which volume?"));
-    assert!(has(&h, "games: 8 TiB, already a nasdisk drive"));
+    // The volume the games drive uses cannot be picked again.
+    assert!(has(&h, "games: 8 TiB, used by the drive games on this computer"));
+    assert!(h.get_by_label_contains("games: 8 TiB").accesskit_node().is_disabled());
     // A volume that holds other data needs the erase box ticked.
     h.get_by_label_contains("backup: 2 TiB").click();
     h.run();

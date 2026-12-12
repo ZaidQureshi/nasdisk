@@ -224,6 +224,7 @@ extern "system" {
     ) -> u32;
     fn LogoutIScsiTarget(session: *const IscsiUniqueId) -> u32;
     fn ReportIScsiPersistentLoginsW(count: *mut u32, logins: *mut c_void, buffer_size: *mut u32) -> u32;
+    fn GetIScsiInitiatorNodeNameW(name: *mut u16) -> u32;
 }
 
 const ISCSI_ANY_INITIATOR_PORT: u32 = u32::MAX;
@@ -1188,6 +1189,19 @@ fn portal(address: &str, port: u16) -> io::Result<TargetPortal> {
     }
     p.address[..a.len()].copy_from_slice(&a);
     Ok(p)
+}
+
+/// The Windows initiator's iSCSI name (the iSCSI Initiator's Configuration
+/// tab shows it), which a NAS target may be set to admit.
+pub fn initiator_node_name() -> io::Result<String> {
+    // MAX_ISCSI_NAME_LEN (223) characters and a NUL.
+    let mut name = [0u16; 224];
+    // SAFETY: the buffer holds MAX_ISCSI_NAME_LEN + 1 characters, as the
+    // call needs.
+    match unsafe { GetIScsiInitiatorNodeNameW(name.as_mut_ptr()) } {
+        0 => Ok(String::from_utf16_lossy(&name[..name.iter().position(|&c| c == 0).unwrap_or(name.len())])),
+        e => Err(iscsi_error("GetIScsiInitiatorNodeNameW", e)),
+    }
 }
 
 /// Tells the initiator about a target at one portal (not persistently),

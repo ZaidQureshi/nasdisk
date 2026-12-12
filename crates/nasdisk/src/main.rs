@@ -25,6 +25,7 @@ mod lock;
 mod nas;
 #[cfg_attr(windows, allow(dead_code))]
 mod nas_iscsi;
+mod nasfind;
 #[cfg(target_os = "linux")]
 mod nbd;
 #[cfg(unix)]
@@ -75,6 +76,10 @@ Commands:
   local-disks    List the file systems on this computer's own disks where a
                  cache could go, with their free space and whether each is
                  on an SSD (needs no admin rights)
+  nas-find       List the volumes a NAS offers over iSCSI: each target's
+                 size, serial number and whether it is blank, a nasdisk
+                 volume or holds other data (only reads; needs no admin
+                 rights)
   cache-create   Create the cache file and initialize it
   cache-info     Show the cache's state
   cache-discard  Empty the cache, dropping writes its write log has not yet
@@ -96,7 +101,7 @@ Commands:
   read-tree      Time reading every file under a folder with several
                  threads, as a game loads its files (only reads)
 
-All commands but drives, local-disks, list-disks, ram-target,
+All commands but drives, local-disks, nas-find, list-disks, ram-target,
 probe-flush, bench-read and read-tree need --config FILE (or -c FILE), the
 configuration file. Example:
 
@@ -150,8 +155,16 @@ service start options:
   --wait SECONDS        How long to wait for the drive (default 180;
                         Windows)
 
-status, drives and local-disks options:
+status, drives, local-disks and nas-find options:
   --json                Print JSON, for programs such as the nasdisk app
+
+nas-find options:
+  --portal ADDRESS[:PORT]  The NAS's iSCSI portal (port 3260 by default)
+  --chap-user USER      Log in with CHAP as USER; the secret is read from
+                        the first line of standard input
+  --initiator NAME      The iSCSI name to log in as (default: on Windows the
+                        Windows initiator's, else nas_initiator_name's
+                        default)
 
 cache-create options:
   --size SIZE           Cache size (default: cache_size)
@@ -248,6 +261,7 @@ fn main() -> ExitCode {
         Some("status") => status::status(&args[1..]),
         Some("drives") => drives::drives(&args[1..]),
         Some("local-disks") => localdisks::local_disks(&args[1..]),
+        Some("nas-find") => nasfind::nas_find(&args[1..]),
         #[cfg(windows)]
         Some("service") => service::command(&args[1..]),
         #[cfg(windows)]

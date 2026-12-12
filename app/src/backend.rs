@@ -8,9 +8,10 @@
 //! nasdisk once with administrator rights, which the system asks the person
 //! for (UAC on Windows, polkit on Linux, the password dialog on macOS).
 
-use crate::model::{DriveInfo, DriveList, LocalDisk, LocalDiskList, Status};
+use crate::model::{DriveInfo, DriveList, FoundVolume, LocalDisk, LocalDiskList, NasFind, Status};
+use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Stdio};
 use std::sync::Mutex;
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -32,17 +33,37 @@ pub enum Contents {
     Blank,
     /// A nasdisk drive already, with its label.
     Nasdisk(String),
-    /// Something else, which setting it up would erase.
-    Other,
+    /// Something else, which setting it up would erase: what it looks like
+    /// ("an NTFS file system").
+    Other(String),
+    /// nasdisk could not look at it: why.
+    Unknown(String),
 }
 
 /// A volume (an iSCSI target's disk) on the NAS.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct NasVolume {
     /// The iSCSI target's name.
     pub target: String,
     pub size: u64,
+    /// Its SCSI serial number: how nasdisk finds it again.
+    pub serial: String,
     pub contents: Contents,
+    /// The drive on this computer that already uses it.
+    pub in_use_by: Option<String>,
+}
+
+impl Default for Contents {
+    fn default() -> Contents {
+        Contents::Unknown(String::new())
+    }
+}
+
+impl NasVolume {
+    /// Whether a new drive can be made from it.
+    pub fn usable(&self) -> bool {
+        self.in_use_by.is_none() && !matches!(self.contents, Contents::Unknown(_))
+    }
 }
 
 impl NasVolume {
@@ -122,8 +143,13 @@ impl System {
     /// Runs nasdisk (without administrator rights) and returns what it
     /// printed.
     fn run(&self, args: &[&str]) -> Result<String, String> {
+        self.run_with_input(args, None)
+    }
+
+    /// Runs nasdisk with `input` on its standard input.
+    fn run_with_input(&self, args: &[&str], input: Option<&str>) -> Result<String, String> {
         let mut cmd = Command::new(&self.nasdisk);
-        cmd.args(args);
+        cmd.args(args).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
         #[cfg(windows)]
         {
             use std::os::windows::process::CommandExt;
@@ -131,7 +157,14 @@ impl System {
             const CREATE_NO_WINDOW: u32 = 0x0800_0000;
             cmd.creation_flags(CREATE_NO_WINDOW);
         }
-        let out = cmd.output().map_err(|e| format!("cannot run {}: {e}", self.nasdisk.display()))?;
+        let mut child = cmd.spawn().map_err(|e| format!("cannot run {}: {e}", self.nasdisk.display()))?;
+        if let Some(mut stdin) = child.stdin.take() {
+            if let Some(text) = input {
+                // A program that exits early closes the pipe: its error says why.
+                let _ = stdin.write_all(text.as_bytes());
+            }
+        }
+        let out = child.wait_with_output().map_err(|e| format!("cannot run {}: {e}", self.nasdisk.display()))?;
         if out.status.success() {
             Ok(String::from_utf8_lossy(&out.stdout).into_owned())
         } else {
@@ -177,6 +210,27 @@ pub fn find_nasdisk() -> PathBuf {
     }
 }
 
+/// `host:port`, an IPv6 address in brackets.
+fn portal(host: &str, port: u16) -> String {
+    let host = host.trim();
+    if host.contains(':') && !host.starts_with('[') {
+        format!("[{host}]:{port}")
+    } else {
+        format!("{host}:{port}")
+    }
+}
+
+fn volume_from(v: FoundVolume) -> NasVolume {
+    let contents = match (&v.error, &v.contents) {
+        (Some(e), _) => Contents::Unknown(e.clone()),
+        (None, Some(c)) if c.kind == "blank" => Contents::Blank,
+        (None, Some(c)) if c.kind == "nasdisk" => Contents::Nasdisk(c.label.clone()),
+        (None, Some(c)) => Contents::Other(if c.what.is_empty() { "data".into() } else { c.what.clone() }),
+        (None, None) => Contents::Unknown("nasdisk said nothing about it".into()),
+    };
+    NasVolume { target: v.target, size: v.size_bytes, serial: v.serial.unwrap_or_default(), contents, in_use_by: None }
+}
+
 impl Backend for System {
     fn drives(&self) -> Result<Vec<DriveInfo>, String> {
         let text = self.run(&["drives", "--json"])?;
@@ -208,8 +262,20 @@ impl Backend for System {
         Ok(format!("{} is unmounted", d.name))
     }
 
-    fn find_volumes(&self, _nas: &NasAddress) -> Result<Vec<NasVolume>, String> {
-        Err(NOT_YET.into())
+    fn find_volumes(&self, nas: &NasAddress) -> Result<Vec<NasVolume>, String> {
+        let portal = portal(&nas.host, nas.port);
+        let mut args = vec!["nas-find", "--json", "--portal", portal.as_str()];
+        // The secret goes on standard input, never on the command line.
+        let secret = if nas.chap_user.is_empty() {
+            None
+        } else {
+            args.extend(["--chap-user", nas.chap_user.as_str()]);
+            Some(format!("{}\n", nas.chap_secret))
+        };
+        let text = self.run_with_input(&args, secret.as_deref())?;
+        let found: NasFind =
+            serde_json::from_str(&text).map_err(|e| format!("cannot read what nasdisk nas-find printed: {e}"))?;
+        Ok(found.volumes.into_iter().map(volume_from).collect())
     }
 
     fn set_up(&self, _plan: &Plan) -> Result<String, String> {
@@ -293,6 +359,9 @@ impl Default for Demo {
     }
 }
 
+/// The demo's games drive's NAS volume.
+const GAMES_SERIAL: &str = "6589cfc000000e7c";
+
 fn demo_drives(now: u64, windows: bool) -> Vec<DriveInfo> {
     use crate::model::Volume;
     let (conf_dir, games_at, games_cache, scratch_cache) = if windows {
@@ -313,6 +382,7 @@ fn demo_drives(now: u64, windows: bool) -> Vec<DriveInfo> {
             nas: Some("up".into()),
             drive: Some("logged in, disk 5".into()),
             cache_path: Some(games_cache.into()),
+            nas_serial: Some(GAMES_SERIAL.into()),
             cache_size: Some(TIB),
             cache_filled: Some(TIB * 88 / 100),
             log_size: Some(32 * GIB),
@@ -442,9 +512,27 @@ impl Backend for Demo {
         }
         let iqn = |n: &str| format!("iqn.2005-10.org.freenas.ctl:{n}");
         Ok(vec![
-            NasVolume { target: iqn("media"), size: 4 * TIB, contents: Contents::Blank },
-            NasVolume { target: iqn("games"), size: 8 * TIB, contents: Contents::Nasdisk("Games".into()) },
-            NasVolume { target: iqn("backup"), size: 2 * TIB, contents: Contents::Other },
+            NasVolume {
+                target: iqn("media"),
+                size: 4 * TIB,
+                serial: "6589cfc000000a1b".into(),
+                contents: Contents::Blank,
+                in_use_by: None,
+            },
+            NasVolume {
+                target: iqn("games"),
+                size: 8 * TIB,
+                serial: GAMES_SERIAL.into(),
+                contents: Contents::Nasdisk("Games".into()),
+                in_use_by: None,
+            },
+            NasVolume {
+                target: iqn("backup"),
+                size: 2 * TIB,
+                serial: "6589cfc0000003f2".into(),
+                contents: Contents::Other("an NTFS file system".into()),
+                in_use_by: None,
+            },
         ])
     }
 
@@ -472,6 +560,7 @@ impl Backend for Demo {
                 state: "serving".into(),
                 nas: Some("up".into()),
                 cache_path: Some(cache_path),
+                nas_serial: Some(plan.volume.serial.clone()),
                 cache_size: Some(plan.cache_size),
                 cache_filled: Some(0),
                 log_size: Some(plan.write_log),
@@ -528,6 +617,31 @@ mod tests {
         for d in &disks {
             assert!(!d.root.is_empty() && d.size_bytes > 0, "{d:?}");
         }
+
+        // A NAS: nasdisk's RAM disk target, on a free port.
+        let port = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+        let listen = format!("127.0.0.1:{port}");
+        let mut nas = Command::new(system.program())
+            .args(["ram-target", "--listen", &listen, "--size", "64M", "-q"])
+            .spawn()
+            .unwrap();
+        let up = (0..100).any(|_| {
+            std::thread::sleep(std::time::Duration::from_millis(50));
+            std::net::TcpStream::connect(&listen).is_ok()
+        });
+        let found = system.find_volumes(&NasAddress { host: "127.0.0.1".into(), port, ..NasAddress::default() });
+        let _ = nas.kill();
+        let _ = nas.wait();
+        assert!(up, "the RAM disk target did not start");
+        let found = found.unwrap();
+        assert_eq!(found.len(), 1, "{found:?}");
+        assert_eq!(found[0].target, "iqn.2026-12.local.nasdisk:ramdisk");
+        assert_eq!(found[0].size, 64 << 20);
+        assert_eq!(found[0].serial, "NASDISKRAM0001");
+        assert_eq!(found[0].contents, Contents::Blank);
+        // Nothing listens there now.
+        let e = system.find_volumes(&NasAddress { host: "127.0.0.1".into(), port, ..NasAddress::default() });
+        assert!(e.unwrap_err().contains("cannot ask"));
     }
 
     #[test]
@@ -558,7 +672,7 @@ mod tests {
 
     #[test]
     fn volumes_have_short_names() {
-        let v = NasVolume { target: "iqn.2005-10.org.freenas.ctl:games".into(), size: 1, contents: Contents::Blank };
+        let v = NasVolume { target: "iqn.2005-10.org.freenas.ctl:games".into(), size: 1, ..NasVolume::default() };
         assert_eq!(v.short_name(), "games");
     }
 }

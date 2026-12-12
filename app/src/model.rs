@@ -35,6 +35,17 @@ pub struct DriveInfo {
     pub volumes: Vec<Volume>,
 }
 
+impl DriveInfo {
+    /// The NAS volume's serial number, from the configuration or, where
+    /// only administrators can read that, the status file.
+    pub fn nas_serial(&self) -> Option<&str> {
+        self.settings
+            .as_ref()
+            .and_then(|s| s.nas_serial.as_deref())
+            .or_else(|| self.status.as_ref().and_then(|s| s.nas_serial.as_deref()))
+    }
+}
+
 /// The configuration's settings, when it could be read.
 #[derive(Clone, Debug, Default, Deserialize, PartialEq)]
 #[serde(default)]
@@ -99,6 +110,9 @@ pub struct Status {
     /// /mnt/data`.
     pub drive: Option<String>,
     pub cache_path: Option<String>,
+    /// The NAS volume's serial number and target.
+    pub nas_serial: Option<String>,
+    pub nas_target: Option<String>,
     pub cache_size: Option<u64>,
     pub cache_filled: Option<u64>,
     /// The write log: its size, what it holds, and what the NAS still
@@ -129,6 +143,8 @@ impl Status {
             nas: text("nas"),
             drive: text("drive"),
             cache_path: text("cache_path"),
+            nas_serial: text("nas_serial"),
+            nas_target: text("nas_target"),
             cache_size: num("cache_size_bytes"),
             cache_filled: num("cache_filled_bytes"),
             log_size: num("log_size_bytes"),
@@ -271,4 +287,39 @@ mod tests {
         assert_eq!(l.disks[0].kind, "ssd");
         assert_eq!(l.disks[0].unsuitable, None);
     }
+}
+
+/// `nasdisk nas-find --json`.
+#[derive(Clone, Debug, Default, Deserialize)]
+#[serde(default)]
+pub struct NasFind {
+    pub portal: String,
+    /// The iSCSI name this computer logs in to the NAS as.
+    pub initiator: String,
+    pub volumes: Vec<FoundVolume>,
+}
+
+/// A target the NAS offers, and its LUN 0.
+#[derive(Clone, Debug, Default, Deserialize, PartialEq)]
+#[serde(default)]
+pub struct FoundVolume {
+    pub target: String,
+    pub size_bytes: u64,
+    pub serial: Option<String>,
+    pub thin: bool,
+    pub contents: Option<FoundContents>,
+    /// Why nasdisk could not look at it.
+    pub error: Option<String>,
+}
+
+/// What a volume holds.
+#[derive(Clone, Debug, Default, Deserialize, PartialEq)]
+#[serde(default)]
+pub struct FoundContents {
+    /// blank, nasdisk or other.
+    pub kind: String,
+    /// A nasdisk volume's label.
+    pub label: String,
+    /// What other data looks like: "an NTFS file system".
+    pub what: String,
 }
