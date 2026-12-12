@@ -57,6 +57,9 @@ const LINE_SHIFT: u32 = 18;
 const LINE: u64 = 1 << LINE_SHIFT;
 const BLOCK_SHIFT: u32 = 12;
 const MIB: u64 = 1 << 20;
+/// A cache flush this slow is logged: every write that waits for a flush
+/// (a COMMIT, a FUA write) waits that long.
+const SLOW_CACHE_FLUSH: Duration = Duration::from_secs(2);
 
 /// The virtual disk's logical block size: all I/O is a multiple of it.
 pub const LOGICAL_BLOCK: u64 = 512;
@@ -251,8 +254,10 @@ counters! {
     log_bytes,
     /// Write-back: FUA writes.
     log_fua,
-    /// Write-back: SSD flushes that made log records durable.
+    /// Write-back: SSD flushes that made log records durable, and the time
+    /// they took in nanoseconds.
     log_flushes,
+    log_flush_ns,
     /// Write-back: writes that waited for log space.
     log_waits,
     /// Write-back: writes whose record was on the SSD before an earlier
@@ -1574,8 +1579,19 @@ impl Engine {
             st.log.flushing = true;
             let covered = st.log.complete;
             drop(st);
+            let t = Instant::now();
             let r = self.ssd.flush();
+            let took = t.elapsed();
             self.st.log_flushes.fetch_add(1, Relaxed);
+            self.st.log_flush_ns.fetch_add(took.as_nanos() as u64, Relaxed);
+            if took >= SLOW_CACHE_FLUSH {
+                self.warn(|| {
+                    format!(
+                        "flushing the cache device took {:.1} s; writes that wait for a flush waited as long",
+                        took.as_secs_f64()
+                    )
+                });
+            }
             st = self.lock();
             st.log.flushing = false;
             match r {

@@ -5,6 +5,12 @@
 sets the publisher shown by Windows and helps SmartScreen reputation. It is not
 needed for the program to run.
 
+The Linux programs are not signed, and the macOS program is signed ad hoc
+(a Developer ID signature and notarization need the paid Apple Developer
+Program). Every release download,
+on every system, carries a GitHub build provenance attestation; see
+[releasing.md](releasing.md).
+
 ## Setup (once per machine)
 
 - Windows SDK `signtool.exe` 10.0.22621 or newer.

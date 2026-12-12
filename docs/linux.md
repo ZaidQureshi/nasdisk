@@ -16,7 +16,7 @@ client) is needed, and nothing listens on any network port.
 
 `nasdisk serve` runs the drive in a terminal until you stop it;
 `nasdisk service install` makes it a systemd service that serves the drive
-from boot and mounts it (step 5). The NAS volume format and the cache are
+from boot and mounts it (step 6). The NAS volume format and the cache are
 the same as on Windows.
 
 ## What you need
@@ -25,6 +25,7 @@ the same as on Windows.
   distributions build it; on some Ubuntu kernels it is in
   `linux-modules-extra-$(uname -r)`. nasdisk loads it when needed.
 - Root (attaching an NBD device needs `CAP_SYS_ADMIN`).
+- glibc 2.34 or newer for the release program (or build it yourself).
 - An SSD file system for the cache file (ext4, xfs or btrfs; nasdisk turns
   copy-on-write off for it on btrfs), or a spare partition.
 - A TrueNAS zvol shared over iSCSI, as in [install.md](install.md) step 1,
@@ -42,7 +43,23 @@ only this computer's nasdisk initiator name,
 Note the volume's serial number: TrueNAS shows it on the extent's page.
 Share each zvol with one computer only.
 
-## 2. Configure
+## 2. Install the program
+
+Download the release for your machine (`uname -m` prints `x86_64` or
+`aarch64`; the release calls the latter `arm64`) and put the program on
+the path:
+
+```
+curl -LO https://github.com/ZaidQureshi/nasdisk/releases/download/vX.Y.Z/nasdisk-vX.Y.Z-linux-arm64.tar.gz
+tar -xzf nasdisk-vX.Y.Z-linux-arm64.tar.gz
+sudo install -m 755 nasdisk-vX.Y.Z-linux-arm64/nasdisk /usr/local/bin/
+```
+
+The release program needs glibc 2.34 or newer (Ubuntu 22.04, Debian 12,
+Fedora 35, RHEL 9 or later). Or build it yourself: `cargo build --release`,
+then copy `target/release/nasdisk`.
+
+## 3. Configure
 
 `/etc/nasdisk/data.conf`, for example:
 
@@ -68,7 +85,7 @@ Put the NAS's CHAP secret (12 to 16 characters) alone in
 `cache_path` may also be a partition (`/dev/disk/by-partuuid/...`): the
 cache then takes all of it, and nobody can mount it while nasdisk uses it.
 
-## 3. Prepare the volume and the cache
+## 4. Prepare the volume and the cache
 
 ```
 sudo nasdisk cache-create -c /etc/nasdisk/data.conf
@@ -79,7 +96,7 @@ sudo nasdisk image-format -c /etc/nasdisk/data.conf --yes-destroy-data --label d
 file's space up front; for a partition it needs `--replace` to confirm
 that everything on it goes.
 
-## 4. Serve, format and mount
+## 5. Serve, format and mount
 
 ```
 sudo nasdisk serve -c /etc/nasdisk/data.conf
@@ -94,7 +111,7 @@ sudo mkfs.ext4 /dev/nbd0
 
 Then mount it as any disk: `sudo mount /dev/nbd0 /mnt/data`.
 
-## 5. Run it as a service
+## 6. Run it as a service
 
 Once the drive works, let systemd serve it from boot and mount it. Unmount
 it and stop the console serve first (`sudo nasdisk stop -c FILE`), then:
@@ -157,6 +174,18 @@ What the service does:
   it has room, and reads the cache cannot answer wait for the NAS. After
   `nas_fail_fast` seconds (default 120) they fail with an I/O error.
 - Do not put swap on the drive.
+
+## Uninstalling
+
+```
+sudo umount /mnt/data
+sudo nasdisk detach -c /etc/nasdisk/data.conf
+sudo nasdisk service uninstall -c /etc/nasdisk/data.conf
+```
+
+Then delete the cache file and `/usr/local/bin/nasdisk`. The data stays
+on the NAS volume; to use it again, set nasdisk up with the same volume
+and skip `image-format`.
 
 ## Testing on a Linux machine
 

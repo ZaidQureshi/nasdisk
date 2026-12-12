@@ -64,3 +64,30 @@ jobs:
         run: cargo build --release --locked -p nasdisk
       - name: Check the glibc it needs
         run: scripts/check-glibc.sh target/release/nasdisk 2.34
+
+  # The macOS program as release.yml builds it: one file for Apple silicon
+  # and Intel. The Intel half's tests run under Rosetta.
+  macos-release-build:
+    name: macOS release build (universal)
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - name: Rust toolchain
+        run: |
+          rustup toolchain install stable --profile minimal && rustup default stable
+          rustup target add aarch64-apple-darwin x86_64-apple-darwin
+      - name: Build
+        run: |
+          cargo build --release --locked -p nasdisk --target aarch64-apple-darwin --target x86_64-apple-darwin
+          lipo -create -output nasdisk target/aarch64-apple-darwin/release/nasdisk \
+            target/x86_64-apple-darwin/release/nasdisk
+          lipo -info nasdisk
+          codesign --force --sign - nasdisk
+          ./nasdisk --version
+      - name: Intel tests under Rosetta
+        run: |
+          arch -x86_64 /usr/bin/true 2> /dev/null || sudo softwareupdate --install-rosetta --agree-to-license
+          arch -x86_64 ./nasdisk --version
+          cargo test --release --locked -p nasdisk --target x86_64-apple-darwin
