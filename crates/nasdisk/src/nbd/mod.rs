@@ -180,10 +180,14 @@ impl Nbd {
             }
         };
         if took_back {
+            // Its queue keeps the settings below. Setting max_sectors_kb
+            // again would freeze the queue until the requests the old serve
+            // took with it are sent again, up to IO_TIMEOUT_MS from now.
             info!("took back /dev/nbd{index}, which an earlier serve left attached");
+        } else {
+            set_queue(index, "io_timeout", IO_TIMEOUT_MS);
+            set_queue(index, "max_sectors_kb", MAX_SECTORS_KB);
         }
-        set_queue(index, "io_timeout", IO_TIMEOUT_MS);
-        set_queue(index, "max_sectors_kb", MAX_SECTORS_KB);
         Ok(Nbd { index, backend, server: Some(server), released: false })
     }
 
