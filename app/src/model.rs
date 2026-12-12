@@ -21,6 +21,9 @@ pub struct DriveInfo {
     pub service_state: String,
     pub pid: Option<u32>,
     pub start_at_boot: Option<bool>,
+    /// Whether this account mounts and unmounts it without administrator
+    /// rights (older nasdisk programs do not say: they need them).
+    pub mount_without_admin: bool,
     /// The configuration file.
     pub config: Option<String>,
     /// Why the configuration could not be read (on Windows only

@@ -38,6 +38,16 @@ and shows each step as nasdisk reports it. nasdisk checks every value
 again, looks at the volume itself, chooses every path, and undoes what it
 did if a step fails.
 
+Mounting and unmounting ask for nothing on Windows for the account that
+set the drive up: setup lets that account (the one running the app at the
+other end of the pipe) start the drive's service, send it nasdisk's stop
+request and read its settings, so the app runs `nasdisk mount` and
+`nasdisk unmount` as that account. `nasdisk drives --json` says for which
+drives this works (`mount_without_admin`). For a drive set up by hand or by
+another account, mounting goes through User Account Control, and Manage
+offers `nasdisk allow-mount`, which asks once and gives the account the
+same permission.
+
 It runs the `nasdisk` beside it, else the one `NASDISK_BIN` names, else the
 installed one (`C:\Program Files\nasdisk\nasdisk.exe`,
 `/usr/local/bin/nasdisk`), else the one on the `PATH`.
@@ -74,6 +84,8 @@ With `NASDISK_BIN` naming a built nasdisk, one test also checks that the
 app reads what the real `nasdisk drives`, `nasdisk local-disks` and
 `nasdisk nas-find` print (against `nasdisk ram-target` as the NAS), and on
 Windows, when the tests run as an administrator (as on CI, where no prompt
-appears), another sends `nasdisk setup` and `nasdisk remove` requests
-through the pipe. The setup itself, on a real Windows iSCSI initiator, is
-tested end to end by `scripts/e2e-windows-setup.ps1`.
+appears), another sends `nasdisk setup`, `remove`, `mount`, `unmount` and
+`allow-mount` requests through the pipe. The setup itself, on a real
+Windows iSCSI initiator, is tested end to end by
+`scripts/e2e-windows-setup.ps1`, which also mounts and unmounts the drive
+as the same account without its administrator rights.

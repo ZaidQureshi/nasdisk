@@ -44,6 +44,10 @@ const SERVICE_START: u32 = 0x10;
 const SERVICE_USER_DEFINED_CONTROL: u32 = 0x100;
 const SERVICE_ALL_ACCESS: u32 = 0xF01FF;
 const DELETE: u32 = 0x10000;
+const READ_CONTROL: u32 = 0x2_0000;
+const WRITE_DAC: u32 = 0x4_0000;
+const DACL_SECURITY_INFORMATION: u32 = 0x4;
+const SDDL_REVISION_1: u32 = 1;
 const SERVICE_WIN32_OWN_PROCESS: u32 = 0x10;
 const SERVICE_AUTO_START: u32 = 2;
 const SERVICE_ERROR_NORMAL: u32 = 1;
@@ -204,6 +208,26 @@ extern "system" {
     fn StartServiceCtrlDispatcherW(table: *const ServiceTableEntry) -> i32;
     fn RegisterServiceCtrlHandlerExW(name: *const u16, handler: HandlerEx, context: *mut c_void) -> Handle;
     fn SetServiceStatus(h: Handle, status: *const ServiceStatus) -> i32;
+    fn QueryServiceObjectSecurity(service: Handle, info: u32, sd: *mut c_void, size: u32, needed: *mut u32) -> i32;
+    fn SetServiceObjectSecurity(service: Handle, info: u32, sd: *const c_void) -> i32;
+    fn ConvertSecurityDescriptorToStringSecurityDescriptorW(
+        sd: *const c_void,
+        revision: u32,
+        info: u32,
+        text: *mut *mut u16,
+        len: *mut u32,
+    ) -> i32;
+    fn ConvertStringSecurityDescriptorToSecurityDescriptorW(
+        text: *const u16,
+        revision: u32,
+        sd: *mut *mut c_void,
+        size: *mut u32,
+    ) -> i32;
+}
+
+#[link(name = "kernel32")]
+extern "system" {
+    fn LocalFree(mem: *mut c_void) -> *mut c_void;
 }
 
 fn wide(s: impl AsRef<OsStr>) -> Vec<u16> {
@@ -732,6 +756,86 @@ pub(crate) fn start_by_name(service: &str, wait: Duration) -> Result<(), String>
         }
         std::thread::sleep(Duration::from_millis(200));
     }
+}
+
+/// Whether this account may start the service and send it nasdisk's own
+/// stop and detach requests: whether `nasdisk mount` and `unmount` work
+/// without administrator rights.
+pub(crate) fn may_start_and_stop(service: &str) -> bool {
+    open_by_name(service, SERVICE_START | SERVICE_USER_DEFINED_CONTROL | SERVICE_QUERY_STATUS).is_ok()
+}
+
+/// Lets the account `sid` start the service and stop it with nasdisk's
+/// own requests, without administrator rights: adds it to the service's
+/// permissions (its DACL), keeping everything already there. Returns
+/// whether anything changed.
+pub(crate) fn allow_start_and_stop(service: &str, sid: &str) -> Result<bool, String> {
+    let s = open_by_name(service, READ_CONTROL | WRITE_DAC)?;
+    let current = dacl_of(&s).map_err(|e| format!("cannot read the permissions of {service}: {e}"))?;
+    let Some(new) = crate::setup::dacl_with_user(&current, sid)? else { return Ok(false) };
+    set_dacl(&s, &new).map_err(|e| format!("cannot change the permissions of {service}: {e}"))?;
+    Ok(true)
+}
+
+/// The service's DACL in SDDL (`D:(A;;...;;;SY)...`).
+fn dacl_of(s: &Sc) -> io::Result<String> {
+    let mut needed = 0u32;
+    // SAFETY: no buffer: asks for the size it needs.
+    unsafe { QueryServiceObjectSecurity(s.0, DACL_SECURITY_INFORMATION, null_mut(), 0, &mut needed) };
+    if needed == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    // A security descriptor: an 8-byte aligned buffer.
+    let mut buf = vec![0u64; (needed as usize).div_ceil(8)];
+    // SAFETY: the buffer holds `needed` bytes.
+    if unsafe {
+        QueryServiceObjectSecurity(s.0, DACL_SECURITY_INFORMATION, buf.as_mut_ptr().cast(), needed, &mut needed)
+    } == 0
+    {
+        return Err(io::Error::last_os_error());
+    }
+    let mut text = null_mut();
+    // SAFETY: a valid self-relative security descriptor; the string is
+    // freed below with LocalFree, as the call requires.
+    if unsafe {
+        ConvertSecurityDescriptorToStringSecurityDescriptorW(
+            buf.as_ptr().cast(),
+            SDDL_REVISION_1,
+            DACL_SECURITY_INFORMATION,
+            &mut text,
+            null_mut(),
+        )
+    } == 0
+    {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: a NUL-terminated string from the call above, freed once.
+    let sddl = unsafe { from_wide(text) };
+    unsafe { LocalFree(text.cast()) };
+    Ok(sddl)
+}
+
+/// Sets the service's DACL from SDDL.
+fn set_dacl(s: &Sc, sddl: &str) -> io::Result<()> {
+    let text = wide(sddl);
+    let mut sd = null_mut();
+    // SAFETY: a NUL-terminated string; the descriptor is freed below with
+    // LocalFree, as the call requires.
+    if unsafe {
+        ConvertStringSecurityDescriptorToSecurityDescriptorW(text.as_ptr(), SDDL_REVISION_1, &mut sd, null_mut())
+    } == 0
+    {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: a handle with WRITE_DAC and a valid descriptor.
+    let ok = unsafe { SetServiceObjectSecurity(s.0, DACL_SECURITY_INFORMATION, sd) };
+    let err = io::Error::last_os_error();
+    // SAFETY: from ConvertStringSecurityDescriptorToSecurityDescriptorW.
+    unsafe { LocalFree(sd) };
+    if ok == 0 {
+        return Err(err);
+    }
+    Ok(())
 }
 
 /// Sends a control to a service handle opened with

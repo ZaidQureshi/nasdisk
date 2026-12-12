@@ -184,6 +184,9 @@ impl Backend for LoginFails {
     fn unmount(&self, d: &DriveInfo) -> Result<String, String> {
         self.0.unmount(d)
     }
+    fn allow_mount(&self, d: &DriveInfo) -> Result<String, String> {
+        self.0.allow_mount(d)
+    }
     fn find_volumes(&self, nas: &NasAddress) -> Result<Vec<NasVolume>, String> {
         self.0.find_volumes(nas)
     }
@@ -239,6 +242,28 @@ fn remove_a_drive() {
     assert!(has(&h, "Done: the drive games is removed; its volume on the NAS keeps everything it holds."));
     assert!(has(&h, "Add a drive"));
     assert_eq!(h.query_all_by_label("Manage").count(), 1);
+}
+
+#[test]
+fn a_drive_set_up_by_hand_can_stop_asking_for_permission() {
+    let mut h = harness();
+    h.run();
+    // The games drive was set up by hand; scratch from the app.
+    assert!(has(
+        &h,
+        "Mount and Unmount ask for administrator permission for games; Manage can stop that. Manage \
+                     shows a drive's settings, cache and write log."
+    ));
+    h.query_all_by_label("Manage").next().unwrap().click();
+    h.run();
+    assert!(has(&h, "Mounting and unmounting games asks for administrator permission each time"));
+    h.get_by_label("Mount and unmount without asking").click();
+    h.run();
+    assert!(has(&h, "Done: this account can mount and unmount the drive games without administrator rights."));
+    assert!(h.query_by_label("Mount and unmount without asking").is_none());
+    h.get_by_label("\u{2190} Drives").click();
+    h.run();
+    assert!(has(&h, "Manage shows a drive's settings, cache and write log."));
 }
 
 /// Goes to the drive step of Add a drive, with the blank volume.
@@ -307,6 +332,9 @@ impl Backend for Broken {
         Err("no".into())
     }
     fn unmount(&self, _: &DriveInfo) -> Result<String, String> {
+        Err("no".into())
+    }
+    fn allow_mount(&self, _: &DriveInfo) -> Result<String, String> {
         Err("no".into())
     }
     fn find_volumes(&self, _: &NasAddress) -> Result<Vec<NasVolume>, String> {

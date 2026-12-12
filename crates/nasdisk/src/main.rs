@@ -88,6 +88,13 @@ Commands:
   remove         Take a drive away in one go, from a request on standard
                  input: write everything back, release the volume, remove
                  the service and delete the cache and settings
+  mount          Mount a drive set up as a service, from a request naming
+                 it on standard input: start its service (Windows for now)
+  unmount        Unmount it: stop its service, refused while a program has
+                 the drive open (Windows for now)
+  allow-mount    Let the account that asks mount and unmount a drive
+                 without administrator rights (setup does this for the
+                 account that sets the drive up; Windows)
   cache-create   Create the cache file and initialize it
   cache-info     Show the cache's state
   cache-discard  Empty the cache, dropping writes its write log has not yet
@@ -109,9 +116,10 @@ Commands:
   read-tree      Time reading every file under a folder with several
                  threads, as a game loads its files (only reads)
 
-All commands but drives, local-disks, nas-find, setup, remove, list-disks,
-ram-target, probe-flush, bench-read and read-tree need --config FILE (or -c FILE), the
-configuration file. Example:
+All commands but drives, local-disks, nas-find, setup, remove, mount,
+unmount, allow-mount, list-disks, ram-target, probe-flush, bench-read and
+read-tree need --config FILE (or -c FILE), the configuration file.
+Example:
 
   nas_serial = 0123456789abcdef    # the NAS volume's SCSI serial number
   cache_path = C:\\ProgramData\\nasdisk\\cache.bin
@@ -174,7 +182,7 @@ nas-find options:
                         Windows initiator's, else nas_initiator_name's
                         default)
 
-setup and remove options:
+setup, remove, mount, unmount and allow-mount options:
   --pipe NAME           Read the request from, and write progress to, the
                         pipe the nasdisk app made (Windows)
   The request is key = value lines, up to a line \"end\". setup needs name,
@@ -184,8 +192,8 @@ setup and remove options:
   format (no; yes erases the volume and makes a new nasdisk volume),
   erase_other_data (no; needed with format for a volume that holds other
   data), label (the name) and at_startup (yes). remove needs name and takes
-  delete_cache (yes). Progress comes as \"step:\" lines, then \"done:\" or
-  \"error:\".
+  delete_cache (yes). mount, unmount and allow-mount need name. Progress
+  comes as \"step:\" lines, then \"done:\" or \"error:\".
 
 cache-create options:
   --size SIZE           Cache size (default: cache_size)
@@ -288,6 +296,9 @@ fn main() -> ExitCode {
         Some("nas-find") => nasfind::nas_find(&args[1..]),
         Some("setup") => setup::setup(&args[1..]),
         Some("remove") => setup::remove(&args[1..]),
+        Some("mount") => setup::mount(&args[1..]),
+        Some("unmount") => setup::unmount(&args[1..]),
+        Some("allow-mount") => setup::allow_mount(&args[1..]),
         #[cfg(windows)]
         Some("service") => service::command(&args[1..]),
         #[cfg(windows)]

@@ -106,6 +106,9 @@ pub trait Backend: Send + Sync {
     fn mount(&self, d: &DriveInfo) -> Result<String, String>;
     /// Stops the drive's service, refused while a program uses the drive.
     fn unmount(&self, d: &DriveInfo) -> Result<String, String>;
+    /// Lets this account mount and unmount the drive without being asked
+    /// for administrator permission each time.
+    fn allow_mount(&self, d: &DriveInfo) -> Result<String, String>;
     /// The volumes a NAS offers.
     fn find_volumes(&self, nas: &NasAddress) -> Result<Vec<NasVolume>, String>;
     /// Sets up a new drive, telling `progress` each step as it starts.
@@ -179,6 +182,42 @@ impl System {
 
     fn config(d: &DriveInfo) -> Result<&str, String> {
         d.config.as_deref().ok_or_else(|| format!("the service {} names no configuration file", d.service))
+    }
+
+    /// `nasdisk mount` or `unmount` for the drive: as this account where it
+    /// needs no administrator rights for them, else through the system's
+    /// prompt.
+    fn drive_request(&self, command: &str, d: &DriveInfo) -> Result<String, String> {
+        let request = format!("name = {}\n", d.name);
+        if d.mount_without_admin {
+            self.run_request(command, &request)
+        } else {
+            crate::elevate::run_with_request(&self.nasdisk, command, &request, &|_| {})
+        }
+    }
+
+    /// Runs `nasdisk COMMAND` as this account with a request on its
+    /// standard input, and returns what its `done:` line says, or its
+    /// `error:` line as the error.
+    fn run_request(&self, command: &str, request: &str) -> Result<String, String> {
+        let mut cmd = Command::new(&self.nasdisk);
+        cmd.arg(command).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+            cmd.creation_flags(CREATE_NO_WINDOW);
+        }
+        let mut child = cmd.spawn().map_err(|e| format!("cannot run {}: {e}", self.nasdisk.display()))?;
+        if let Some(mut stdin) = child.stdin.take() {
+            let _ = stdin.write_all(format!("{request}end\n").as_bytes());
+        }
+        let out = child.wait_with_output().map_err(|e| format!("cannot run {}: {e}", self.nasdisk.display()))?;
+        let mut outcome = crate::elevate::Outcome::default();
+        outcome.take(&out.stdout, &|_| {});
+        // What it said on its error output, for an error it gave no line for.
+        outcome.take(&out.stderr, &|_| {});
+        outcome.finish(out.status.code().map_or(1, |c| c as u32), &|_| {})
     }
 }
 
@@ -255,15 +294,26 @@ impl Backend for System {
     }
 
     fn mount(&self, d: &DriveInfo) -> Result<String, String> {
+        if cfg!(windows) {
+            return self.drive_request("mount", d);
+        }
         let conf = System::config(d)?;
         crate::elevate::run(&self.nasdisk, &["service", "start", "-c", conf])?;
         Ok(format!("{} is mounted", d.name))
     }
 
     fn unmount(&self, d: &DriveInfo) -> Result<String, String> {
+        if cfg!(windows) {
+            return self.drive_request("unmount", d);
+        }
         let conf = System::config(d)?;
         crate::elevate::run(&self.nasdisk, &["stop", "-c", conf])?;
         Ok(format!("{} is unmounted", d.name))
+    }
+
+    fn allow_mount(&self, d: &DriveInfo) -> Result<String, String> {
+        let request = format!("name = {}\n", d.name);
+        crate::elevate::run_with_request(&self.nasdisk, "allow-mount", &request, &|_| {})
     }
 
     fn find_volumes(&self, nas: &NasAddress) -> Result<Vec<NasVolume>, String> {
@@ -459,11 +509,14 @@ fn demo_drives(now: u64, windows: bool) -> Vec<DriveInfo> {
         }],
         ..DriveInfo::default()
     };
+    // Set up from the app: this account mounts it without a prompt. The
+    // games drive was set up by hand.
     let scratch = DriveInfo {
         name: "scratch".into(),
         service: "nasdisk-scratch".into(),
         service_state: "stopped".into(),
         start_at_boot: Some(false),
+        mount_without_admin: true,
         config: Some(format!("{conf_dir}scratch.conf")),
         status_path: Some(format!("{conf_dir}scratch.status")),
         status: Some(Status {
@@ -562,6 +615,13 @@ impl Backend for Demo {
         Ok(format!("{} is unmounted", d.name))
     }
 
+    fn allow_mount(&self, d: &DriveInfo) -> Result<String, String> {
+        let mut s = self.lock();
+        let drive = s.drives.iter_mut().find(|x| x.name == d.name).ok_or("no such drive")?;
+        drive.mount_without_admin = true;
+        Ok(format!("this account can mount and unmount the drive {} without administrator rights", d.name))
+    }
+
     fn find_volumes(&self, nas: &NasAddress) -> Result<Vec<NasVolume>, String> {
         if nas.host.trim().is_empty() {
             return Err("enter the NAS's address".into());
@@ -601,7 +661,11 @@ impl Backend for Demo {
         if plan.format {
             steps.push("Erasing the volume and making a new nasdisk volume");
         }
-        steps.extend(["Creating the cache", "Installing and starting the drive's service"]);
+        steps.extend([
+            "Creating the cache",
+            "Installing and starting the drive's service",
+            "Letting this account mount and unmount the drive",
+        ]);
         steps.push(if plan.format { "Making a file system on the drive" } else { "Mounting the drive" });
         for step in steps {
             progress(step);
@@ -621,6 +685,7 @@ impl Backend for Demo {
             service_state: "running".into(),
             pid: Some(6000),
             start_at_boot: Some(plan.at_startup),
+            mount_without_admin: true,
             config: Some(format!("{conf_dir}{}.conf", plan.name)),
             status_path: Some(format!("{conf_dir}{}.status", plan.name)),
             status: Some(Status {
@@ -780,6 +845,15 @@ mod tests {
         let e = system.remove(&d, true, &|s| steps.borrow_mut().push(s.to_string())).unwrap_err();
         assert_eq!(e, "there is no drive called no-such-drive");
         assert_eq!(steps.borrow().as_slice(), ["Finding the drive"]);
+
+        // Mount and unmount: through the pipe for a drive this account
+        // needs administrator rights for, else as this account.
+        for (without_admin, how) in [(false, "through the pipe"), (true, "as this account")] {
+            let d = DriveInfo { mount_without_admin: without_admin, ..d.clone() };
+            assert_eq!(system.mount(&d).unwrap_err(), "there is no drive called no-such-drive", "mount {how}");
+            assert_eq!(system.unmount(&d).unwrap_err(), "there is no drive called no-such-drive", "unmount {how}");
+        }
+        assert_eq!(system.allow_mount(&d).unwrap_err(), "there is no drive called no-such-drive");
     }
 
     #[test]

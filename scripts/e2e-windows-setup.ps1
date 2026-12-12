@@ -12,8 +12,10 @@
     refuse without changing anything, undoes what it did when a step fails,
     makes a drive with an NTFS volume at the letter asked for, drives lists
     it, stop and service start unmount and mount it with its files kept,
-    remove writes everything back and deletes what setup made, and setup
-    on the same volume again keeps its files.
+    the account that set it up mounts and unmounts it without administrator
+    rights (and allow-mount lets an account do that), remove writes
+    everything back and deletes what setup made, and setup on the same
+    volume again keeps its files.
 
     Needs administrator rights and the Microsoft iSCSI Initiator. It changes
     the computer: it installs and removes the services nasdisk-e2e and
@@ -95,6 +97,131 @@ function Get-Drives {
     ((Invoke-Nasdisk 'drives' @('drives', '--json')).Out | ConvertFrom-Json).drives
 }
 
+# Runs a command line as this account without its administrator rights, as
+# UAC's filtered token has it: the Administrators group for deny only, no
+# privileges but bypass traverse checking, medium integrity.
+Add-Type -TypeDefinition @'
+using System;
+using System.ComponentModel;
+using System.Runtime.InteropServices;
+using System.Text;
+
+public static class StandardUser {
+    [StructLayout(LayoutKind.Sequential)]
+    struct SidAndAttributes { public IntPtr Sid; public uint Attributes; }
+
+    [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
+    struct StartupInfo {
+        public int cb; public string lpReserved; public string lpDesktop; public string lpTitle;
+        public int dwX; public int dwY; public int dwXSize; public int dwYSize;
+        public int dwXCountChars; public int dwYCountChars; public int dwFillAttribute; public int dwFlags;
+        public short wShowWindow; public short cbReserved2; public IntPtr lpReserved2;
+        public IntPtr hStdInput; public IntPtr hStdOutput; public IntPtr hStdError;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    struct ProcessInformation { public IntPtr hProcess; public IntPtr hThread; public int dwProcessId; public int dwThreadId; }
+
+    [DllImport("kernel32.dll")] static extern IntPtr GetCurrentProcess();
+    [DllImport("kernel32.dll", SetLastError = true)] static extern bool CloseHandle(IntPtr h);
+    [DllImport("kernel32.dll", SetLastError = true)] static extern uint WaitForSingleObject(IntPtr h, uint ms);
+    [DllImport("kernel32.dll", SetLastError = true)] static extern bool GetExitCodeProcess(IntPtr h, out uint code);
+    [DllImport("kernel32.dll", SetLastError = true)] static extern bool TerminateProcess(IntPtr h, uint code);
+    [DllImport("advapi32.dll", SetLastError = true)] static extern bool OpenProcessToken(IntPtr process, uint access, out IntPtr token);
+    [DllImport("advapi32.dll", SetLastError = true, CharSet = CharSet.Unicode)] static extern bool ConvertStringSidToSid(string sid, out IntPtr psid);
+    [DllImport("advapi32.dll")] static extern int GetLengthSid(IntPtr sid);
+    [DllImport("advapi32.dll", SetLastError = true)] static extern bool CreateRestrictedToken(IntPtr existing, uint flags,
+        uint disableCount, SidAndAttributes[] disable, uint deleteCount, IntPtr deletePrivileges, uint restrictCount,
+        IntPtr restrict, out IntPtr newToken);
+    [DllImport("advapi32.dll", SetLastError = true)] static extern bool SetTokenInformation(IntPtr token, int infoClass,
+        ref SidAndAttributes info, int length);
+    [DllImport("advapi32.dll", SetLastError = true, CharSet = CharSet.Unicode)] static extern bool CreateProcessAsUser(
+        IntPtr token, string application, StringBuilder commandLine, IntPtr processAttributes, IntPtr threadAttributes,
+        bool inherit, uint flags, IntPtr environment, string directory, ref StartupInfo startup, out ProcessInformation info);
+
+    public static int Run(string commandLine, int timeoutMs) {
+        IntPtr token, restricted, admins, medium;
+        // TOKEN_ASSIGN_PRIMARY | TOKEN_DUPLICATE | TOKEN_QUERY | TOKEN_ADJUST_DEFAULT
+        if (!OpenProcessToken(GetCurrentProcess(), 0x1 | 0x2 | 0x8 | 0x80, out token)) throw new Win32Exception();
+        if (!ConvertStringSidToSid("S-1-5-32-544", out admins)) throw new Win32Exception();
+        var disable = new[] { new SidAndAttributes { Sid = admins, Attributes = 0 } };
+        // DISABLE_MAX_PRIVILEGE
+        if (!CreateRestrictedToken(token, 0x1, 1, disable, 0, IntPtr.Zero, 0, IntPtr.Zero, out restricted)) throw new Win32Exception();
+        if (!ConvertStringSidToSid("S-1-16-8192", out medium)) throw new Win32Exception();
+        // TOKEN_MANDATORY_LABEL (a SID_AND_ATTRIBUTES) with SE_GROUP_INTEGRITY, for TokenIntegrityLevel.
+        var label = new SidAndAttributes { Sid = medium, Attributes = 0x20 };
+        if (!SetTokenInformation(restricted, 25, ref label, Marshal.SizeOf(label) + GetLengthSid(medium))) throw new Win32Exception();
+        var si = new StartupInfo();
+        si.cb = Marshal.SizeOf(si);
+        ProcessInformation pi;
+        // CREATE_NO_WINDOW
+        if (!CreateProcessAsUser(restricted, null, new StringBuilder(commandLine), IntPtr.Zero, IntPtr.Zero, false,
+                0x08000000, IntPtr.Zero, null, ref si, out pi)) throw new Win32Exception();
+        try {
+            if (WaitForSingleObject(pi.hProcess, (uint)timeoutMs) != 0) {
+                TerminateProcess(pi.hProcess, 1);
+                throw new TimeoutException(commandLine);
+            }
+            uint code;
+            GetExitCodeProcess(pi.hProcess, out code);
+            return (int)code;
+        } finally {
+            CloseHandle(pi.hProcess);
+            CloseHandle(pi.hThread);
+            CloseHandle(restricted);
+            CloseHandle(token);
+        }
+    }
+}
+'@
+
+# Runs the installed nasdisk as this account without administrator rights,
+# with a request on standard input; keeps its output in $Out.
+function Invoke-AsStandardUser([string] $Name, [string[]] $Arguments, [string] $InputText = '') {
+    $script:Runs++
+    $base = Join-Path $StdDir ('{0:d2}-{1}' -f $script:Runs, $Name)
+    Set-Content -Path "$base.in" -Value $InputText -NoNewline
+    $installed = Join-Path $env:ProgramFiles 'nasdisk\nasdisk.exe'
+    $line = "`"$env:ComSpec`" /d /s /c `"`"$installed`" $($Arguments -join ' ') < `"$base.in`" > `"$base.out`" 2>&1`""
+    $code = [StandardUser]::Run($line, 300000)
+    $text = [string](Get-Content "$base.out" -Raw -ErrorAction SilentlyContinue)
+    "> nasdisk $($Arguments -join ' '), without administrator rights (exit $code)`n$text" |
+        Set-Content (Join-Path $Out ('{0:d2}-{1}.txt' -f $script:Runs, $Name))
+    [pscustomobject]@{ Code = $code; Out = $text; Err = '' }
+}
+
+# Runs nasdisk with --pipe, as the app does (without the prompt: this
+# script has administrator rights already): the request goes in through a
+# pipe this script makes, and everything nasdisk prints comes back through
+# it.
+function Invoke-Through-Pipe([string] $Name, [string[]] $Arguments, [string] $InputText) {
+    $pipeName = 'nasdisk-' + [Convert]::ToHexString([Security.Cryptography.RandomNumberGenerator]::GetBytes(16)).ToLower()
+    $server = [IO.Pipes.NamedPipeServerStream]::new($pipeName, [IO.Pipes.PipeDirection]::InOut, 1)
+    try {
+        $p = Start-Process -FilePath $Exe -ArgumentList ($Arguments + @('--pipe', $pipeName)) -PassThru -NoNewWindow
+        $null = $p.Handle  # keeps the exit code readable once it has exited
+        $connected = $server.WaitForConnectionAsync()
+        if (-not $connected.Wait(30000)) { throw "nasdisk did not open the pipe" }
+        $bytes = [Text.Encoding]::UTF8.GetBytes($InputText)
+        $server.Write($bytes, 0, $bytes.Length)
+        $server.Flush()
+        $text = [IO.StreamReader]::new($server).ReadToEnd()
+        $p.WaitForExit()
+    } finally {
+        $server.Dispose()
+    }
+    $script:Runs++
+    "> nasdisk $($Arguments -join ' ') --pipe (exit $($p.ExitCode))`n$text" |
+        Set-Content (Join-Path $Out ('{0:d2}-{1}.txt' -f $script:Runs, $Name))
+    [pscustomobject]@{ Code = $p.ExitCode; Out = $text; Err = '' }
+}
+
+function Get-DrivesAsStandardUser([string] $Name) {
+    $r = Invoke-AsStandardUser $Name @('drives', '--json')
+    if ($r.Code -ne 0) { return $null }
+    ($r.Out | ConvertFrom-Json).drives
+}
+
 $ProgramData = Join-Path $env:ProgramData 'nasdisk'
 $Conf = Join-Path $ProgramData 'e2e.conf'
 $NasPort = 3270
@@ -105,6 +232,12 @@ $NasSecret = 'E2eNasSecret42'
 $NasSecretFile = Join-Path $Out 'nas-secret.txt'
 $NasSecret | Set-Content -Path $NasSecretFile -NoNewline
 $nas = $null
+# This account, and a folder it can use without its administrator rights.
+$Sid = [Security.Principal.WindowsIdentity]::GetCurrent().User.Value
+$MountAce = "(A;;CCLCSWRPLOCRRC;;;$Sid)"
+$StdDir = Join-Path $Out 'standard-user'
+New-Item -ItemType Directory -Force -Path $StdDir | Out-Null
+& icacls.exe $StdDir /grant "*${Sid}:(OI)(CI)F" | Out-Null
 
 try {
     & $Exe --version
@@ -198,6 +331,36 @@ try {
     $r = Invoke-Nasdisk 'start' @('service', 'start', '-c', $Conf)
     $back = Wait-Until { Test-Path $file } 60
     Result ($r.Code -eq 0 -and $back -and (Get-FileHash $file).Hash -eq $hash) 'service start mounts it again, with the file' "exit $($r.Code)"
+
+    # The account that set it up mounts and unmounts it without
+    # administrator rights, as the app does.
+    $sd = (& sc.exe sdshow nasdisk-e2e) -join ''
+    Result ($sd.Contains($MountAce) -and $steps -contains 'Letting this account mount and unmount the drive') 'setup lets its account start and stop the service' $sd
+    $d = Get-DrivesAsStandardUser 'drives-standard' | Where-Object { $_.name -eq 'e2e' }
+    Result ($d -and $d.mount_without_admin -eq $true -and $d.settings) 'without administrator rights, drives reads its settings and says it mounts without them' "$(if ($d) { "mount_without_admin=$($d.mount_without_admin) settings=$([bool]$d.settings)" } else { 'not listed' })"
+    $r = Invoke-AsStandardUser 'unmount-standard' @('unmount') "name = e2e`nend`n"
+    Result ($r.Code -eq 0 -and (Outcome $r) -match '^done: ' -and -not (Test-Path "$L1\")) 'without administrator rights, unmount unmounts it' (Outcome $r)
+    $r = Invoke-AsStandardUser 'mount-standard' @('mount') "name = e2e`nend`n"
+    $back = Wait-Until { Test-Path $file } 60
+    Result ($r.Code -eq 0 -and (Outcome $r) -match '^done: ' -and $back -and (Get-FileHash $file).Hash -eq $hash) 'without administrator rights, mount mounts it, with the file' (Outcome $r)
+
+    # Without that permission (a drive set up by hand), mounting needs
+    # administrator rights, and allow-mount gives the account it.
+    $plain = ($sd.Replace($MountAce, '')) -replace 'S:.*$', ''
+    & sc.exe sdset nasdisk-e2e $plain | Out-Null
+    $d = Get-DrivesAsStandardUser 'drives-standard-denied' | Where-Object { $_.name -eq 'e2e' }
+    Result ($d -and $d.mount_without_admin -eq $false) 'without the permission, drives says mounting needs administrator rights' "$(if ($d) { "mount_without_admin=$($d.mount_without_admin)" } else { 'not listed' })"
+    $r = Invoke-Nasdisk 'unmount-admin' @('unmount') "name = e2e`nend`n"
+    $r = Invoke-AsStandardUser 'mount-standard-denied' @('mount') "name = e2e`nend`n"
+    Result ($r.Code -ne 0 -and (Outcome $r) -match 'denied' -and -not (Test-Path "$L1\")) 'without the permission, mount is refused' (Outcome $r)
+    # Through a pipe, as the app asks: the account is the one that runs the
+    # pipe's other end.
+    $r = Invoke-Through-Pipe 'allow-mount' @('allow-mount') "name = e2e`nend`n"
+    $sd = (& sc.exe sdshow nasdisk-e2e) -join ''
+    Result ($r.Code -eq 0 -and (Outcome $r) -match '^done: ' -and $sd.Contains($MountAce) -and $r.Out -notmatch 'Cannot (open|tell)') 'allow-mount, through a pipe, gives the account the permission' (Outcome $r)
+    $r = Invoke-AsStandardUser 'mount-standard-allowed' @('mount') "name = e2e`nend`n"
+    $back = Wait-Until { Test-Path $file } 60
+    Result ($r.Code -eq 0 -and $back -and (Get-FileHash $file).Hash -eq $hash) 'then mount works without administrator rights' (Outcome $r)
 
     # Refused while the drive exists, and nothing changes.
     $r = Invoke-Nasdisk 'setup-same-name' @('setup') (Request $req)

@@ -131,6 +131,22 @@ struct Drive {
     status_path: Option<PathBuf>,
     status: Result<BTreeMap<String, String>, String>,
     volumes: Vec<Volume>,
+    /// Whether this account can mount and unmount it (`nasdisk mount` and
+    /// `unmount`) without administrator rights.
+    mount_without_admin: bool,
+}
+
+/// Whether `nasdisk mount` and `unmount` work for this account without
+/// administrator rights: it can read the settings, start the service and
+/// send it nasdisk's stop request.
+#[cfg(windows)]
+fn mount_without_admin(inst: &Installed, config: &Result<Config, String>) -> bool {
+    config.is_ok() && crate::service::may_start_and_stop(&inst.service)
+}
+
+#[cfg(not(windows))]
+fn mount_without_admin(_: &Installed, _: &Result<Config, String>) -> bool {
+    false
 }
 
 /// The status file's path: from the configuration, or where it is by
@@ -164,7 +180,8 @@ fn look(inst: Installed) -> Drive {
         }
         _ => Vec::new(),
     };
-    Drive { installed: inst, config, status_path, status, volumes }
+    let mount_without_admin = mount_without_admin(&inst, &config);
+    Drive { installed: inst, config, status_path, status, volumes, mount_without_admin }
 }
 
 /// The disk number in a Windows status file's drive line
@@ -252,6 +269,7 @@ impl Drive {
             .add("service_state", i.state)
             .add("pid", i.pid)
             .add("start_at_boot", i.at_boot)
+            .add("mount_without_admin", self.mount_without_admin)
             .add("config", i.config.as_deref())
             .add("config_error", self.config.as_ref().err().map(String::as_str))
             .add("settings", self.config.as_ref().ok().map(settings))

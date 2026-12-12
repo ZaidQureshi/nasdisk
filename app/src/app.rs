@@ -28,6 +28,8 @@ enum Job {
     LocalDisks,
     Mount(DriveInfo),
     Unmount(DriveInfo),
+    /// Stop asking for administrator permission to mount and unmount it.
+    AllowMount(DriveInfo),
     FindVolumes(NasAddress),
     SetUp(Box<Plan>),
     /// Remove the drive; and its cache?
@@ -60,6 +62,7 @@ fn run_job(b: &dyn Backend, job: Job, progress: &dyn Fn(&str)) -> Reply {
         Job::LocalDisks => Reply::LocalDisks(b.local_disks()),
         Job::Mount(d) => Reply::Changed { result: b.mount(&d), drive: d.name },
         Job::Unmount(d) => Reply::Changed { result: b.unmount(&d), drive: d.name },
+        Job::AllowMount(d) => Reply::Changed { result: b.allow_mount(&d), drive: d.name },
         Job::FindVolumes(nas) => Reply::Volumes(b.find_volumes(&nas)),
         Job::SetUp(plan) => Reply::SetUp(b.set_up(&plan, progress)),
         Job::Remove(d, delete_cache) => Reply::Removed { result: b.remove(&d, delete_cache, progress), drive: d.name },
@@ -495,14 +498,7 @@ impl App {
             }
             ui.add_space(10.0);
         }
-        ui.label(
-            RichText::new(
-                "Mount and Unmount ask for administrator permission. Manage shows a drive's settings, cache and \
-                 write log.",
-            )
-            .color(theme::weak(theme))
-            .size(12.5),
-        );
+        ui.label(RichText::new(self.drives_note()).color(theme::weak(theme)).size(12.5));
         match action {
             Some(Action::Mount(name)) => self.change(&name, true),
             Some(Action::Unmount(name)) => self.change(&name, false),
@@ -511,11 +507,36 @@ impl App {
         }
     }
 
+    /// The note under the drives: which ones ask for administrator
+    /// permission to mount and unmount.
+    fn drives_note(&self) -> String {
+        let manage = "Manage shows a drive's settings, cache and write log.";
+        if !self.windows {
+            return format!("Mount and Unmount ask for administrator permission. {manage}");
+        }
+        let asking: Vec<&str> =
+            self.drives.iter().filter(|d| !d.mount_without_admin).map(|d| d.name.as_str()).collect();
+        if asking.is_empty() {
+            return manage.to_string();
+        }
+        format!(
+            "Mount and Unmount ask for administrator permission for {}; Manage can stop that. {manage}",
+            list_names(&asking)
+        )
+    }
+
     fn change(&mut self, name: &str, mount: bool) {
         let Some(d) = self.drives.iter().find(|d| d.name == name).cloned() else { return };
         self.busy.insert(name.to_string());
         self.message = None;
         self.worker.send(if mount { Job::Mount(d) } else { Job::Unmount(d) });
+    }
+
+    fn allow_mount(&mut self, name: &str) {
+        let Some(d) = self.drives.iter().find(|d| d.name == name).cloned() else { return };
+        self.busy.insert(name.to_string());
+        self.message = None;
+        self.worker.send(Job::AllowMount(d));
     }
 
     // ------------------------------------------------------------ manage --
@@ -622,8 +643,17 @@ impl App {
             self.removal_card(ui, theme, &d);
         } else {
             let mut ask_remove = false;
+            let mut allow = false;
             card(ui, theme, |ui| {
                 ui.label(RichText::new("Changes").family(theme::semibold()).size(16.0));
+                if self.windows && !d.mount_without_admin {
+                    ui.label(format!(
+                        "Mounting and unmounting {name} asks for administrator permission each time: it was set up \
+                         by hand or by another account. Allowing this account to do it asks once more."
+                    ));
+                    allow = ui.add_enabled(!busy, Button::new("Mount and unmount without asking")).clicked();
+                    ui.add_space(6.0);
+                }
                 ui.label(
                     RichText::new("Resizing the cache and growing the drive come with the next step of the app.")
                         .color(theme::weak(theme)),
@@ -635,6 +665,9 @@ impl App {
                     ask_remove = ui.add_enabled(!busy, Button::new("Remove\u{2026}")).clicked();
                 });
             });
+            if allow {
+                self.allow_mount(name);
+            }
             if ask_remove {
                 self.removal = Some(Removal {
                     name: name.to_string(),
@@ -1319,6 +1352,15 @@ fn next_back(ui: &mut Ui, theme: Theme, next_ok: bool, has_back: bool) -> Option
         }
     });
     out
+}
+
+/// `a`, `a and b`, `a, b and c`.
+fn list_names(names: &[&str]) -> String {
+    match names {
+        [] => String::new(),
+        [one] => one.to_string(),
+        [rest @ .., last] => format!("{} and {last}", rest.join(", ")),
+    }
 }
 
 fn capitalized(s: &str) -> String {

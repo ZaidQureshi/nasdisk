@@ -1,7 +1,11 @@
 //! `setup` and `remove`: a drive made, or taken away, in one run of nasdisk
-//! with administrator rights. The nasdisk app runs them through User
-//! Account Control with `--pipe NAME` (the request in, progress out, over a
-//! pipe the app made); from a console the request comes on standard input.
+//! with administrator rights; `mount` and `unmount`, which need none for
+//! the account that set the drive up; and `allow-mount`, which lets the
+//! account that asks mount and unmount a drive without them. The nasdisk
+//! app runs them through User Account Control with `--pipe NAME` (the
+//! request in, progress out, over a pipe the app made), or, where no
+//! administrator rights are needed, with the request on standard input, as
+//! from a console.
 //!
 //! The request is `key = value` lines, up to a line `end` or the end of the
 //! input. Nothing in it is trusted: every value is checked, the volume is
@@ -58,6 +62,45 @@ pub(crate) struct RemoveRequest {
     pub name: String,
     /// Delete the cache file too (after everything is written back).
     pub delete_cache: bool,
+}
+
+/// The drive a `mount`, `unmount` or `allow-mount` request names.
+#[derive(Debug, PartialEq)]
+pub(crate) struct NameRequest {
+    pub name: String,
+}
+
+/// What an account gets on a drive's service to mount and unmount the
+/// drive without administrator rights: start the service, send it
+/// nasdisk's own stop and detach requests, and look at it (SDDL rights:
+/// query config and status, enumerate dependents, start, interrogate, user
+/// controls, read permissions).
+const MOUNT_RIGHTS: &str = "CCLCSWRPLOCRRC";
+
+/// A service's permissions (its DACL, in SDDL) with an entry that lets the
+/// account `sid` mount and unmount the drive added at the end; `None` if
+/// they have that entry already. Every entry already there is kept.
+#[cfg_attr(not(windows), allow(dead_code))]
+pub(crate) fn dacl_with_user(dacl: &str, sid: &str) -> Result<Option<String>, String> {
+    if !is_sid(sid) {
+        return Err(format!("{sid:?} is not an account's SID"));
+    }
+    if !dacl.starts_with("D:") || dacl.contains("NO_ACCESS_CONTROL") {
+        return Err(format!("the service's permissions are not what nasdisk expects: {dacl:?}"));
+    }
+    let entry = format!("(A;;{MOUNT_RIGHTS};;;{sid})");
+    if dacl.contains(&entry) {
+        return Ok(None);
+    }
+    Ok(Some(format!("{dacl}{entry}")))
+}
+
+/// A SID in its string form: `S-1-` and numbers between dashes.
+#[cfg_attr(not(windows), allow(dead_code))]
+pub(crate) fn is_sid(s: &str) -> bool {
+    s.strip_prefix("S-1-").is_some_and(|rest| {
+        rest.split('-').all(|n| !n.is_empty() && n.len() <= 10 && n.bytes().all(|b| b.is_ascii_digit()))
+    })
 }
 
 /// The request's `key = value` lines, up to a line `end`. A line that
@@ -204,6 +247,17 @@ impl RemoveRequest {
     }
 }
 
+impl NameRequest {
+    pub(crate) fn parse(text: &str) -> Result<NameRequest, String> {
+        let mut m = pairs(text)?;
+        let name = drive_name(&m.remove("name").ok_or("the request has no name")?)?;
+        if let Some(k) = m.keys().next() {
+            return Err(format!("the request has an unknown key {k:?}"));
+        }
+        Ok(NameRequest { name })
+    }
+}
+
 /// Says that a step starts.
 #[cfg_attr(not(windows), allow(dead_code))]
 pub(crate) fn step(text: &str) {
@@ -272,6 +326,26 @@ pub fn remove(args: &[String]) -> Result<(), String> {
     finish(RemoveRequest::parse(&text).and_then(|r| imp::remove(&r)))
 }
 
+/// `nasdisk mount`: starts the drive's service, which mounts it.
+pub fn mount(args: &[String]) -> Result<(), String> {
+    let text = read_request(args)?;
+    finish(NameRequest::parse(&text).and_then(|r| imp::mount(&r)))
+}
+
+/// `nasdisk unmount`: stops the drive's service, which unmounts it first
+/// (refused while a program uses the drive).
+pub fn unmount(args: &[String]) -> Result<(), String> {
+    let text = read_request(args)?;
+    finish(NameRequest::parse(&text).and_then(|r| imp::unmount(&r)))
+}
+
+/// `nasdisk allow-mount`: lets the account that asks mount and unmount the
+/// drive without administrator rights.
+pub fn allow_mount(args: &[String]) -> Result<(), String> {
+    let text = read_request(args)?;
+    finish(NameRequest::parse(&text).and_then(|r| imp::allow_mount(&r)))
+}
+
 #[cfg(not(windows))]
 mod imp {
     use super::*;
@@ -286,6 +360,18 @@ mod imp {
     pub(super) fn remove(_: &RemoveRequest) -> Result<String, String> {
         Err(LATER.into())
     }
+
+    pub(super) fn mount(_: &NameRequest) -> Result<String, String> {
+        Err("nasdisk mount is for Windows for now; use nasdisk service start".into())
+    }
+
+    pub(super) fn unmount(_: &NameRequest) -> Result<String, String> {
+        Err("nasdisk unmount is for Windows for now; use nasdisk stop".into())
+    }
+
+    pub(super) fn allow_mount(_: &NameRequest) -> Result<String, String> {
+        Err(LATER.into())
+    }
 }
 
 #[cfg(windows)]
@@ -297,23 +383,44 @@ mod imp {
     use crate::status::read_status;
     use nasdisk_engine::format::{self, ImageState};
     use nasdisk_engine::win;
-    use std::ffi::OsStr;
+    use std::ffi::{c_void, OsStr};
     use std::fs::File;
     use std::os::windows::fs::OpenOptionsExt;
-    use std::os::windows::io::IntoRawHandle;
+    use std::os::windows::io::{AsRawHandle, IntoRawHandle};
     use std::path::Path;
     use std::process::Command;
+    use std::ptr::null_mut;
+    use std::sync::OnceLock;
     use std::time::{Duration, Instant};
 
+    #[link(name = "kernel32")]
     extern "system" {
-        fn SetStdHandle(which: u32, handle: *mut std::ffi::c_void) -> i32;
+        fn SetStdHandle(which: u32, handle: *mut c_void) -> i32;
         fn GetSystemDirectoryW(buffer: *mut u16, size: u32) -> u32;
+        fn GetNamedPipeServerProcessId(pipe: *mut c_void, pid: *mut u32) -> i32;
+        fn OpenProcess(access: u32, inherit: i32, pid: u32) -> *mut c_void;
+        fn GetCurrentProcess() -> *mut c_void;
+        fn CloseHandle(handle: *mut c_void) -> i32;
+        fn LocalFree(mem: *mut c_void) -> *mut c_void;
+    }
+    #[link(name = "advapi32")]
+    extern "system" {
+        fn OpenProcessToken(process: *mut c_void, access: u32, token: *mut *mut c_void) -> i32;
+        fn GetTokenInformation(token: *mut c_void, class: u32, info: *mut c_void, len: u32, ret: *mut u32) -> i32;
+        fn ConvertSidToStringSidW(sid: *mut c_void, text: *mut *mut u16) -> i32;
     }
     const STD_OUTPUT_HANDLE: u32 = -11i32 as u32;
     const STD_ERROR_HANDLE: u32 = -12i32 as u32;
     /// SecurityIdentification << 16: the app's end of the pipe may learn
     /// who we are, but not act as us.
     const SECURITY_IDENTIFICATION: u32 = 0x0001_0000;
+    const PROCESS_QUERY_LIMITED_INFORMATION: u32 = 0x1000;
+    const TOKEN_QUERY: u32 = 0x8;
+    /// TOKEN_INFORMATION_CLASS TokenUser.
+    const TOKEN_USER: u32 = 1;
+
+    /// The process of the app that made the pipe.
+    static APP_PROCESS: OnceLock<u32> = OnceLock::new();
 
     /// Connects to the app's pipe, and sends everything this run prints
     /// into it. Returns the pipe to read the request from.
@@ -330,6 +437,11 @@ mod imp {
             .security_qos_flags(SECURITY_IDENTIFICATION)
             .open(&path)
             .map_err(|e| format!("cannot open {path}: {e}"))?;
+        let mut pid = 0u32;
+        // SAFETY: a valid pipe handle and out pointer.
+        if unsafe { GetNamedPipeServerProcessId(pipe.as_raw_handle(), &mut pid) } != 0 {
+            let _ = APP_PROCESS.set(pid);
+        }
         let out = pipe.try_clone().map_err(|e| format!("cannot use {path}: {e}"))?.into_raw_handle();
         // SAFETY: a valid handle, kept open for the life of the process.
         unsafe {
@@ -337,6 +449,84 @@ mod imp {
             SetStdHandle(STD_ERROR_HANDLE, out);
         }
         Ok(pipe)
+    }
+
+    /// The account a process runs as, as a SID string.
+    fn user_of(process: *mut c_void) -> Result<String, String> {
+        let mut token = null_mut();
+        // SAFETY: a process handle with query access, and an out pointer.
+        if unsafe { OpenProcessToken(process, TOKEN_QUERY, &mut token) } == 0 {
+            return Err(std::io::Error::last_os_error().to_string());
+        }
+        // TOKEN_USER and the SID it points into: 8-byte aligned, and far
+        // larger than the largest SID.
+        let mut buf = [0u64; 64];
+        let mut len = 0u32;
+        // SAFETY: the buffer's size is passed.
+        let ok = unsafe { GetTokenInformation(token, TOKEN_USER, buf.as_mut_ptr().cast(), 512, &mut len) };
+        let err = std::io::Error::last_os_error();
+        // SAFETY: the token handle opened above, closed once.
+        unsafe { CloseHandle(token) };
+        if ok == 0 {
+            return Err(err.to_string());
+        }
+        // SAFETY: TOKEN_USER starts with the pointer to the SID, which
+        // points into the buffer.
+        let sid = unsafe { *buf.as_ptr().cast::<*mut c_void>() };
+        let mut text = null_mut();
+        // SAFETY: a valid SID; the string is freed with LocalFree.
+        if unsafe { ConvertSidToStringSidW(sid, &mut text) } == 0 {
+            return Err(std::io::Error::last_os_error().to_string());
+        }
+        let mut n = 0;
+        // SAFETY: a NUL-terminated string from ConvertSidToStringSidW.
+        let s = unsafe {
+            while *text.add(n) != 0 {
+                n += 1;
+            }
+            String::from_utf16_lossy(std::slice::from_raw_parts(text, n))
+        };
+        // SAFETY: from ConvertSidToStringSidW, freed once.
+        unsafe { LocalFree(text.cast()) };
+        if !super::is_sid(&s) {
+            return Err(format!("Windows gave the SID {s:?}"));
+        }
+        Ok(s)
+    }
+
+    /// The account that asked: the one that runs the app that made the
+    /// pipe (with an administrator's sign-in on a standard account's
+    /// screen, that account, not the administrator's), else the one that
+    /// runs this.
+    fn requester() -> Result<String, String> {
+        if let Some(&pid) = APP_PROCESS.get() {
+            // SAFETY: plain call; the handle is closed below.
+            let process = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
+            if process.is_null() {
+                println!("Cannot open the app's process: {}.", std::io::Error::last_os_error());
+            } else {
+                let user = user_of(process);
+                // SAFETY: the handle opened above, closed once.
+                unsafe { CloseHandle(process) };
+                match user {
+                    Ok(sid) => return Ok(sid),
+                    Err(e) => println!("Cannot tell which account runs the app: {e}."),
+                }
+            }
+        }
+        // SAFETY: a pseudo handle that needs no closing.
+        user_of(unsafe { GetCurrentProcess() }).map_err(|e| format!("cannot tell which account this is: {e}"))
+    }
+
+    /// Lets the account `sid` mount and unmount the drive without
+    /// administrator rights: start and stop its service, and read its
+    /// settings (`nasdisk mount` and `unmount` need both).
+    fn allow(service: &str, conf: &Path, sid: &str) -> Result<(), String> {
+        crate::service::allow_start_and_stop(service, sid)?;
+        let grant = format!("*{sid}:(R)");
+        run(&system_program("icacls.exe"), &[conf.as_os_str(), OsStr::new("/grant"), OsStr::new(&grant)], &[])?;
+        println!("The account {sid} may start and stop {service}, and read {}.", conf.display());
+        Ok(())
     }
 
     /// A program in the system folder, by its full path: never one that the
@@ -610,6 +800,12 @@ mod imp {
         // The service uses the NAS login from now on, and makes its own.
         done.retain(|u| !matches!(u, Undo::Logout(_)));
 
+        step("Letting this account mount and unmount the drive");
+        // A convenience: without it, mounting asks for administrator rights.
+        if let Err(e) = requester().and_then(|sid| allow(&crate::service::service_name(&cfg), &conf, &sid)) {
+            println!("Mounting and unmounting the drive will ask for administrator rights: {e}");
+        }
+
         let number = read_status(&cfg.status_path)?
             .get("drive")
             .and_then(|d| d.strip_prefix("logged in, disk "))
@@ -770,6 +966,45 @@ if ([string]$p.DriveLetter -ne $env:NASDISK_LETTER) { Set-Partition -InputObject
         }
         Ok(format!("the drive {} is removed; its volume on the NAS keeps everything it holds", r.name))
     }
+
+    /// An installed drive by its name, and its settings file.
+    fn find(name: &str) -> Result<(Installed, PathBuf), String> {
+        let i = crate::service::installed()?
+            .into_iter()
+            .find(|i| i.name.eq_ignore_ascii_case(name))
+            .ok_or_else(|| format!("there is no drive called {name}"))?;
+        let conf = i.config.clone().ok_or_else(|| format!("the service {} names no settings file", i.service))?;
+        Ok((i, conf))
+    }
+
+    pub(super) fn mount(r: &NameRequest) -> Result<String, String> {
+        step("Finding the drive");
+        let (_, conf) = find(&r.name)?;
+        step("Starting the drive's service");
+        crate::service::command(&["start".to_string(), "-c".into(), conf.display().to_string()])?;
+        Ok(format!("the drive {} is mounted", r.name))
+    }
+
+    pub(super) fn unmount(r: &NameRequest) -> Result<String, String> {
+        step("Finding the drive");
+        let (_, conf) = find(&r.name)?;
+        let cfg = Config::load(&conf)?;
+        step("Stopping the drive's service");
+        match crate::service::stop_service(&cfg)? {
+            Some(stopped) => stopped?,
+            None => println!("It is not running."),
+        }
+        Ok(format!("the drive {} is unmounted", r.name))
+    }
+
+    pub(super) fn allow_mount(r: &NameRequest) -> Result<String, String> {
+        step("Finding the drive");
+        let (i, conf) = find(&r.name)?;
+        let sid = requester()?;
+        step("Letting this account mount and unmount the drive");
+        allow(&i.service, &conf, &sid)?;
+        Ok(format!("this account can mount and unmount the drive {} without administrator rights", r.name))
+    }
 }
 
 #[cfg(test)]
@@ -867,5 +1102,36 @@ name = ignored after end
         assert!(!RemoveRequest::parse("name = games\ndelete_cache = no").unwrap().delete_cache);
         assert!(RemoveRequest::parse("delete_cache = no").unwrap_err().contains("no name"));
         assert!(RemoveRequest::parse("name = games\nforce = yes").unwrap_err().contains("unknown key"));
+    }
+
+    #[test]
+    fn name_requests() {
+        assert_eq!(NameRequest::parse("name = Games\nend\n").unwrap(), NameRequest { name: "games".into() });
+        assert!(NameRequest::parse("").unwrap_err().contains("no name"));
+        assert!(NameRequest::parse("name = games\nletter = G:").unwrap_err().contains("unknown key"));
+        assert!(NameRequest::parse("name = ../x").is_err());
+    }
+
+    #[test]
+    fn service_permissions_gain_an_entry_for_the_account() {
+        // What sc sdshow shows for a new service on Windows 11.
+        let default = "D:(A;;CCLCSWRPWPDTLOCRRC;;;SY)(A;;CCDCLCSWRPWPDTLOCRSDRCWDWO;;;BA)(A;;CCLCSWLOCRRC;;;IU)\
+                       (A;;CCLCSWLOCRRC;;;SU)";
+        let sid = "S-1-5-21-1004336348-1177238915-682003330-1001";
+        let with = dacl_with_user(default, sid).unwrap().unwrap();
+        assert_eq!(with, format!("{default}(A;;CCLCSWRPLOCRRC;;;{sid})"));
+        // Once is enough; another account gets its own entry.
+        assert_eq!(dacl_with_user(&with, sid).unwrap(), None);
+        let other = "S-1-5-21-1004336348-1177238915-682003330-1002";
+        assert!(dacl_with_user(&with, other)
+            .unwrap()
+            .unwrap()
+            .ends_with(&format!(";;;{sid})(A;;CCLCSWRPLOCRRC;;;{other})")));
+        // Nothing but a SID goes into the permissions.
+        for bad in ["", "BA", "S-1-5-21-1)(A;;GA;;;WD", "S-1-", "S-1-5--1", "s-1-5-18"] {
+            assert!(dacl_with_user(default, bad).is_err(), "{bad:?}");
+        }
+        assert!(dacl_with_user("D:NO_ACCESS_CONTROL", sid).is_err());
+        assert!(dacl_with_user("O:BAG:SY", sid).is_err());
     }
 }
