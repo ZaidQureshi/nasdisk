@@ -32,6 +32,24 @@ pub struct NasLogin {
     pub chap: Option<(String, PathBuf)>,
 }
 
+/// The process priority while serving (Windows).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Priority {
+    Normal,
+    AboveNormal,
+    High,
+}
+
+impl Priority {
+    pub fn name(self) -> &'static str {
+        match self {
+            Priority::Normal => "normal",
+            Priority::AboveNormal => "above_normal",
+            Priority::High => "high",
+        }
+    }
+}
+
 /// Where the NAS volume is.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum NasSource {
@@ -90,6 +108,16 @@ pub struct Config {
     /// The service's log file.
     #[cfg_attr(not(windows), allow(dead_code))]
     pub log_path: PathBuf,
+    /// Switches for speed tests of the loopback connection (Windows):
+    /// acknowledge every TCP segment at once, and the socket send buffer
+    /// size (`None`: Windows sizes it).
+    pub tcp_quick_ack: bool,
+    pub tcp_send_buffer: Option<usize>,
+    /// The timer resolution to ask Windows for while serving, in
+    /// milliseconds; 0 leaves Windows' own.
+    pub timer_resolution: u32,
+    /// The process priority while serving (Windows).
+    pub priority: Priority,
 }
 
 fn yes_no(key: &str, v: &str) -> Result<bool, String> {
@@ -140,6 +168,10 @@ impl Config {
         let mut nas_chap_secret_file = None;
         let mut status_path = None;
         let mut log_path = None;
+        let mut tcp_quick_ack = false;
+        let mut tcp_send_buffer = None;
+        let mut timer_resolution = 0u32;
+        let mut priority = Priority::Normal;
 
         for (n, raw) in text.lines().enumerate() {
             let line = raw.split('#').next().unwrap_or("").trim();
@@ -221,6 +253,32 @@ impl Config {
                 "nas_chap_secret_file" => nas_chap_secret_file = Some(PathBuf::from(v)),
                 "status_path" => status_path = Some(PathBuf::from(v)),
                 "log_path" => log_path = Some(PathBuf::from(v)),
+                "tcp_quick_ack" => tcp_quick_ack = yes_no(k, v).map_err(at)?,
+                "tcp_send_buffer" => {
+                    tcp_send_buffer = if v.eq_ignore_ascii_case("auto") {
+                        None
+                    } else {
+                        let b = parse_size(v).map_err(at)?;
+                        if !(64 << 10..=64 << 20).contains(&b) {
+                            return Err(at("tcp_send_buffer must be auto, or 64K to 64M".into()));
+                        }
+                        Some(b as usize)
+                    }
+                }
+                "timer_resolution" => {
+                    timer_resolution = number(k, v).map_err(at)?;
+                    if timer_resolution > 15 {
+                        return Err(at("timer_resolution must be 0 (Windows' own) to 15 milliseconds".into()));
+                    }
+                }
+                "priority" => {
+                    priority = match v.to_ascii_lowercase().as_str() {
+                        "normal" => Priority::Normal,
+                        "above_normal" => Priority::AboveNormal,
+                        "high" => Priority::High,
+                        _ => return Err(at("priority must be normal, above_normal or high".into())),
+                    }
+                }
                 _ => return Err(at(format!("unknown setting {k:?}"))),
             }
         }
@@ -297,6 +355,10 @@ impl Config {
             nas_login,
             status_path,
             log_path,
+            tcp_quick_ack,
+            tcp_send_buffer,
+            timer_resolution,
+            priority,
         })
     }
 }
@@ -391,6 +453,26 @@ mod tests {
         assert_eq!((c.nas_wait, c.nas_fail_fast), (10, 300));
         assert!(parse("nas_serial = a\ncache_path = x\nnas_wait = 30").unwrap_err().contains("25"));
         assert!(parse("nas_serial = a\ncache_path = x\nnas_wait = 0").is_err());
+    }
+
+    #[test]
+    fn speed_test_switches() {
+        let base = "nas_serial = a\ncache_path = x\n";
+        let c = parse(base).unwrap();
+        assert!(!c.tcp_quick_ack);
+        assert_eq!((c.tcp_send_buffer, c.timer_resolution, c.priority), (None, 0, Priority::Normal));
+        let c = parse(&format!(
+            "{base}tcp_quick_ack = yes\ntcp_send_buffer = 8M\ntimer_resolution = 1\npriority = above_normal"
+        ))
+        .unwrap();
+        assert!(c.tcp_quick_ack);
+        assert_eq!((c.tcp_send_buffer, c.timer_resolution, c.priority), (Some(8 << 20), 1, Priority::AboveNormal));
+        assert_eq!(parse(&format!("{base}tcp_send_buffer = auto")).unwrap().tcp_send_buffer, None);
+        assert_eq!(parse(&format!("{base}priority = HIGH")).unwrap().priority, Priority::High);
+        assert!(parse(&format!("{base}tcp_send_buffer = 0")).unwrap_err().contains("64K"));
+        assert!(parse(&format!("{base}tcp_send_buffer = 1G")).is_err());
+        assert!(parse(&format!("{base}timer_resolution = 16")).unwrap_err().contains("15"));
+        assert!(parse(&format!("{base}priority = realtime")).is_err());
     }
 
     #[test]

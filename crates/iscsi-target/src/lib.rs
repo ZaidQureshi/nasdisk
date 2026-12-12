@@ -20,6 +20,7 @@ pub mod peer;
 pub mod random;
 pub mod scsi;
 pub mod text;
+pub mod wire;
 
 use std::collections::HashMap;
 use std::net::{Shutdown, TcpListener, TcpStream};
@@ -62,6 +63,11 @@ pub struct TargetConfig {
     /// `allowed_peer_pids` is set. The Microsoft iSCSI initiator's
     /// connections belong to the process of its service, MSiSCSI.
     pub allowed_peer_services: Vec<String>,
+    /// Acknowledge every TCP segment at once instead of delaying
+    /// acknowledgements (Windows only; see [`wire::set_quick_ack`]).
+    pub quick_ack: bool,
+    /// The sockets' send buffer size; `None` leaves it to the system.
+    pub send_buffer: Option<usize>,
 }
 
 impl TargetConfig {
@@ -79,6 +85,8 @@ impl TargetConfig {
             chap: None,
             allowed_peer_pids: None,
             allowed_peer_services: Vec::new(),
+            quick_ack: false,
+            send_buffer: None,
         }
     }
 }
@@ -119,6 +127,7 @@ pub(crate) struct Counters {
     pub queued_ns: AtomicU64,
     pub reads: AtomicU64,
     pub read_queued_ns: AtomicU64,
+    pub wire: wire::WireCounters,
 }
 
 /// A target with one logical unit.
@@ -134,6 +143,8 @@ pub struct Target {
     /// Open connections, so they can be closed at shutdown.
     conns: Mutex<HashMap<u64, TcpStream>>,
     next_conn: AtomicU64,
+    /// Each open connection's TCP statistics at the last report.
+    tcp_last: Mutex<HashMap<u64, wire::TcpInfo>>,
 }
 
 impl Target {
@@ -155,6 +166,7 @@ impl Target {
             next_tsih: AtomicU16::new(1),
             conns: Mutex::new(HashMap::new()),
             next_conn: AtomicU64::new(1),
+            tcp_last: Mutex::new(HashMap::new()),
         })
     }
 
@@ -175,6 +187,29 @@ impl Target {
             reads: self.counters.reads.load(Ordering::Relaxed),
             read_queued_ns: self.counters.read_queued_ns.load(Ordering::Relaxed),
         }
+    }
+
+    /// Where the connections' time went: pauses, waits for the writer,
+    /// sends. The maxima cover the time since the previous call, so only
+    /// one caller (the statistics line) should use this.
+    pub fn wire_stats(&self) -> wire::WireStats {
+        self.counters.wire.snapshot()
+    }
+
+    /// For each open connection, what its TCP stack reports, with what
+    /// grew since the previous call (Windows; empty elsewhere).
+    pub fn tcp_report(&self) -> Vec<String> {
+        let conns = self.conns.lock().unwrap_or_else(|e| e.into_inner());
+        let mut last = self.tcp_last.lock().unwrap_or_else(|e| e.into_inner());
+        last.retain(|id, _| conns.contains_key(id));
+        let mut out = Vec::new();
+        for (id, s) in conns.iter() {
+            if let Ok(info) = wire::tcp_info(s) {
+                out.push(info.describe(last.get(id)));
+                last.insert(*id, info);
+            }
+        }
+        out
     }
 
     /// Connections whose threads are still running.

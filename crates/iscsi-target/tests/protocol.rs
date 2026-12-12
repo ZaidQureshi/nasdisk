@@ -612,6 +612,43 @@ fn reads_do_not_wait_behind_writes_that_wait_for_the_disk() {
 }
 
 #[test]
+fn wire_stats_time_each_command_and_the_pauses_between_them() {
+    for workers in [0usize, 8] {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let mut cfg = TargetConfig::new(IQN, "TESTSERIAL0001");
+        cfg.workers = workers;
+        let target = Target::new(cfg, Arc::new(MemDisk(Mutex::new(vec![0; 8 << 20]))));
+        let served = target.clone();
+        std::thread::spawn(move || iscsi_target::serve(listener, served));
+        let mut ini = Initiator::login(addr, &[]);
+        let before = target.wire_stats();
+        for i in 0..5u32 {
+            assert_eq!(ini.read10(i * 8, 8), vec![0u8; 8 * BS]);
+        }
+        // A pause with nothing outstanding is counted when the next
+        // command arrives, and not as part of that command.
+        std::thread::sleep(Duration::from_millis(100));
+        assert_eq!(ini.test_unit_ready(), 0);
+        let d = target.wire_stats().since(&before);
+        assert_eq!(d.scsi_pdus, 6, "workers {workers}");
+        assert_eq!(d.turnaround.count(), 6, "every response is timed once");
+        assert_eq!(d.writer_wait.count(), 6);
+        assert_eq!(d.send.count(), 6, "one send batch per response when commands wait for each other");
+        assert!(d.socket_reads >= 1 && d.socket_reads <= 6 * 2, "{} socket reads", d.socket_reads);
+        assert!(d.idle.count() <= 5, "at most one pause before each later command");
+        assert!(d.idle.at_least_us(65_536) >= 1, "the 100 ms pause: {}", d.idle.describe());
+        assert_eq!(
+            d.turnaround.at_least_us(65_536),
+            0,
+            "the pause is not in the TUR's time: {}",
+            d.turnaround.describe()
+        );
+        assert!(d.describe().starts_with("6 commands in "), "{}", d.describe());
+    }
+}
+
+#[test]
 fn chap_login_with_the_right_secret() {
     let addr = start_chap_target();
     let (mut ini, status) = Initiator::chap_login(addr, CHAP_USER, CHAP_SECRET, &[]);

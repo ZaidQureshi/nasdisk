@@ -26,6 +26,7 @@ mod serve;
 mod service;
 mod shutdown;
 mod status;
+mod tuning;
 
 use iscsi_target::params::Prefs;
 use iscsi_target::{info, logging, Target, TargetConfig};
@@ -95,6 +96,11 @@ service's log), and nas_target, nas_portal (address[:port]),
 nas_chap_user and nas_chap_secret_file: the NAS login the service makes
 when Windows has no session to the NAS. Relative paths are relative to
 the configuration file's folder.
+
+Switches for speed tests (Windows): tcp_quick_ack (no: acknowledge every
+TCP segment of the loopback connection at once), tcp_send_buffer (auto,
+or 64K to 64M), timer_resolution (0: Windows' own; 1 to 15 milliseconds
+to ask for while serving) and priority (normal, above_normal or high).
 
 serve options:
   --login               Log the initiator in to the disk once it is

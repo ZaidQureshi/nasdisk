@@ -8,6 +8,7 @@ use crate::params::{self, Params};
 use crate::pdu::{self, op, reject, Bhs, RESERVED_TAG};
 use crate::scsi::{status, Outcome, Sense};
 use crate::text;
+use crate::wire;
 use crate::{debug, info, trace, warn, Target};
 use std::collections::HashMap;
 use std::io::{self, BufWriter, Read, Write};
@@ -15,7 +16,7 @@ use std::net::{Shutdown, SocketAddr, TcpStream};
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
 /// Login PDUs may carry at most 8192 bytes (RFC 7143, 6.1); allow more.
@@ -177,6 +178,7 @@ enum Out {
         /// Residual flags (0x02 underflow, 0x04 overflow) and count for
         /// commands without Data-In.
         residual: (u8, u32),
+        times: Times,
     },
     R2t {
         itt: u32,
@@ -213,12 +215,87 @@ enum Out {
     },
 }
 
+/// When a command was ready to run (it had arrived with all of its data),
+/// and when its response was queued for the writer.
+#[derive(Clone, Copy, Debug)]
+struct Times {
+    ready: Instant,
+    queued: Instant,
+}
+
+/// What a connection is working on, to time the pauses between commands.
+#[derive(Default)]
+struct Flow {
+    /// Commands ready to run or running whose response has not been sent.
+    busy: u32,
+    /// When `busy` last dropped to zero; taken when the pause is counted.
+    idle_since: Option<Instant>,
+}
+
+impl Flow {
+    /// `n` responses were sent, or dropped, at `now`.
+    fn done(&mut self, n: u32, now: Instant) {
+        self.busy = self.busy.saturating_sub(n);
+        if self.busy == 0 {
+            self.idle_since = Some(now);
+        }
+    }
+}
+
+fn lock(flow: &Mutex<Flow>) -> MutexGuard<'_, Flow> {
+    flow.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// The connection's socket as the reader sees it: counts the read calls.
+struct Counted {
+    inner: TcpStream,
+    target: Arc<Target>,
+}
+
+impl Read for Counted {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        self.target.counters.wire.socket_reads.fetch_add(1, Ordering::Relaxed);
+        self.inner.read(buf)
+    }
+}
+
+/// Applies the TCP test switches (quick acknowledgements, send buffer
+/// size) to a new connection.
+fn tcp_options(stream: &TcpStream, target: &Target, peer: SocketAddr) {
+    let c = &target.config;
+    if c.quick_ack {
+        if let Err(e) = wire::set_quick_ack(stream) {
+            warn!("{}: cannot turn on quick acknowledgements: {}", peer, e);
+        }
+    }
+    if let Some(n) = c.send_buffer {
+        if let Err(e) = wire::set_send_buffer(stream, n) {
+            warn!("{}: cannot set the send buffer to {} bytes: {}", peer, n, e);
+        }
+    }
+    let buffer = match wire::send_buffer(stream) {
+        Ok(n) => format!("{} bytes", n),
+        Err(e) => format!("unknown ({})", e),
+    };
+    if c.quick_ack || c.send_buffer.is_some() {
+        info!(
+            "{}: TCP send buffer {}, quick acknowledgements {}",
+            peer,
+            buffer,
+            if c.quick_ack { "on" } else { "off" }
+        );
+    } else {
+        debug!("{}: TCP send buffer {}", peer, buffer);
+    }
+}
+
 /// Serves one TCP connection until logout or disconnect.
 pub fn run(stream: TcpStream, target: Arc<Target>) -> io::Result<()> {
     stream.set_nodelay(true)?;
     let local = stream.local_addr()?;
     let peer = stream.peer_addr()?;
-    let mut rd = pdu::PduReader::new(stream.try_clone()?, 256 * 1024);
+    tcp_options(&stream, &target, peer);
+    let mut rd = pdu::PduReader::new(Counted { inner: stream.try_clone()?, target: target.clone() }, 256 * 1024);
     let mut wr = stream.try_clone()?;
 
     let login = match login(&mut rd, &mut wr, &target)? {
@@ -248,6 +325,7 @@ pub fn run(stream: TcpStream, target: Arc<Target>) -> io::Result<()> {
         running: AtomicU32::new(0),
     });
     let pool = Arc::new(BufPool::new(64, 32 * 1024 * 1024));
+    let flow = Arc::new(Mutex::new(Flow::default()));
     let (tx, rx) = mpsc::channel::<Out>();
     let writer = Writer {
         w: BufWriter::with_capacity(256 * 1024, stream.try_clone()?),
@@ -256,6 +334,8 @@ pub fn run(stream: TcpStream, target: Arc<Target>) -> io::Result<()> {
         mrdsl: login.params.initiator_mrdsl as usize,
         max_burst: login.params.max_burst_length as usize,
         pool: pool.clone(),
+        target: target.clone(),
+        flow: flow.clone(),
     };
     let wh = std::thread::Builder::new().name("iscsi-writer".into()).spawn(move || writer.run(rx))?;
 
@@ -271,6 +351,8 @@ pub fn run(stream: TcpStream, target: Arc<Target>) -> io::Result<()> {
         next_ttt: 1,
         local,
         text_accum: Vec::new(),
+        arrived: Instant::now(),
+        flow,
     };
     let res = ffp.run(&mut rd);
     if let Err(e) = &res {
@@ -642,6 +724,9 @@ struct Ffp {
     next_ttt: u32,
     local: SocketAddr,
     text_accum: Vec<u8>,
+    /// When the PDU being handled arrived (its header was read).
+    arrived: Instant,
+    flow: Arc<Mutex<Flow>>,
 }
 
 fn nanos(d: Duration) -> u64 {
@@ -660,6 +745,7 @@ impl Ffp {
                 Err(e) if e.kind() == io::ErrorKind::UnexpectedEof => return Ok(()),
                 Err(e) => return Err(e),
             };
+            self.arrived = Instant::now();
             pdu::skip(rd, bhs.ahs_len())?;
             let dlen = bhs.data_len();
             if dlen > self.params.target_mrdsl as usize {
@@ -667,7 +753,10 @@ impl Ffp {
             }
             trace!("rx {:?}", bhs);
             match bhs.opcode() {
-                op::SCSI_CMD => self.scsi_cmd(&bhs, rd)?,
+                op::SCSI_CMD => {
+                    self.note_command();
+                    self.scsi_cmd(&bhs, rd)?
+                }
                 op::DATA_OUT => self.data_out(&bhs, rd)?,
                 op::NOP_OUT => self.nop_out(&bhs, rd)?,
                 op::TEXT_REQ => self.text_req(&bhs, rd)?,
@@ -694,6 +783,19 @@ impl Ffp {
         // The writer only goes away after an I/O error; the reader will see
         // the same error on its next read.
         let _ = self.tx.send(out);
+    }
+
+    /// A SCSI command arrived. If the connection had nothing to work on,
+    /// counts the pause since its last response went out.
+    fn note_command(&self) {
+        let w = &self.target.counters.wire;
+        w.scsi_pdus.fetch_add(1, Ordering::Relaxed);
+        let mut f = lock(&self.flow);
+        if f.busy == 0 {
+            if let Some(since) = f.idle_since.take() {
+                w.idle.record(self.arrived.saturating_duration_since(since));
+            }
+        }
     }
 
     fn reject(&self, reason: u8, bhs: &Bhs) {
@@ -953,8 +1055,12 @@ impl Ffp {
         edtl: u32,
         fail: Option<Sense>,
     ) {
+        // Every call ends in one SCSI response, sent by the writer or
+        // dropped for an aborted task; both take the command off `busy`.
+        lock(&self.flow).busy += 1;
+        let ready = self.arrived;
         if fail.is_some() || !runs_on_pool(cdb[0]) || self.target.workers.is_none() {
-            let out = execute(&self.target, &self.pool, itt, lun, cdb, &dout, is_read, edtl, fail);
+            let out = execute(&self.target, &self.pool, itt, lun, cdb, &dout, is_read, edtl, fail, ready);
             self.pool.put(dout);
             self.send(out);
             return;
@@ -963,26 +1069,29 @@ impl Ffp {
         self.seq.running.fetch_add(1, Ordering::AcqRel);
         let (target, pool, running, seq, tx, cdb) =
             (self.target.clone(), self.pool.clone(), self.running.clone(), self.seq.clone(), self.tx.clone(), *cdb);
+        let flow = self.flow.clone();
         let reads = reads_medium(cdb[0]);
         let workers = if reads { &self.target.readers } else { &self.target.workers };
         let workers = workers.as_ref().expect("checked above");
         let handed = Instant::now();
         workers.spawn(move || {
             let started = Instant::now();
-            let out =
-                catch_unwind(AssertUnwindSafe(|| execute(&target, &pool, itt, lun, &cdb, &dout, is_read, edtl, None)))
-                    .unwrap_or_else(|_| {
-                        crate::error!("command {:02x?} panicked", &cdb[..10]);
-                        scsi_out(
-                            itt,
-                            lun,
-                            Outcome::check(Sense::INTERNAL_TARGET_FAILURE),
-                            Vec::new(),
-                            is_read,
-                            edtl,
-                            (0, 0),
-                        )
-                    });
+            let out = catch_unwind(AssertUnwindSafe(|| {
+                execute(&target, &pool, itt, lun, &cdb, &dout, is_read, edtl, None, ready)
+            }))
+            .unwrap_or_else(|_| {
+                crate::error!("command {:02x?} panicked", &cdb[..10]);
+                scsi_out(
+                    itt,
+                    lun,
+                    Outcome::check(Sense::INTERNAL_TARGET_FAILURE),
+                    Vec::new(),
+                    is_read,
+                    edtl,
+                    (0, 0),
+                    ready,
+                )
+            });
             pool.put(dout);
             let c = &target.counters;
             let queued = nanos(started - handed);
@@ -1005,6 +1114,7 @@ impl Ffp {
                 if let Out::Scsi { data, .. } = out {
                     pool.put(data);
                 }
+                lock(&flow).done(1, Instant::now());
             } else {
                 let _ = tx.send(out);
             }
@@ -1190,6 +1300,7 @@ fn execute(
     is_read: bool,
     edtl: u32,
     fail: Option<Sense>,
+    ready: Instant,
 ) -> Out {
     let lu = &target.lun;
     let mut din = if is_read { pool.get(edtl as usize) } else { Vec::new() };
@@ -1212,11 +1323,22 @@ fn execute(
             }
         }
     }
-    scsi_out(itt, lun, outcome, din, is_read, edtl, residual)
+    scsi_out(itt, lun, outcome, din, is_read, edtl, residual, ready)
 }
 
-fn scsi_out(itt: u32, lun: u64, outcome: Outcome, data: Vec<u8>, is_read: bool, edtl: u32, residual: (u8, u32)) -> Out {
-    Out::Scsi { itt, lun, status: outcome.status, sense: outcome.sense, data, is_read, edtl, residual }
+#[allow(clippy::too_many_arguments)]
+fn scsi_out(
+    itt: u32,
+    lun: u64,
+    outcome: Outcome,
+    data: Vec<u8>,
+    is_read: bool,
+    edtl: u32,
+    residual: (u8, u32),
+    ready: Instant,
+) -> Out {
+    let times = Times { ready, queued: Instant::now() };
+    Out::Scsi { itt, lun, status: outcome.status, sense: outcome.sense, data, is_read, edtl, residual, times }
 }
 
 /// Full feature phase, writing side.
@@ -1227,6 +1349,8 @@ struct Writer {
     mrdsl: usize,
     max_burst: usize,
     pool: Arc<BufPool>,
+    target: Arc<Target>,
+    flow: Arc<Mutex<Flow>>,
 }
 
 impl Writer {
@@ -1239,21 +1363,44 @@ impl Writer {
     }
 
     fn pump(&mut self, rx: &Receiver<Out>) -> io::Result<()> {
+        // When each SCSI response of the batch being sent was ready to run.
+        let mut ready: Vec<Instant> = Vec::new();
         while let Ok(msg) = rx.recv() {
-            let mut close = self.send(msg)?;
+            let start = Instant::now();
+            let mut close = self.send_timed(msg, &mut ready)?;
             while !close {
                 match rx.try_recv() {
-                    Ok(m) => close = self.send(m)?,
+                    Ok(m) => close = self.send_timed(m, &mut ready)?,
                     Err(_) => break,
                 }
             }
             self.w.flush()?;
+            let now = Instant::now();
+            let wire = &self.target.counters.wire;
+            wire.send.record(now - start);
+            if !ready.is_empty() {
+                let n = ready.len() as u32;
+                for r in ready.drain(..) {
+                    wire.turnaround.record(now.saturating_duration_since(r));
+                }
+                lock(&self.flow).done(n, now);
+            }
             if close {
                 let _ = self.w.get_ref().shutdown(Shutdown::Write);
                 return Ok(());
             }
         }
         Ok(())
+    }
+
+    /// Sends one message, timing how long a SCSI response waited for the
+    /// writer.
+    fn send_timed(&mut self, msg: Out, ready: &mut Vec<Instant>) -> io::Result<bool> {
+        if let Out::Scsi { times, .. } = &msg {
+            self.target.counters.wire.writer_wait.record(times.queued.elapsed());
+            ready.push(times.ready);
+        }
+        self.send(msg)
     }
 
     fn next_stat_sn(&mut self) -> u32 {
@@ -1276,7 +1423,7 @@ impl Writer {
     /// Sends one message. Returns true when the connection should close.
     fn send(&mut self, msg: Out) -> io::Result<bool> {
         match msg {
-            Out::Scsi { itt, lun, status, sense, data, is_read, edtl, residual } => {
+            Out::Scsi { itt, lun, status, sense, data, is_read, edtl, residual, times: _ } => {
                 self.scsi(itt, lun, status, sense, data, is_read, edtl, residual)?;
             }
             Out::R2t { itt, lun, ttt, r2tsn, offset, len } => {

@@ -144,7 +144,9 @@ pub(crate) fn run(cfg: &Config, host: &mut dyn Host) -> Result<(), String> {
     let mut status = StatusFile::new(cfg);
     host.state(State::Starting);
     info!("nasdisk {} starting with {}", env!("CARGO_PKG_VERSION"), cfg.file.display());
+    let tuning = crate::tuning::apply(cfg);
     let result = attach_and_serve(cfg, host, &mut status);
+    drop(tuning);
     if let Err(e) = &result {
         status.set_error(e);
     }
@@ -361,6 +363,8 @@ fn serve_disk(
     tc.chap = chap;
     tc.allowed_peer_pids = cfg.allowed_pids.clone();
     tc.allowed_peer_services = cfg.allowed_services.clone();
+    tc.quick_ack = cfg.tcp_quick_ack;
+    tc.send_buffer = cfg.tcp_send_buffer;
     let target = Target::new(tc, Arc::new(EngineDevice(engine.clone())));
 
     let listener = bind(cfg.listen)?;
@@ -387,6 +391,7 @@ fn serve_disk(
 
     let interval = Duration::from_secs(cfg.stats_interval);
     let (mut last, mut last_target, mut last_at) = (engine.stats(), target.stats(), Instant::now());
+    let mut last_wire = target.wire_stats();
     let mut last_outages = 0;
     let mut next = last_at + interval;
     let mut detaching = false;
@@ -461,6 +466,19 @@ fn serve_disk(
                     note
                 );
             }
+            // Where the loopback connection's time went.
+            let now_wire = target.wire_stats();
+            let tcp = target.tcp_report();
+            let dw = now_wire.since(&last_wire);
+            if dw.scsi_pdus > 0 {
+                let mut line = dw.describe();
+                for t in &tcp {
+                    line += "; ";
+                    line += t;
+                }
+                info!("last {} s connection: {}", interval.as_secs(), line);
+            }
+            last_wire = now_wire;
             last_outages = link.outages;
             (last, last_target, last_at) = (now, now_target, at);
             // Skip intervals missed while the machine slept.
