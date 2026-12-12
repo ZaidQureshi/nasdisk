@@ -18,6 +18,8 @@ mod drive;
 mod events;
 mod lock;
 mod nas;
+#[cfg_attr(windows, allow(dead_code))]
+mod nas_iscsi;
 mod probe;
 mod ramdisk;
 mod readtree;

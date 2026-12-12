@@ -539,13 +539,16 @@ impl Inner {
     }
 }
 
-/// A logged-in session. Dropping it ends the connection without a logout.
+/// A logged-in session. Dropping it ends the connection, with a logout if
+/// [`Session::logout_on_drop`] asked for one.
 pub struct Session {
     inner: Arc<Inner>,
     threads: Mutex<Vec<JoinHandle<()>>>,
     neg: Negotiated,
     isid: [u8; 6],
     portal: String,
+    /// How long a logout at drop may take, in ms; 0: no logout.
+    logout_ms: AtomicU64,
 }
 
 /// The 8-byte LUN field for a LUN below 16384 (SAM peripheral or flat
@@ -794,7 +797,14 @@ impl Session {
             let inner = inner.clone();
             threads.push(spawn("iscsi-watchdog", Box::new(move || watchdog(inner)))?);
         }
-        Ok(Session { inner, threads: Mutex::new(threads), neg, isid: o.isid, portal: with_port(&o.portal) })
+        Ok(Session {
+            inner,
+            threads: Mutex::new(threads),
+            neg,
+            isid: o.isid,
+            portal: with_port(&o.portal),
+            logout_ms: AtomicU64::new(0),
+        })
     }
 
     pub fn negotiated(&self) -> &Negotiated {
@@ -941,6 +951,12 @@ impl Session {
         }
     }
 
+    /// Makes dropping the session log out first, waiting up to `timeout`
+    /// for the target's answer, so the target ends the session at once.
+    pub fn logout_on_drop(&self, timeout: Duration) {
+        self.logout_ms.store(timeout.as_millis().max(1) as u64, Relaxed);
+    }
+
     /// Ends the connection with no logout, as a crash would; waiting
     /// commands fail with `why`.
     pub fn close(&self, why: &str) {
@@ -967,6 +983,10 @@ impl Session {
 
 impl Drop for Session {
     fn drop(&mut self) {
+        let ms = self.logout_ms.load(Relaxed);
+        if ms > 0 && self.closed().is_none() {
+            let _ = self.logout(Duration::from_millis(ms));
+        }
         self.inner.close("the session was dropped".into());
         for t in lock(&self.threads).drain(..) {
             if t.thread().id() != thread::current().id() {

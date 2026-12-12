@@ -254,3 +254,17 @@ fn a_busy_connection_is_not_pinged_to_death() {
     }
     assert!(disk.session().closed().is_none());
 }
+
+#[test]
+fn a_dropped_session_can_log_out() {
+    let (port, target, _dev) = start_target(512, 64 << 20);
+    let s = Session::login(&options(port)).unwrap();
+    s.logout_on_drop(Duration::from_secs(2));
+    assert_eq!(target.connections(), 1);
+    drop(s);
+    let t = Instant::now();
+    while target.connections() > 0 && t.elapsed() < Duration::from_secs(2) {
+        thread::sleep(Duration::from_millis(5));
+    }
+    assert_eq!(target.connections(), 0);
+}

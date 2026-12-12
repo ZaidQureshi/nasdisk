@@ -189,12 +189,17 @@ fn wait_note(waited: Duration, reason_changed: bool, warned: bool) -> WaitNote {
 /// reason each time it changes, as information for the first minute and
 /// as a warning after it). `None` if a stop came first. A detach cannot be
 /// done without the NAS, so it is refused meanwhile.
-fn open_nas_volume(cfg: &Config, host: &mut dyn Host, status: &mut StatusFile) -> Result<Option<NasVolume>, String> {
+fn open_nas_volume(
+    cfg: &Config,
+    isid_seed: Option<&[u8]>,
+    host: &mut dyn Host,
+    status: &mut StatusFile,
+) -> Result<Option<NasVolume>, String> {
     let mut last = String::new();
     let mut since: Option<Instant> = None;
     let mut warned = false;
     loop {
-        match nas_device(cfg) {
+        match nas_device(cfg, isid_seed) {
             Ok(x) => {
                 if let Some(t) = since {
                     info!("the NAS volume is there, after waiting {} s", t.elapsed().as_secs());
@@ -255,7 +260,12 @@ fn attach_and_serve(cfg: &Config, host: &mut dyn Host, status: &mut StatusFile) 
         }
     };
     let _locks = (lock::lock_nas(cfg)?, lock::lock_cache(cfg)?);
-    let Some((nas, desc)) = open_nas_volume(cfg, host, status)? else { return Ok(()) };
+    let ssd = open_cache(cfg)?;
+    // The cache's ID, for the ISID of nasdisk's own NAS logins.
+    let cache_id = nasdisk_engine::format::read_superblock(&*ssd).ok().map(|sb| sb.cache_uuid.0);
+    let Some((nas, desc)) = open_nas_volume(cfg, cache_id.as_ref().map(|c| &c[..]), host, status)? else {
+        return Ok(());
+    };
     info!("NAS volume: {}", desc);
     match nas.connection() {
         Some(c) => info!("NAS login: {c}"),
@@ -265,7 +275,6 @@ fn attach_and_serve(cfg: &Config, host: &mut dyn Host, status: &mut StatusFile) 
         ),
         None => {}
     }
-    let ssd = open_cache(cfg)?;
     info!("cache: {} ({})", cfg.cache_path.display(), fmt_size(ssd.size()));
     #[cfg(windows)]
     info!("I/O to the NAS disk and the cache file: {}", cfg.io);

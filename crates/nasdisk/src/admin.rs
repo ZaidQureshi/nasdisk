@@ -70,7 +70,8 @@ pub(crate) fn parse_args(
 }
 
 /// Opens the NAS volume the configuration names. On Windows the disk is
-/// taken offline first if it is not already.
+/// taken offline first if it is not already; on Linux and macOS nasdisk
+/// logs in to it, with an ISID of its own (not `serve`'s).
 pub(crate) fn open_nas(cfg: &Config, any_bus: bool) -> Result<(Arc<dyn Storage>, String), String> {
     match &cfg.nas {
         NasSource::Path { path, sector } => {
@@ -93,9 +94,9 @@ pub(crate) fn open_nas(cfg: &Config, any_bus: bool) -> Result<(Arc<dyn Storage>,
             Ok((Arc::new(f), desc))
         }
         #[cfg(not(windows))]
-        NasSource::Serial(_) => {
+        NasSource::Serial(serial) => {
             let _ = any_bus;
-            Err("nas_serial works on Windows only; use nas_path here".into())
+            crate::nas_iscsi::open_once(cfg, serial)
         }
     }
 }

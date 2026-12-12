@@ -70,9 +70,27 @@ fn lock_file(path: &Path) -> io::Result<Lock> {
     Ok(Lock { _inner: f })
 }
 
+/// A lock file for the NAS volume with this serial number (the volume has
+/// no file of its own here), in /run/lock where it exists (shared by every
+/// user and kept out of systemd's private /tmp), else in /tmp.
 #[cfg(unix)]
-fn lock_name(_serial: &str) -> Result<Lock, String> {
-    Err("nas_serial works on Windows only; use nas_path here".into())
+fn lock_name(serial: &str) -> Result<Lock, String> {
+    use std::os::unix::fs::OpenOptionsExt;
+    let clean: String = serial.chars().filter(|c| c.is_ascii_alphanumeric()).collect::<String>().to_lowercase();
+    let dir = if Path::new("/run/lock").is_dir() { Path::new("/run/lock") } else { Path::new("/tmp") };
+    let path = dir.join(format!("nasdisk-nas-{clean}.lock"));
+    let what = format!("the NAS volume {serial}");
+    // Created readable by all, so that any user's nasdisk can lock it; a
+    // file someone else made is opened without O_CREAT, which a sticky
+    // directory refuses (fs.protected_regular).
+    if !path.exists() {
+        match std::fs::OpenOptions::new().write(true).create_new(true).mode(0o644).open(&path) {
+            Ok(_) => {}
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
+            Err(e) => return Err(format!("cannot create the lock file {}: {e}", path.display())),
+        }
+    }
+    lock_file(&path).map_err(|e| lock_error(&what, e))
 }
 
 #[cfg(windows)]
@@ -186,5 +204,17 @@ mod tests {
         drop(first);
         drop(lock_file(&p).unwrap());
         std::fs::remove_file(&p).unwrap();
+    }
+
+    #[test]
+    fn a_nas_volume_by_serial_is_locked_by_name() {
+        let serial = format!("Test-{}", std::process::id());
+        let first = lock_name(&serial).unwrap();
+        assert!(lock_name(&serial).err().unwrap().contains("in use"));
+        drop(first);
+        drop(lock_name(&serial).unwrap());
+        for dir in ["/run/lock", "/tmp"] {
+            let _ = std::fs::remove_file(format!("{dir}/nasdisk-nas-{}.lock", serial.to_lowercase().replace('-', "")));
+        }
     }
 }
