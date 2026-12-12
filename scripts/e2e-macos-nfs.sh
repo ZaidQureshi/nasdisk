@@ -48,7 +48,9 @@ CACHE_SIZE=${CACHE_SIZE:-1536M}
 LOG_SIZE=${LOG_SIZE:-256M}
 OUTAGE_SECS=${OUTAGE_SECS:-45}
 BURST_MIB=${BURST_MIB:-256}
-BURSTS=${BURSTS:-3}
+BURSTS=${BURSTS:-5}
+# A burst this slow (seconds) stalled: normal ones take 0.3 to 3.5 s here.
+BURST_STALL=${BURST_STALL:-10}
 KILL_AFTER=${KILL_AFTER:-1}
 VERIFY_THREADS=${VERIFY_THREADS:-4}
 LABEL=e2e-trial
@@ -502,11 +504,22 @@ kernel_note F "$mark"
 serve_log | grep -E "NAS|logged in|try later" | tail -n 8 >> "$LOG"
 
 # H: bursts of writes, which the write log takes first, each timed until
-# it is on stable storage. The NFS client's call counts go to the log
-# before and after, to show retransmissions.
-echo "== nfsstat -c before the bursts" >> "$LOG"
-nfsstat -c >> "$LOG" 2>&1
+# it is on stable storage. The NFS client's call counts and the kernel's
+# network buffers go to the log before and after: Apple's NFS client
+# builds writes in 16 KB buffers, a scarce pool, and a write that finds
+# none waited about 15 s for one before the mount used 128 KiB writes.
+{
+  echo "== the mount's options and the network buffer pool"
+  nfsstat -m 2>&1 | grep -A 10 "^$EXPORT_MNT\| on $EXPORT_MNT"
+  sysctl kern.ipc.nmbclusters hw.memsize 2>&1
+  sysctl vfs.generic.nfs.client 2>&1 | grep -iE 'async|iod' || true
+  echo "== nfsstat -c before the bursts"
+  nfsstat -c 2>&1
+  echo "== netstat -m before the bursts"
+  netstat -m 2>&1
+} >> "$LOG"
 burst=
+slow=0
 i=1
 while [ $i -le "$BURSTS" ]; do
   rm -f "$OUT/burst-end"
@@ -523,17 +536,27 @@ while [ $i -le "$BURSTS" ]; do
   done
   if kill -0 "$bp" 2> /dev/null; then
     log "burst $i still going after 4 s: sampling serve and the blocked threads"
+    netstat -m > "$OUT/burst-$i.netstat.txt" 2>&1
     spindump -notarget 3 -onlyBlocked -o "$OUT/burst-$i.spindump.txt" > /dev/null 2>&1 &
     sp=$!
     sample "$SERVE_PID" 3 -mayDie -file "$OUT/burst-$i-serve.sample.txt" > /dev/null 2>&1
     wait "$sp"
-    awk '/^Process: /{keep = ($0 ~ /nasdisk|diskimage|dd \[|perl|kernel_task/)} keep' \
-      "$OUT/burst-$i.spindump.txt" > "$OUT/burst-$i.blocked.txt" 2> /dev/null
+    # Only the threads in NFS, APFS, the disk image driver or the kernel's
+    # allocators, with their process.
+    awk 'function flush() { if (blk != "" && keep) { if (!shown) { print proc; shown = 1 } print blk } blk = "" }
+      /^Process: /{flush(); proc = $0; shown = 0; next}
+      /^  Binary Images:|^Kextstat:/{flush(); next}
+      /^  Thread 0x/{flush(); blk = $0; keep = 0; next}
+      blk != "" {blk = blk "\n" $0; if ($0 ~ /\((nfs|AppleDiskImages2) \+|mbuf_|zalloc|kalloc|vm_page_wait|handle_fullfsync/) keep = 1}
+      END {flush()}' "$OUT/burst-$i.spindump.txt" > "$OUT/burst-$i.blocked.txt" 2> /dev/null
   fi
   if wait "$bp"; then
     t1=$(cat "$OUT/burst-end")
     log "burst $i: $BURST_MIB MiB on stable storage in $(secs "$t0" "$t1") s"
     burst="$burst${burst:+, }$(mibps $((BURST_MIB << 20)) "$t0" "$t1")"
+    if awk -v a="$t0" -v b="$t1" -v m="$BURST_STALL" 'BEGIN { exit !(b - a >= m) }'; then
+      slow=$((slow + 1))
+    fi
   else
     burst="$burst${burst:+, }?"
     result FAIL "H burst" "writing $BURST_MIB MiB and F_FULLFSYNC failed: $(tail -n 2 "$LOG" | tr '\n' ' ')"
@@ -541,8 +564,15 @@ while [ $i -le "$BURSTS" ]; do
   rm -f "$VOL/burst"
   i=$((i + 1))
 done
-echo "== nfsstat -c after the bursts" >> "$LOG"
-nfsstat -c >> "$LOG" 2>&1
+{
+  echo "== nfsstat -c after the bursts"
+  nfsstat -c 2>&1
+  echo "== netstat -m after the bursts"
+  netstat -m 2>&1
+} >> "$LOG"
+if [ "$slow" -gt 0 ]; then
+  result FAIL "H burst" "$slow of $BURSTS bursts took $BURST_STALL s or more to reach stable storage: $burst"
+fi
 serve_log | grep -E "flushing the cache device took|last [0-9]+ s:" | tail -n 6 >> "$LOG"
 
 # E: the disk ejected outside serve.

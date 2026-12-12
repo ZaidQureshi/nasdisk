@@ -51,6 +51,11 @@ pub(crate) const EXPORT: &str = "/nasdisk";
 /// client uses).
 pub(crate) const MAX_IO: u32 = 1 << 20;
 
+/// The write size FSINFO prefers, which caps the client's writes: Apple's
+/// client builds each write in the kernel's scarce 16 KB network buffers
+/// (see the mount options in mac.rs).
+pub(crate) const WRITE_PREF: u32 = 128 << 10;
+
 /// The largest RPC record taken: a write of MAX_IO with its header.
 const MAX_RECORD: usize = MAX_IO as usize + (64 << 10);
 
@@ -908,7 +913,7 @@ impl Shared {
                     }
                     PROC_FSINFO => {
                         r.u32(MAX_IO).u32(MAX_IO).u32(4096); // rtmax, rtpref, rtmult
-                        r.u32(MAX_IO).u32(MAX_IO).u32(4096); // wtmax, wtpref, wtmult
+                        r.u32(MAX_IO).u32(WRITE_PREF).u32(4096); // wtmax, wtpref, wtmult
                         r.u32(8192).u64(self.size).u32(0).u32(1); // dtpref, maxfilesize, time_delta
                         r.u32(0x08 | 0x10); // FSF3_HOMOGENEOUS | FSF3_CANSETTIME
                     }
@@ -1414,13 +1419,16 @@ mod tests {
         assert!(d.bool().unwrap(), "eof");
         assert_eq!(names, [".", "..", FILE_NAME]);
 
-        // FSINFO offers 1 MiB transfers.
+        // FSINFO offers 1 MiB transfers, and prefers writes of 128 KiB.
         let (_, body) = c.call(NFS_PROG, 3, PROC_FSINFO, &fh(&root).buf);
         let mut d = Dec::new(&body);
         assert_eq!(d.u32().unwrap(), NFS3_OK);
         assert!(d.bool().unwrap());
         d.fixed(84).unwrap();
-        assert_eq!(d.u32().unwrap(), MAX_IO);
+        assert_eq!(
+            [d.u32(), d.u32(), d.u32(), d.u32(), d.u32()].map(Result::unwrap),
+            [MAX_IO, MAX_IO, 4096, MAX_IO, WRITE_PREF]
+        );
 
         // Nothing can be made or removed.
         let mut a = fh(&root);

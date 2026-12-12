@@ -178,7 +178,8 @@ ram-target` standing in for the NAS: serve killed during a copy and taken
 back, a stop refused while a file is open, stop and warm start, the NAS
 away during a copy, an eject in the way Finder does it, detach and a cold
 start with `diskutil verifyVolume`, with every file checked by hash and
-the speeds reported. `scripts/e2e-macos-service.sh` tests the service:
+the speeds reported, and bursts of writes, each timed until it is on
+stable storage (one that stalls fails the test). `scripts/e2e-macos-service.sh` tests the service:
 install, a crash, a refused stop, a restart in place, stop and start, a
 shutdown with a file open, a start while the NAS is away, and uninstall.
 Both run as root, make APFS volumes named `nasdisk-e2e` and

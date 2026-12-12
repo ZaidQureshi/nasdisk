@@ -42,8 +42,16 @@ const RUN_DIR: &str = "/private/var/run/nasdisk";
 /// The NFS mount: hard (a missing server is waited for, never an error),
 /// local locks (the disk image driver locks the file; there is no lock
 /// manager), hidden, "try later" answers never make the server look dead,
-/// and 1 MiB transfers.
-const MOUNT_OPTIONS: &str = "vers=3,hard,locallocks,nobrowse,mutejukebox,rsize=1048576,wsize=1048576";
+/// 1 MiB reads and 128 KiB writes.
+///
+/// The writes are smaller because Apple's NFS client builds each write in
+/// the kernel's 16 KB network buffers and keeps up to 128 writes in flight.
+/// The 16 KB buffers are a third of a pool sized by memory (96 MB with
+/// 4 to 8 GB, 128 MB up to 16 GB): 128 writes of 1 MiB can take them all,
+/// and a write that finds none waits until the kernel's 15-second zone
+/// trim hands back freed ones. Writes of 128 KiB keep at most 16 MiB in
+/// flight. Reads come back over the Unix socket in 4 KB buffers instead.
+const MOUNT_OPTIONS: &str = "vers=3,hard,locallocks,nobrowse,mutejukebox,rsize=1048576,wsize=131072";
 
 /// How long the commands of a normal attach, stop or detach may take.
 const COMMAND_WAIT: Duration = Duration::from_secs(60);
